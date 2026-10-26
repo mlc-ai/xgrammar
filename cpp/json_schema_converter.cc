@@ -2351,9 +2351,9 @@ int32_t JSONSchemaConverter::GenerateFromSpec(
 /*!
  * \brief Emit the grammar expression matching a regex. Prefer the Regex node with
  * json_string=true so the pattern is compiled into a single automaton by GrammarFSMBuilder;
- * json_string=true excludes the characters that must be escaped in a JSON string ('"', '\\'
- * and the control characters) from every character match, so classes like \S cannot emit an
- * unescaped quote. Fall back to the CFG expansion when the FSM regex engine does not support
+ * json_string=true matches the characters that must be escaped in a JSON string ('"', '\\'
+ * and the control characters) only in their escaped form, so classes like \S cannot emit an
+ * unescaped quote but still match an escaped one. Fall back to the CFG expansion when the FSM regex engine does not support
  * the pattern, or when the exclusion makes the pattern unmatchable (e.g. a pattern requiring
  * a literal '"').
  */

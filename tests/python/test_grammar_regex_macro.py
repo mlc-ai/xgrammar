@@ -112,12 +112,14 @@ def test_regex_macro_accept_string(ebnf_str: str, input_str: str, accepted: bool
 
 
 ebnf_str__input_str__accepted__test_regex_macro_json_string = [
-    # json_string=true excludes '"', '\' and the control characters from every character
-    # match, so the regex cannot produce an unescaped quote inside a JSON string literal.
+    # json_string=true matches '"', '\' and the control characters only in their escaped form,
+    # so the regex cannot produce an unescaped quote but still constrains the decoded string.
     (r'root ::= Regex("\\S+", json_string=true)', "abc", True),
     (r'root ::= Regex("\\S+", json_string=true)', "a.b!c", True),
     (r'root ::= Regex("\\S+", json_string=true)', 'a"b', False),
-    (r'root ::= Regex("\\S+", json_string=true)', "a\\b", False),
+    (r'root ::= Regex("\\S+", json_string=true)', "a\\b", True),  # escaped backspace
+    (r'root ::= Regex("\\S+", json_string=true)', "a\\qb", False),  # not a JSON escape
+    (r'root ::= Regex("\\S+", json_string=true)', 'a\\"b', True),  # escaped quote
     (r'root ::= Regex("\\S+", json_string=true)', "a b", False),
     (r'root ::= Regex(".+", json_string=true)', "ab", True),
     (r'root ::= Regex(".+", json_string=true)', "a\tb", False),
@@ -294,12 +296,13 @@ def test_regex_macro_case_insensitive_print_round_trip():
 
 
 def test_regex_macro_case_insensitive_json_string():
-    # (?i) combines with json_string: the folded letters match, but the JSON-forbidden
-    # characters stay excluded.
+    # (?i) combines with json_string: the folded letters match, and the JSON-forbidden
+    # characters are matched only in their escaped form.
     grammar = xgr.Grammar.from_ebnf(r'root ::= Regex("(?i).+", json_string=true)')
     assert _is_grammar_accept_string(grammar, "AbC")
     assert not _is_grammar_accept_string(grammar, 'a"b')
-    assert not _is_grammar_accept_string(grammar, "a\\b")
+    assert _is_grammar_accept_string(grammar, "a\\b")  # escaped backspace
+    assert not _is_grammar_accept_string(grammar, "a\\qb")
 
     grammar = xgr.Grammar.from_ebnf(r'root ::= Regex("(?i)a[b-d]+", json_string=true)')
     assert _is_grammar_accept_string(grammar, "ABC")
@@ -439,10 +442,13 @@ def test_json_schema_pattern_uses_regex_macro():
     assert 'Regex("^\\\\S+$", json_string=true)' in str(grammar)
     assert _is_grammar_accept_string(grammar, '"abc"')
     assert _is_grammar_accept_string(grammar, '"a.b!c"')
-    # An unescaped quote or backslash inside the string would be invalid JSON.
+    # An unescaped quote or backslash inside the string would be invalid JSON; escapes are
+    # matched by the character they decode to.
     assert not _is_grammar_accept_string(grammar, '"""')
     assert not _is_grammar_accept_string(grammar, '"a"b"')
-    assert not _is_grammar_accept_string(grammar, '"a\\b"')
+    assert _is_grammar_accept_string(grammar, '"a\\b"')  # escaped backspace
+    assert _is_grammar_accept_string(grammar, '"a\\"b"')
+    assert not _is_grammar_accept_string(grammar, '"a\\qb"')
     assert not _is_grammar_accept_string(grammar, '"a b"')
     assert not _is_grammar_accept_string(grammar, '""')
 
@@ -458,11 +464,13 @@ def test_json_schema_pattern_repetition():
 
 
 def test_json_schema_pattern_fallback_to_cfg():
-    # A pattern that requires a literal quote cannot be matched inside a JSON string body,
-    # so the conversion falls back to the CFG expansion of the regex.
+    # A pattern that requires a literal quote is matched by the automaton through the escaped
+    # quote; an unescaped quote would end the JSON string.
     schema = json.dumps({"type": "string", "pattern": '^a"b$'})
     grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
-    assert "Regex(" not in str(grammar)
+    assert "json_string=true" in str(grammar)
+    assert _is_grammar_accept_string(grammar, '"a\\"b"')
+    assert not _is_grammar_accept_string(grammar, '"a"b"')
 
     # A pattern with non-printable-ASCII characters also falls back to the CFG expansion.
     schema = json.dumps({"type": "string", "pattern": "^[一-龥]+$"})
