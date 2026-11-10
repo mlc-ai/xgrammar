@@ -139,7 +139,7 @@ def apply_token_bitmask_inplace(
         choose the backend according to the type of the logits.
 
         * CPU: CPU implementation
-        * Triton: Default CUDA implementation
+        * Triton: Default CUDA and Intel XPU implementation
         * Torch Compile: If the hardware is not the above, use this. This supports multiple backends, including CPU/CUDA/TPU/ROCm
         * CUDA: CUDA native implementation, helpful for C++-based inference engines
         * Torch Native: Support more backends such as Kunlun. Its performance may be worse than torch compile.
@@ -163,7 +163,7 @@ def apply_token_bitmask_inplace(
     if backend == "auto":
         if logits.device.type == "cpu":
             backend = "cpu"
-        elif logits.device.type == "cuda":
+        elif logits.device.type in ("cuda", "xpu"):
             backend = "triton"
         elif logits.device.type == "npu":
             backend = "torch_native"
