@@ -200,6 +200,10 @@ class CompiledGrammar::Impl {
       const ParserState& state, std::unique_lock<std::mutex> lock
   );
 
+  /*! \brief Derived vocabulary index for tokens containing a complete byte boundary. */
+  std::unordered_map<std::string, std::vector<int32_t>> end_on_tokens;
+  const std::vector<int32_t>& GetEndOnTokens(const std::string& marker);
+
   /*! \brief Generate every token mask before serialization. */
   void MaterializeAdaptiveTokenMaskCache();
 
