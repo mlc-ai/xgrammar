@@ -174,5 +174,46 @@ def test_exclude_token_in_lookahead_assertion(max_threads: int):
         _assert_mask_matches_matcher(matcher, vocab)
 
 
+@pytest.mark.parametrize(
+    "ebnf, prefixes",
+    [
+        (
+            'root ::= "[" str ("," str)* "]"\n'
+            'str ::= "\\"" chars (= [,\\]])\n'
+            'chars ::= "\\"" | [^"\\\\] chars | "\\\\" esc chars\n'
+            'esc ::= ["\\\\/bfnrt] | "u" [0-9a-f] [0-9a-f] [0-9a-f] [0-9a-f]',
+            ["[", '["', '["a', '["a\\', '["a\\u0', '["a\\u0f0', '["é', '["a","b', '["ab\\"'],
+        ),
+        ('root ::= value\nvalue ::= "[" value "]" | [abf0]*', ["", "[", "[[[", "[" * 20, "[[ab"]),
+    ],
+)
+def test_states_with_many_uncertain_tokens(ebnf: str, prefixes: List[str]):
+    """With a vocabulary of every string of up to four symbols, many states have thousands of
+    uncertain tokens, which the matcher then checks through a configuration DFA. The DFA is kept
+    between positions, so the masks are also checked after reset and rollback, and in forks,
+    which start with an empty DFA."""
+    alphabet = [b"a", b"b", b"0", b"f", b"u", b'"', b"\\", b",", b"]", b"["]
+    vocab = [
+        b"".join(symbols) for n in [1, 2, 3, 4] for symbols in itertools.product(alphabet, repeat=n)
+    ]
+    vocab += [b" ", b"x", b"\xc3", b"\xa9", "é".encode(), '"é'.encode()]
+    vocab += [b"\\u00", b"\\u0fa", b'0f",', b"[" * 6, b"</s>"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[len(vocab) - 1])
+    compiler = xgr.GrammarCompiler(tokenizer_info, max_threads=1, cache_enabled=False)
+    matcher = xgr.GrammarMatcher(compiler.compile_grammar(ebnf))
+    for prefix in prefixes:
+        matcher.reset()
+        assert matcher.accept_string(prefix)
+        _assert_mask_matches_matcher(matcher, vocab)
+        _assert_mask_matches_matcher(matcher.fork(), vocab)
+
+    matcher.reset()
+    for byte in prefixes[-1].encode():
+        assert matcher.accept_token(vocab.index(bytes([byte])))
+        _assert_mask_matches_matcher(matcher, vocab)
+    matcher.rollback(len(prefixes[-1].encode()) - 1)
+    _assert_mask_matches_matcher(matcher, vocab)
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
