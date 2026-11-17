@@ -27,6 +27,24 @@ def _assert_mask_matches_matcher(matcher: xgr.GrammarMatcher, vocab: List[bytes]
     assert (len(vocab) - 1 not in rejected) == matcher.is_completed()
 
 
+def test_mask_cache_distinguishes_nesting_depths():
+    """The tokens that close a nested expression depend on its depth, so a mask cached at one
+    depth must not be returned at another. The matcher is reused across depths, and the depths
+    lie on both sides of the limit up to which positions are cached."""
+    closing_tokens = [b"a" + b")" * count for count in range(1, 97)]
+    closing_tokens += [b")" * count for count in range(2, 65)]
+    vocab = [b"(", b")", b"a", b"b"] + closing_tokens + [b"</s>"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[len(vocab) - 1])
+    compiled = xgr.GrammarCompiler(tokenizer_info).compile_grammar(
+        'root ::= expr\nexpr ::= "(" expr ")" | [ab]+'
+    )
+    matcher = xgr.GrammarMatcher(compiled)
+    for depth in [7, 15, 16, 17, 32, 17, 16, 15, 7]:
+        matcher.reset()
+        assert matcher.accept_string("(" * depth + "a")
+        _assert_mask_matches_matcher(matcher, vocab)
+
+
 def _json_like_vocab() -> List[bytes]:
     alphabet = [b"a", b"b", b"c", b'"', b"\\", b"u", b"0", b"f", b",", b"}", b"[", b"]", b" ", b"x"]
     vocab = [b"".join(symbols) for n in [1, 2] for symbols in itertools.product(alphabet, repeat=n)]
