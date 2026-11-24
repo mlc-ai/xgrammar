@@ -6,11 +6,13 @@
 #include <xgrammar/compiler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -1217,46 +1219,10 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   // 2. All byte strings (with element_in_string=0, 1, 2, ...)
   // since other positions will be expanded to the above positions
 
-  // TODO(Charlie): Figure out how to support ThreadPool and std::mutex in WebAssembly.
-  // Only declare ThreadPool and mutex if max_threads > 1, so when max_threads = 1, we do
-  // not need ThreadPool or std::mutex, which throws error in runtime in WebAssembly.
-  std::optional<ThreadPool> thread_pool;
-  std::optional<std::mutex> adaptive_token_mask_cache_mutex;
-  if (max_threads_ > 1) {
-    thread_pool.emplace(max_threads_);
-    adaptive_token_mask_cache_mutex.emplace();
-  }
-
-  auto add_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
-    auto grammar_matcher = GrammarMatcherForTokenMaskCache(
-        compiled_grammar_impl->grammar,
-        state,
-        tag_dispatch_rule_id_to_second_slicing_bitset,
-        tokenizer_info_,
-        rule_level_cache_
-    );
-    auto cur_adaptive_token_mask_cache = grammar_matcher.GetAdaptiveTokenMask(is_root_rule);
-    if (max_threads_ > 1) {
-      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
-    } else {
-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
-    }
-  };
-
-  auto add_task_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
-    // Execute depending on whether we use thread_pool
-    if (max_threads_ > 1) {
-      thread_pool->Execute([add_adaptive_token_mask, state, is_root_rule]() {
-        add_adaptive_token_mask(state, is_root_rule);
-      });
-    } else {
-      add_adaptive_token_mask(state, is_root_rule);
-    }
-  };
-
   auto root_rule_id = compiled_grammar_impl->grammar->GetRootRuleId();
 
+  // Collect the parser states that need a token mask.
+  std::vector<std::pair<ParserState, bool>> mask_states;
   for (int32_t rule_id = 0; rule_id < static_cast<int>(compiled_grammar_impl->grammar->NumRules());
        ++rule_id) {
     auto rule = compiled_grammar_impl->grammar->GetRule(rule_id);
@@ -1271,12 +1237,53 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
       if (!rule_fsm->GetFsm().IsScanableState(i)) {
         continue;
       }
-      add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
+      mask_states.emplace_back(cur_stack_element, rule_id == root_rule_id);
     }
   }
 
-  if (max_threads_ > 1) {
-    thread_pool->Join();
+  auto get_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
+    auto grammar_matcher = GrammarMatcherForTokenMaskCache(
+        compiled_grammar_impl->grammar,
+        state,
+        tag_dispatch_rule_id_to_second_slicing_bitset,
+        tokenizer_info_,
+        rule_level_cache_
+    );
+    return grammar_matcher.GetAdaptiveTokenMask(is_root_rule);
+  };
+
+  // TODO(Charlie): Figure out how to support ThreadPool and std::mutex in WebAssembly.
+  // Only declare ThreadPool and mutex if max_threads > 1, so when max_threads = 1, we do
+  // not need ThreadPool or std::mutex, which throws error in runtime in WebAssembly.
+  if (max_threads_ > 1 && mask_states.size() > 1) {
+    // Each worker claims the next state from a shared counter until none are left. Submitting
+    // one task per state would take the queue lock and wake a worker once per state, which
+    // costs more than computing the mask when the mask is cheap (a small rule, or a hit in the
+    // rule-level cache), and made compilation slower than with a single thread.
+    std::mutex adaptive_token_mask_cache_mutex;
+    std::atomic<size_t> next_state_index{0};
+    size_t num_workers = std::min(static_cast<size_t>(max_threads_), mask_states.size());
+    ThreadPool thread_pool(num_workers);
+    for (size_t worker = 0; worker < num_workers; ++worker) {
+      thread_pool.Execute([&]() {
+        while (true) {
+          size_t index = next_state_index.fetch_add(1);
+          if (index >= mask_states.size()) {
+            break;
+          }
+          const auto& [state, is_root_rule] = mask_states[index];
+          auto adaptive_token_mask = get_adaptive_token_mask(state, is_root_rule);
+          std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex);
+          compiled_grammar_impl->adaptive_token_mask_cache[state] = std::move(adaptive_token_mask);
+        }
+      });
+    }
+    thread_pool.Join();
+  } else {
+    for (const auto& [state, is_root_rule] : mask_states) {
+      compiled_grammar_impl->adaptive_token_mask_cache[state] =
+          get_adaptive_token_mask(state, is_root_rule);
+    }
   }
 
   PopulateRepeatInteriorBitsets(
