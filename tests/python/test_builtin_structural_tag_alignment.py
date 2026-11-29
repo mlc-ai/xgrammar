@@ -575,9 +575,7 @@ def test_harmony_tool_choice_tokenizer_roundtrip(policy, scenario):
         message["thinking"] = REASONING_CONTENT
     kwargs = {"tools": tools, "tokenize": False}
     prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
-    full = tokenizer.apply_chat_template(
-        [USER_MSG, message], add_generation_prompt=False, **kwargs
-    )
+    full = tokenizer.apply_chat_template([USER_MSG, message], add_generation_prompt=False, **kwargs)
     assert full.startswith(prompt)
     output = full[len(prompt) :]
     if scenario == "analysis_only":
@@ -588,9 +586,10 @@ def test_harmony_tool_choice_tokenizer_roundtrip(policy, scenario):
 
     token_ids = tokenizer.encode(output, add_special_tokens=False)
     assert token_ids
-    assert tokenizer.decode(
-        token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
-    ) == output
+    assert (
+        tokenizer.decode(token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        == output
+    )
     info = xgr.TokenizerInfo.from_huggingface(tokenizer)
     tag = get_model_structural_tag(
         "harmony", tools=tools, tool_choice=choice, reasoning=True, parallel_tool_calls=True
