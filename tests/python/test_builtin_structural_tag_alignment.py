@@ -528,6 +528,97 @@ def test_reasoning_stag(case):
 
 
 @pytest.mark.hf_token_required
+@pytest.mark.parametrize(
+    "policy,scenario",
+    [
+        pytest.param("required", "call", id="required-analysis-and-call"),
+        pytest.param("required", "analysis_only", id="required-analysis-only"),
+        pytest.param("forced", "call", id="forced-selected-tool"),
+        pytest.param("forced", "wrong_tool", id="forced-other-tool"),
+    ],
+)
+def test_harmony_tool_choice_tokenizer_roundtrip(policy, scenario):
+    """Check tool-choice enforcement on tokens produced by the official template."""
+    tokenizer = load_tokenizer("openai/gpt-oss-120b")
+    tools = [TOOL_A, TOOL_B]
+    choice = (
+        {"type": "function", "function": {"name": "get_weather"}}
+        if policy == "forced"
+        else "required"
+    )
+    wrong_tool = scenario == "wrong_tool"
+    message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_time" if wrong_tool else "get_weather",
+                    "arguments": (
+                        {"timezone": "Asia/Shanghai"} if wrong_tool else {"location": "Beijing"}
+                    ),
+                },
+            }
+        ],
+    }
+    if policy == "required":
+        message["thinking"] = REASONING_CONTENT
+    kwargs = {"tools": tools, "tokenize": False}
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template(
+        [USER_MSG, message], add_generation_prompt=False, **kwargs
+    )
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    if scenario == "analysis_only":
+        # The template cannot render a standalone analysis turn: retain its rendered
+        # analysis prefix, stopping before the next assistant (tool-call) message.
+        output, separator, _ = output.partition("<|start|>assistant")
+        assert separator and output.endswith("<|end|>")
+
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert token_ids
+    assert tokenizer.decode(
+        token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+    ) == output
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+    tag = get_model_structural_tag(
+        "harmony", tools=tools, tool_choice=choice, reasoning=True, parallel_tool_calls=True
+    )
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+
+    def allowed(token_id):
+        return bool((int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1)
+
+    for index, token_id in enumerate(token_ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        if wrong_tool and not allowed(token_id):
+            assert not matcher.accept_token(token_id)
+            assert not matcher.is_completed()
+            return
+        assert allowed(token_id), (index, tokenizer.decode([token_id]))
+        assert matcher.accept_token(token_id), (index, token_id)
+
+    assert not wrong_tool, "The forced-tool grammar accepted a different available tool"
+    matcher.fill_next_token_bitmask(bitmask)
+    assert matcher.stop_token_ids
+    if scenario == "analysis_only":
+        assert not matcher.is_completed()
+        assert not matcher.is_terminated()
+        for stop_token in matcher.stop_token_ids:
+            assert not allowed(stop_token)
+            assert not matcher.accept_token(stop_token)
+    else:
+        assert matcher.is_completed()
+        stop_token = matcher.stop_token_ids[0]
+        assert allowed(stop_token)
+        assert matcher.accept_token(stop_token)
+        assert matcher.is_terminated()
+
+
+@pytest.mark.hf_token_required
 def test_minimax_m3_recursive_tool_arguments_alignment():
     tools = [
         {
