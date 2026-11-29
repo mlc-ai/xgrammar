@@ -2357,35 +2357,34 @@
 
     <span class="n">call_tags</span> <span class="o">=</span> <span class="p">[</span><span class="n">tag</span> <span class="k">for</span> <span class="n">tag</span> <span class="ow">in</span> <span class="n">tags</span> <span class="k">if</span> <span class="n">tag</span><span class="o">.</span><span class="n">end</span> <span class="o">==</span> <span class="n">CALL_END</span><span class="p">]</span>
     <span class="n">message_tags</span> <span class="o">=</span> <span class="p">[</span><span class="n">tag</span> <span class="k">for</span> <span class="n">tag</span> <span class="ow">in</span> <span class="n">tags</span> <span class="k">if</span> <span class="n">tag</span><span class="o">.</span><span class="n">end</span> <span class="o">!=</span> <span class="n">CALL_END</span><span class="p">]</span>
-    <span class="k">if</span> <span class="n">parallel_tool_calls</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">call_tags</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"auto"</span> <span class="ow">and</span> <span class="p">(</span><span class="n">parallel_tool_calls</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">call_tags</span><span class="p">):</span>
         <span class="n">tags_with_separator</span> <span class="o">=</span> <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span><span class="n">tags</span><span class="o">=</span><span class="n">tags</span><span class="p">,</span> <span class="n">separator</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">tags_with_separator</span><span class="p">)</span>
 
     <span class="c1"># Harmony carries tool calls, analysis and final messages in one message stream, so</span>
     <span class="c1"># capping the stream at a single message would also forbid an ordinary reasoning or</span>
-    <span class="c1"># final message. Cap the tool-call messages alone: any number of other messages, then</span>
-    <span class="c1"># at most one tool call, which ends the turn.</span>
-    <span class="n">one_call</span> <span class="o">=</span> <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span>
-        <span class="n">tags</span><span class="o">=</span><span class="n">call_tags</span><span class="p">,</span> <span class="n">separator</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">,</span> <span class="n">at_least_one</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">stop_after_first</span><span class="o">=</span><span class="kc">True</span>
+    <span class="c1"># final message. Cap the tool-call messages alone: other messages first, then the</span>
+    <span class="c1"># calls, which end the turn. "required" and forced need a call; a forced tool, or</span>
+    <span class="c1"># parallel_tool_calls=False, allows exactly one.</span>
+    <span class="n">calls</span> <span class="o">=</span> <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span>
+        <span class="n">tags</span><span class="o">=</span><span class="n">call_tags</span><span class="p">,</span>
+        <span class="n">separator</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">,</span>
+        <span class="n">at_least_one</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">stop_after_first</span><span class="o">=</span><span class="ow">not</span> <span class="n">parallel_tool_calls</span> <span class="ow">or</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"forced"</span><span class="p">,</span>
     <span class="p">)</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">message_tags</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">OptionalFormat</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="n">one_call</span><span class="p">))</span>
-    <span class="n">messages_then_call</span> <span class="o">=</span> <span class="n">SequenceFormat</span><span class="p">(</span>
+        <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">calls</span><span class="p">)</span>
+    <span class="n">messages_then_calls</span> <span class="o">=</span> <span class="n">SequenceFormat</span><span class="p">(</span>
         <span class="n">elements</span><span class="o">=</span><span class="p">[</span>
             <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span><span class="n">tags</span><span class="o">=</span><span class="n">message_tags</span><span class="p">,</span> <span class="n">separator</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">,</span> <span class="n">at_least_one</span><span class="o">=</span><span class="kc">True</span><span class="p">),</span>
             <span class="n">ConstStringFormat</span><span class="p">(</span><span class="n">value</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">),</span>
-            <span class="n">one_call</span><span class="p">,</span>
+            <span class="n">calls</span><span class="p">,</span>
         <span class="p">]</span>
     <span class="p">)</span>
-    <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span>
-        <span class="nb">format</span><span class="o">=</span><span class="n">OrFormat</span><span class="p">(</span>
-            <span class="n">elements</span><span class="o">=</span><span class="p">[</span>
-                <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span><span class="n">tags</span><span class="o">=</span><span class="n">message_tags</span><span class="p">,</span> <span class="n">separator</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">),</span>
-                <span class="n">one_call</span><span class="p">,</span>
-                <span class="n">messages_then_call</span><span class="p">,</span>
-            <span class="p">]</span>
-        <span class="p">)</span>
-    <span class="p">)</span></div>
+    <span class="n">elements</span> <span class="o">=</span> <span class="p">[</span><span class="n">calls</span><span class="p">,</span> <span class="n">messages_then_calls</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"auto"</span><span class="p">:</span>
+        <span class="n">elements</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span><span class="n">tags</span><span class="o">=</span><span class="n">message_tags</span><span class="p">,</span> <span class="n">separator</span><span class="o">=</span><span class="n">TAG_SEPARATOR</span><span class="p">))</span>
+    <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">OrFormat</span><span class="p">(</span><span class="n">elements</span><span class="o">=</span><span class="n">elements</span><span class="p">))</span></div>
 
 
 
