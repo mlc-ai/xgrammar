@@ -2432,6 +2432,170 @@ bool JSONSchemaConverter::IsAllowedJSONLiteral(const std::string& json_value, bo
   return IsAllowedLiteral(value, raw_string);
 }
 
+namespace {
+
+std::vector<bool> ComputeByteProductiveStates(const FSMWithStartEnd& fsm) {
+  const int num_states = fsm.NumStates();
+  std::vector<std::vector<int>> predecessors(num_states);
+  for (int state = 0; state < num_states; ++state) {
+    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+      predecessors[edge.target].push_back(state);
+    }
+  }
+  std::vector<bool> productive(num_states, false);
+  std::vector<int> worklist(fsm.GetEnds().begin(), fsm.GetEnds().end());
+  for (int state : worklist) productive[state] = true;
+  for (size_t index = 0; index < worklist.size(); ++index) {
+    for (int state : predecessors[worklist[index]]) {
+      if (!productive[state]) {
+        productive[state] = true;
+        worklist.push_back(state);
+      }
+    }
+  }
+  return productive;
+}
+
+struct TargetedCodepointRange {
+  int32_t min;
+  int32_t max;
+  int target;
+};
+
+// Collapse UTF-8 byte paths on a byte FSM into canonical Unicode codepoint transitions, memoizing
+// multi-byte continuation suffixes so wide Unicode classes do not enumerate every codepoint.
+class UTF8CodepointExtractor {
+ public:
+  UTF8CodepointExtractor(const FSMWithStartEnd& fsm, const std::vector<bool>& productive)
+      : fsm_(fsm), productive_(productive) {}
+
+  bool ExtractFromState(
+      int state,
+      bool split_ascii_backslash,
+      std::vector<TargetedCodepointRange>* out_ranges,
+      int* out_backslash_target = nullptr
+  ) {
+    if (out_backslash_target != nullptr) {
+      *out_backslash_target = FSM::kNoNextState;
+    }
+    Ranges ranges;
+    for (const auto& edge : fsm_.GetFsm().GetEdges(state)) {
+      if (!productive_[edge.target]) continue;
+      if (!edge.IsCharRange()) return false;
+      if (edge.min < 128) {
+        int32_t ascii_max = std::min<int32_t>(edge.max, 127);
+        if (split_ascii_backslash && edge.min <= '\\' && '\\' <= ascii_max) {
+          if (out_backslash_target != nullptr) {
+            *out_backslash_target = edge.target;
+          }
+          if (edge.min < '\\') {
+            ranges.push_back({edge.min, '\\' - 1, edge.target});
+          }
+          if ('\\' < ascii_max) {
+            ranges.push_back({'\\' + 1, ascii_max, edge.target});
+          }
+        } else {
+          ranges.push_back({edge.min, ascii_max, edge.target});
+        }
+      }
+      const int32_t leading_min[] = {0, 0xc2, 0xe0, 0xf0};
+      const int32_t leading_max[] = {0, 0xdf, 0xef, 0xf4};
+      // The byte FSM can contain non-canonical UTF-8 paths; clamp to canonical codepoint minimums
+      // so overlong sequences never turn into extra transitions for ASCII/BMP characters.
+      const int32_t codepoint_min[] = {0, 0x80, 0x800, 0x10000};
+      const int32_t codepoint_max[] = {0, 0x7ff, 0xffff, 0x10ffff};
+      for (int remaining = 1; remaining <= 3; ++remaining) {
+        int32_t min = std::max<int32_t>(edge.min, leading_min[remaining]);
+        int32_t max = std::min<int32_t>(edge.max, leading_max[remaining]);
+        if (min > max) continue;
+        int32_t mask = (1 << (6 - remaining)) - 1;
+        Ranges unicode_ranges;
+        const Ranges* suffixes = GetSuffixRanges(edge.target, remaining);
+        if (suffixes == nullptr) return false;
+        for (const auto& suffix : *suffixes) {
+          AppendRanges(&unicode_ranges, min & mask, max & mask, 6 * remaining, suffix);
+        }
+        for (auto range : unicode_ranges) {
+          range.min = std::max(range.min, codepoint_min[remaining]);
+          range.max = std::min(range.max, codepoint_max[remaining]);
+          if (range.min <= range.max) ranges.push_back(range);
+        }
+      }
+    }
+    *out_ranges = MergeRanges(std::move(ranges));
+    return true;
+  }
+
+ private:
+  using Ranges = std::vector<TargetedCodepointRange>;
+
+  static Ranges MergeRanges(Ranges ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+      return std::tie(a.target, a.min, a.max) < std::tie(b.target, b.min, b.max);
+    });
+    Ranges merged;
+    for (const auto& range : ranges) {
+      if (!merged.empty() && merged.back().target == range.target &&
+          range.min <= merged.back().max + 1) {
+        merged.back().max = std::max(merged.back().max, range.max);
+      } else {
+        merged.push_back(range);
+      }
+    }
+    return merged;
+  }
+
+  static void AppendRanges(
+      Ranges* ranges, int32_t min, int32_t max, int shift, const TargetedCodepointRange& suffix
+  ) {
+    if (suffix.min == 0 && suffix.max == (1 << shift) - 1) {
+      ranges->push_back({min << shift, (max << shift) | suffix.max, suffix.target});
+    } else {
+      for (int32_t prefix = min; prefix <= max; ++prefix) {
+        ranges->push_back(
+            {(prefix << shift) | suffix.min, (prefix << shift) | suffix.max, suffix.target}
+        );
+      }
+    }
+  }
+
+  const Ranges* GetSuffixRanges(int state, int remaining) {
+    auto [it, inserted] = suffix_cache_.emplace(std::make_pair(state, remaining), Ranges{});
+    if (!inserted) return &it->second;
+    Ranges ranges;
+    if (remaining == 0) {
+      ranges.push_back({0, 0, state});
+    } else {
+      for (const auto& edge : fsm_.GetFsm().GetEdges(state)) {
+        if (!productive_[edge.target]) continue;
+        if (!edge.IsCharRange()) {
+          suffix_cache_.erase(it);
+          return nullptr;
+        }
+        int32_t min = std::max<int32_t>(edge.min, 0x80);
+        int32_t max = std::min<int32_t>(edge.max, 0xbf);
+        if (min > max) continue;
+        const Ranges* suffixes = GetSuffixRanges(edge.target, remaining - 1);
+        if (suffixes == nullptr) {
+          suffix_cache_.erase(it);
+          return nullptr;
+        }
+        for (const auto& suffix : *suffixes) {
+          AppendRanges(&ranges, min & 0x3f, max & 0x3f, 6 * (remaining - 1), suffix);
+        }
+      }
+    }
+    it->second = MergeRanges(std::move(ranges));
+    return &it->second;
+  }
+
+  const FSMWithStartEnd& fsm_;
+  const std::vector<bool>& productive_;
+  std::map<std::pair<int, int>, Ranges> suffix_cache_;
+};
+
+}  // namespace
+
 int32_t JSONSchemaConverter::ExcludingString(
     const std::string& regex,
     const std::string& rule_name,
@@ -2458,23 +2622,7 @@ int32_t JSONSchemaConverter::ExcludingString(
   }
   // Do not emit paths that can never complete after exclusions. Otherwise a matcher
   // could accept a forbidden alternative's prefix and reach an all-rejected mask later.
-  std::vector<std::vector<int>> predecessors(fsm.NumStates());
-  for (int state = 0; state < fsm.NumStates(); ++state) {
-    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
-      predecessors[edge.target].push_back(state);
-    }
-  }
-  std::vector<bool> productive(fsm.NumStates(), false);
-  std::vector<int> worklist(fsm.GetEnds().begin(), fsm.GetEnds().end());
-  for (int state : worklist) productive[state] = true;
-  for (size_t index = 0; index < worklist.size(); ++index) {
-    for (int state : predecessors[worklist[index]]) {
-      if (!productive[state]) {
-        productive[state] = true;
-        worklist.push_back(state);
-      }
-    }
-  }
+  std::vector<bool> productive = ComputeByteProductiveStates(fsm);
   if (!productive[fsm.GetStart()]) {
     return Unsatisfiable();
   }
@@ -2482,61 +2630,7 @@ int32_t JSONSchemaConverter::ExcludingString(
   // Collapse UTF-8 paths into codepoint transitions before emitting character classes.
   // Emitting individual continuation bytes as string literals would not round-trip through
   // EBNF, whose escaped string literals represent Unicode codepoints rather than raw bytes.
-  struct CodepointRange {
-    int min, max, target;
-  };
-  using Ranges = std::vector<CodepointRange>;
-  auto merge_ranges = [](Ranges ranges) {
-    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
-      return std::tie(a.target, a.min, a.max) < std::tie(b.target, b.min, b.max);
-    });
-    Ranges merged;
-    for (const auto& range : ranges) {
-      if (!merged.empty() && merged.back().target == range.target &&
-          range.min <= merged.back().max + 1) {
-        merged.back().max = std::max(merged.back().max, range.max);
-      } else {
-        merged.push_back(range);
-      }
-    }
-    return merged;
-  };
-  auto append_ranges = [](Ranges* ranges, int min, int max, int shift, const CodepointRange& suffix
-                       ) {
-    if (suffix.min == 0 && suffix.max == (1 << shift) - 1) {
-      ranges->push_back({min << shift, (max << shift) | suffix.max, suffix.target});
-    } else {
-      for (int prefix = min; prefix <= max; ++prefix) {
-        ranges->push_back(
-            {(prefix << shift) | suffix.min, (prefix << shift) | suffix.max, suffix.target}
-        );
-      }
-    }
-  };
-  // Memoize suffixes so wide Unicode classes do not enumerate every codepoint.
-  std::map<std::pair<int, int>, Ranges> suffix_cache;
-  std::function<const Ranges&(int, int)> suffix_ranges = [&](int state,
-                                                             int remaining) -> const Ranges& {
-    auto [it, inserted] = suffix_cache.emplace(std::make_pair(state, remaining), Ranges{});
-    if (!inserted) return it->second;
-    Ranges ranges;
-    if (remaining == 0) {
-      ranges.push_back({0, 0, state});
-    } else {
-      for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
-        if (!productive[edge.target]) continue;
-        XGRAMMAR_CHECK(edge.IsCharRange());
-        int min = std::max(edge.min, 0x80), max = std::min(edge.max, 0xbf);
-        if (min > max) continue;
-        for (const auto& suffix : suffix_ranges(edge.target, remaining - 1)) {
-          append_ranges(&ranges, min & 0x3f, max & 0x3f, 6 * (remaining - 1), suffix);
-        }
-      }
-    }
-    it->second = merge_ranges(std::move(ranges));
-    return it->second;
-  };
-
+  UTF8CodepointExtractor utf8_extractor(fsm, productive);
   std::vector<int32_t> rules(fsm.NumStates(), -1);
   std::vector<int> pending{fsm.GetStart()};
   // Share complete fallback branches across key prefixes to reuse their token masks.
@@ -2545,37 +2639,11 @@ int32_t JSONSchemaConverter::ExcludingString(
   rules[fsm.GetStart()] = builder_.AddEmptyRuleWithHint(rule_name + "_exclude");
   for (size_t index = 0; index < pending.size(); ++index) {
     int state = pending[index];
-    Ranges ranges;
-    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
-      if (!productive[edge.target]) continue;
-      XGRAMMAR_CHECK(edge.IsCharRange());
-      if (edge.min < 128) {
-        ranges.push_back({edge.min, std::min(edge.max, 127), edge.target});
-      }
-      const int leading_min[] = {0, 0xc2, 0xe0, 0xf0};
-      const int leading_max[] = {0, 0xdf, 0xef, 0xf4};
-      for (int remaining = 1; remaining <= 3; ++remaining) {
-        int min = std::max(edge.min, leading_min[remaining]);
-        int max = std::min(edge.max, leading_max[remaining]);
-        if (min > max) continue;
-        int mask = (1 << (6 - remaining)) - 1;
-        Ranges unicode_ranges;
-        for (const auto& suffix : suffix_ranges(edge.target, remaining)) {
-          append_ranges(&unicode_ranges, min & mask, max & mask, 6 * remaining, suffix);
-        }
-        // The byte FSM can contain non-canonical UTF-8 paths. Never turn an overlong
-        // encoding into a second transition for an ASCII character (bypassing exclusions).
-        const int codepoint_min[] = {0, 0x80, 0x800, 0x10000};
-        const int codepoint_max[] = {0, 0x7ff, 0xffff, 0x10ffff};
-        for (auto range : unicode_ranges) {
-          range.min = std::max(range.min, codepoint_min[remaining]);
-          range.max = std::min(range.max, codepoint_max[remaining]);
-          if (range.min <= range.max) ranges.push_back(range);
-        }
-      }
-    }
+    std::vector<TargetedCodepointRange> ranges;
+    XGRAMMAR_CHECK(utf8_extractor.ExtractFromState(state, /*split_ascii_backslash=*/false, &ranges)
+    );
     std::map<int, std::vector<GrammarBuilder::CharacterClassElement>> transitions;
-    for (const auto& range : merge_ranges(std::move(ranges))) {
+    for (const auto& range : ranges) {
       transitions[range.target].push_back({range.min, range.max});
     }
     std::vector<int32_t> choices;
