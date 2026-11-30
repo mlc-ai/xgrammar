@@ -2837,12 +2837,7 @@ def test_min_max_length():
     check_schema_with_instance(schema, instance_rejected, is_accepted=False, any_whitespace=True)
 
 
-# --- pattern/format combined with minLength/maxLength (issue #749) ----------------------------
-#
-# GenerateString takes exactly one branch, so a pattern or a built-in format shadows the
-# minLength/maxLength branch and the bounds are dropped. Composing them is not supported yet; the
-# converter warns so the dropped bounds are at least observable. These tests pin down both halves:
-# the warning fires for every shape that drops a bound, and for nothing else.
+# --- pattern/format combined with minLength/maxLength (issues #749, #960, #966) ---------------
 
 
 def _compile_and_capture(capfd, schema, json_format="json"):
@@ -2857,58 +2852,216 @@ def _compile_and_capture(capfd, schema, json_format="json"):
 @pytest.mark.parametrize(
     "schema",
     [
-        {"type": "string", "pattern": "^a+$", "maxLength": 2},
-        {"type": "string", "pattern": "^a+$", "minLength": 1},
-        {"type": "string", "pattern": "^a+$", "minLength": 1, "maxLength": 5},
-        # A built-in format is compiled to a regex, so it shadows the bounds exactly like a pattern.
-        {"type": "string", "format": "email", "maxLength": 10},
-        {"type": "string", "format": "date", "minLength": 1},
-    ],
-)
-def test_string_generative_with_length_warns(capfd, schema):
-    output = _compile_and_capture(capfd, schema)
-    assert "minLength/maxLength" in output, output
-
-
-@pytest.mark.parametrize(
-    "schema",
-    [
         {"type": "string", "pattern": "^a+$"},
         {"type": "string", "format": "email"},
         {"type": "string", "minLength": 1, "maxLength": 10},
-        # An unrecognized format is a plain annotation: it does not shadow the length branch, so
-        # the bounds are still enforced and there is nothing to warn about.
         {"type": "string", "format": "not-a-builtin-format", "maxLength": 5},
-        # minLength 0 is the default bound; nothing is dropped.
         {"type": "string", "pattern": "^a+$", "minLength": 0},
+        {"type": "string", "pattern": "^a+$", "maxLength": 2},
+        {"type": "string", "pattern": "^a+$", "minLength": 1, "maxLength": 5},
+        {"type": "string", "format": "email", "maxLength": 10},
+        {"type": "string", "format": "email", "maxLength": 254},
+        {"type": "string", "format": "hostname", "maxLength": 253},
+        {"type": "string", "format": "uri", "maxLength": 256},
+        {"type": "string", "format": "date", "minLength": 1},
+        {"type": "string", "pattern": "^[a-z][a-z0-9_]*$", "minLength": 2147483647},
+        {"type": "string", "pattern": "^(ab)*$", "maxLength": 2000},
+        {"type": "string", "pattern": r"^[\u{1F600}]+$", "maxLength": 2},
+        {"type": "string", "pattern": "^(a{100}){100}$", "minLength": 1},
     ],
 )
-def test_string_without_the_combination_does_not_warn(capfd, schema):
+def test_string_supported_generative_with_length_does_not_warn(capfd, schema):
     output = _compile_and_capture(capfd, schema)
     assert "minLength/maxLength" not in output, output
 
 
-def test_string_generative_with_length_warns_for_xml_tool_calls(capfd):
-    # XMLToolCallingConverter::GenerateString returns from its own pattern branch without calling
-    # the base version, so a warning placed there would never reach XML tool calls.
+@pytest.mark.parametrize(
+    "schema,max_seconds",
+    [
+        # Patterns with large explicit {m,n} bounds or whose product with minLength/maxLength
+        # exceeds the automaton cap fall back to the unconstrained pattern with a warning.
+        ({"type": "string", "pattern": "^(ab|cd)+$", "maxLength": 50000}, 0.3),
+        ({"type": "string", "pattern": "^(a|bc)*$", "maxLength": 32000}, 0.3),
+        ({"type": "string", "pattern": r"^[a-z]+@[a-z]+\.[a-z]+\.[a-z]+$", "maxLength": 8000}, 0.3),
+        ({"type": "string", "pattern": "^([a-z]{1,2000})$", "maxLength": 3}, 1.0),
+        ({"type": "string", "pattern": "^(ab){1,5000}$", "maxLength": 1000}, 3.0),
+    ],
+)
+def test_string_generative_exceeding_automaton_limit_warns_and_falls_back(
+    capfd, schema, max_seconds
+):
+    start = time.perf_counter()
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema))
+    elapsed = time.perf_counter() - start
+    captured = capfd.readouterr()
+    output = captured.err + captured.out
+    assert "minLength/maxLength" in output, output
+    assert elapsed < max_seconds, f"Fallback took too long ({elapsed:.3f}s) for {schema}"
+    assert grammar is not None
+
+
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        (
+            {"type": "string", "pattern": "^a+$", "maxLength": 2},
+            ['"a"', '"aa"'],
+            ['""', '"aaa"', '"ab"'],
+        ),
+        (
+            {"type": "string", "pattern": "^a+$", "minLength": 3},
+            ['"aaa"', '"aaaa"'],
+            ['""', '"a"', '"aa"'],
+        ),
+        (
+            {"type": "string", "pattern": "^[a-z]+$", "minLength": 2, "maxLength": 3},
+            ['"ab"', '"abc"'],
+            ['"a"', '"abcd"', '"AB"'],
+        ),
+        (
+            {"type": "string", "pattern": "^item_[a-z]+$", "minLength": 6, "maxLength": 7},
+            ['"item_a"', '"item_ab"'],
+            ['"item_"', '"item_abc"'],
+        ),
+        (
+            {"type": "string", "pattern": "^(cat|dog|ox)+$", "minLength": 3, "maxLength": 5},
+            ['"cat"', '"dog"', '"oxox"', '"catox"', '"oxdog"'],
+            ['"ox"', '"catdog"', '"oxoxox"'],
+        ),
+        (
+            # Decoded Unicode codepoints (2-byte UTF-8 and 4-byte supplementary emoji).
+            {"type": "string", "pattern": "^[ä😀]+$", "minLength": 2, "maxLength": 2},
+            ['"ää"', '"ä😀"', '"😀😀"'],
+            ['"ä"', '"😀"', '"😀😀😀"'],
+        ),
+        (
+            # Non-ASCII optional groups must preserve exact prefix semantics under length bounds.
+            {"type": "string", "pattern": "^([А-Я][а-я]*)?$", "maxLength": 50},
+            ['""', '"Иван"'],
+            ['"иван"', '"ван"'],
+        ),
+        (
+            {"type": "string", "pattern": "^(éa*)?$", "minLength": 3},
+            ['"éaa"', '"éaaa"'],
+            ['""', '"éa"', '"aaa"'],
+        ),
+        (
+            # Redundant-bound shortcut must not re-admit raw-backslash branches stripped from DFA.
+            {"type": "string", "pattern": r"^(é|\\n\\n)$", "maxLength": 1},
+            ['"é"'],
+            [r'"\n\n"', '""'],
+        ),
+        (
+            {"type": "string", "format": "email", "maxLength": 8},
+            ['"a@b.co"', r'"\"a\"@b.co"'],
+            ['"abcd@ef.gh"', r'"\"ab\"@b.co"', '"not_an_email"'],
+        ),
+        (
+            {"type": "string", "format": "email", "maxLength": 254},
+            ['"a@b.co"', '"' + ("a" * 249) + '@b.co"'],
+            ['"' + ("a" * 250) + '@b.co"'],
+        ),
+        (
+            {"type": "string", "format": "hostname", "maxLength": 253},
+            ['"example.com"', '"' + ("a" * 253) + '"'],
+            ['"' + ("a" * 254) + '"'],
+        ),
+        (
+            {"type": "string", "format": "date", "minLength": 1, "maxLength": 10},
+            ['"2026-11-30"'],
+            ['"2026-1-1"', '"2026-11-300"'],
+        ),
+        (
+            {"type": "string", "format": "ipv4", "maxLength": 7},
+            ['"1.2.3.4"'],
+            ['"10.2.3.4"', '"999.1.1.1"'],
+        ),
+        (
+            {"type": "string", "format": "json-pointer", "maxLength": 2},
+            ['""', '"/"', '"/a"', r'"/\n"', r'"/\u0000"'],
+            ['"/ab"', r'"/\n\n"', '"/~0"'],
+        ),
+        (
+            # Large bounds through linear-chain Repeat, multi-char product, and <=512 {m,n}.
+            {"type": "string", "pattern": "^[a-z][a-z0-9_]*$", "minLength": 2, "maxLength": 50000},
+            ['"ab"', '"a_123"'],
+            ['"a"', '"1ab"'],
+        ),
+        (
+            {"type": "string", "pattern": "^(ab)*$", "minLength": 2, "maxLength": 2000},
+            ['"ab"', '"abab"'],
+            ['""', '"aba"', '"' + ("ab" * 1001) + '"'],
+        ),
+        (
+            {"type": "string", "pattern": "^([a-z]{1,500})$", "minLength": 2, "maxLength": 3},
+            ['"ab"', '"abc"'],
+            ['"a"', '"abcd"'],
+        ),
+    ],
+)
+def test_string_pattern_and_format_with_length_bounds(schema, accepted, rejected):
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema, ensure_ascii=False))
+    for probe in accepted:
+        assert _is_grammar_accept_string(grammar, probe), (schema, probe)
+    for probe in rejected:
+        assert not _is_grammar_accept_string(grammar, probe), (schema, probe)
+
+
+def test_string_unsatisfiable_pattern_length_intersections():
+    # Disjoint length bounds and parity-impossible intersections yield Unsatisfiable(), so an
+    # enclosing anyOf can still take another branch.
+    for bad_string in (
+        {"type": "string", "pattern": "^a{5}$", "maxLength": 2},
+        {"type": "string", "format": "date", "maxLength": 5},
+        {"type": "string", "pattern": "^(aa)+$", "minLength": 3, "maxLength": 3},
+    ):
+        g = xgr.Grammar.from_json_schema(json.dumps(bad_string))
+        for probe in ('""', '"aa"', '"aaa"', '"aaaaa"', '"2026-11-30"'):
+            assert not _is_grammar_accept_string(g, probe), (bad_string, probe)
+
+        union_grammar = xgr.Grammar.from_json_schema(
+            json.dumps({"anyOf": [bad_string, {"type": "integer"}]})
+        )
+        assert _is_grammar_accept_string(union_grammar, "42")
+        assert not _is_grammar_accept_string(union_grammar, '"aa"')
+
+
+def test_property_names_with_pattern_and_length_bounds():
+    """Regression test for #960: propertyNames enforces both pattern and minLength/maxLength."""
     schema = {
         "type": "object",
-        "properties": {"k": {"type": "string", "pattern": "^[a-z]+$", "maxLength": 3}},
-        "required": ["k"],
+        "propertyNames": {"pattern": "^a+$", "minLength": 1, "maxLength": 2},
     }
-    output = _compile_and_capture(capfd, schema, json_format="qwen_xml")
-    assert "minLength/maxLength" in output, output
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema))
+    assert _is_grammar_accept_string(grammar, "{}")
+    assert _is_grammar_accept_string(grammar, '{"a":1}')
+    assert _is_grammar_accept_string(grammar, '{"aa":1, "a":2}')
+    assert not _is_grammar_accept_string(grammar, '{"":1}')
+    assert not _is_grammar_accept_string(grammar, '{"aaa":1}')
+    assert not _is_grammar_accept_string(grammar, '{"b":1}')
 
+    # Coexistence with declared properties + additionalProperties
+    with_props = {
+        "type": "object",
+        "properties": {"fixed": {"type": "integer"}},
+        "propertyNames": {"pattern": "^[a-z]+$", "maxLength": 3},
+        "additionalProperties": {"type": "integer"},
+    }
+    g_props = xgr.Grammar.from_json_schema(json.dumps(with_props))
+    assert _is_grammar_accept_string(g_props, '{"fixed": 1, "abc": 2}')
+    assert not _is_grammar_accept_string(g_props, '{"fixed": 1, "abcd": 2}')
 
-def test_string_pattern_with_length_still_ignores_the_bound(capfd):
-    # The warning does not change the grammar: this documents the behavior it warns about, so the
-    # day the bounds are actually composed this test fails and has to be updated deliberately.
-    bounded = {"type": "string", "pattern": "^[a-z]+$", "maxLength": 3}
-    unbounded = {"type": "string", "pattern": "^[a-z]+$"}
-    grammar = xgr.Grammar.from_json_schema(json.dumps(bounded))
-    capfd.readouterr()
-    assert str(grammar) == str(xgr.Grammar.from_json_schema(json.dumps(unbounded)))
-    assert _is_grammar_accept_string(grammar, '"abcd"')
+    # Unsatisfiable propertyNames still admits `{}` and rejects `"` right after `{`.
+    unsat_obj = {"type": "object", "propertyNames": {"pattern": "^a{5}$", "maxLength": 2}}
+    tok = xgr.TokenizerInfo(["{", "}", '"', '{"a":1}'])
+    compiled = xgr.GrammarCompiler(tok, max_threads=1, cache_enabled=False).compile_grammar(
+        xgr.Grammar.from_json_schema(json.dumps(unsat_obj))
+    )
+    matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+    assert matcher.accept_string("{")
+    assert not matcher.accept_string('"')
+    assert matcher.accept_string("}")
+    assert matcher.is_terminated()
 
 
 def test_type_array():
