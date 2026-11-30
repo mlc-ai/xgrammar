@@ -8,6 +8,8 @@
 #include <picojson.h>
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <cctype>
 #include <charconv>
 #include <climits>
@@ -18,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -1214,25 +1217,9 @@ Result<StringSpec, SchemaError> SchemaParser::ParseString(const picojson::object
   }
   // Only the built-in formats compile to a regex; any other format is an annotation that
   // GenerateString skips, so the string is unconstrained by it (issue #967). Warn so the dropped
-  // keyword is observable, as for the bounds below.
+  // keyword is observable.
   if (spec.format.has_value() && !JSONSchemaConverter::IsBuiltinFormat(*spec.format)) {
     XGRAMMAR_LOG(WARNING) << "format \"" << *spec.format << "\" is not supported; ignoring format";
-  }
-  // A pattern or built-in format takes the whole GenerateString branch, so minLength/maxLength
-  // would be dropped silently (issue #749). Warn here rather than in GenerateString: the XML
-  // tool-calling converter overrides that method, but every converter goes through ParseString.
-  if (spec.min_length != 0 || spec.max_length != -1) {
-    const char* generative = nullptr;
-    if (spec.pattern.has_value()) {
-      generative = "pattern";
-    } else if (spec.format.has_value() && JSONSchemaConverter::IsBuiltinFormat(*spec.format)) {
-      generative = "format";
-    }
-    if (generative != nullptr) {
-      XGRAMMAR_LOG(WARNING) << generative
-                            << " combined with minLength/maxLength is not supported; ignoring "
-                               "minLength/maxLength";
-    }
   }
   return ResultOk(std::move(spec));
 }
@@ -2851,6 +2838,898 @@ int32_t JSONSchemaConverter::ExcludingString(
   return RuleRef(rules[fsm.GetStart()]);
 }
 
+namespace {
+
+using CodepointInterval = std::pair<int32_t, int32_t>;
+
+struct DecodedCharLabel {
+  std::vector<CodepointInterval> codepoints;
+  std::vector<CodepointInterval> short_escapes;
+  std::vector<std::array<std::vector<CodepointInterval>, 4>> hex_escapes;
+
+  bool Empty() const { return codepoints.empty() && short_escapes.empty() && hex_escapes.empty(); }
+
+  bool operator==(const DecodedCharLabel& other) const {
+    return codepoints == other.codepoints && short_escapes == other.short_escapes &&
+           hex_escapes == other.hex_escapes;
+  }
+
+  bool operator<(const DecodedCharLabel& other) const {
+    return std::tie(codepoints, short_escapes, hex_escapes) <
+           std::tie(other.codepoints, other.short_escapes, other.hex_escapes);
+  }
+};
+
+size_t SkipRegexCharClass(const std::string& regex, size_t pos) {
+  ++pos;
+  if (pos < regex.size() && regex[pos] == '^') {
+    ++pos;
+  }
+  while (pos < regex.size()) {
+    if (regex[pos] == '\\') {
+      pos += 2;
+      continue;
+    }
+    if (regex[pos] == ']') {
+      return pos + 1;
+    }
+    ++pos;
+  }
+  return std::string::npos;
+}
+
+// True when `regex[brace_pos] == '{'` is part of an escape argument like `\u{10FFFF}` rather than
+// a `{m,n}` repetition quantifier.
+bool IsEscapedBraceArgument(const std::string& regex, size_t brace_pos) {
+  if (brace_pos < 2) return false;
+  char tag = regex[brace_pos - 1];
+  if (tag != 'u' && tag != 'x' && tag != 'p' && tag != 'P') return false;
+  size_t slashes = 0;
+  while (slashes < brace_pos - 1 && regex[brace_pos - 2 - slashes] == '\\') {
+    ++slashes;
+  }
+  return (slashes % 2) == 1;
+}
+
+// Guard against quadratic unrolling inside RegexIR::visit(Repeat) when a pattern spells a large
+// explicit {m,n} repetition without a GrammarBuilder.
+bool HasExplicitRepeatAbove(const std::string& regex, int limit) {
+  for (size_t i = 0; i < regex.size(); ++i) {
+    if (regex[i] == '\\') {
+      if (i + 2 < regex.size() &&
+          (regex[i + 1] == 'u' || regex[i + 1] == 'x' || regex[i + 1] == 'p' || regex[i + 1] == 'P'
+          ) &&
+          regex[i + 2] == '{') {
+        size_t close = regex.find('}', i + 3);
+        if (close != std::string::npos) {
+          i = close;
+          continue;
+        }
+      }
+      ++i;
+      continue;
+    }
+    if (regex[i] == '[') {
+      size_t end = SkipRegexCharClass(regex, i);
+      if (end == std::string::npos) return false;
+      i = end - 1;
+      continue;
+    }
+    if (regex[i] != '{' || IsEscapedBraceArgument(regex, i)) continue;
+    size_t j = i + 1;
+    auto parse_bound = [&](int* out) -> bool {
+      while (j < regex.size() && regex[j] == ' ') ++j;
+      size_t start = j;
+      while (j < regex.size() && std::isdigit(static_cast<unsigned char>(regex[j]))) ++j;
+      if (j == start) return false;
+      if (j - start > 6) {
+        *out = limit + 1;
+        return true;
+      }
+      *out = std::stoi(regex.substr(start, j - start));
+      while (j < regex.size() && regex[j] == ' ') ++j;
+      return true;
+    };
+    int low = 0;
+    if (!parse_bound(&low)) continue;
+    if (low > limit) return true;
+    if (j < regex.size() && regex[j] == ',') {
+      ++j;
+      while (j < regex.size() && regex[j] == ' ') ++j;
+      if (j < regex.size() && std::isdigit(static_cast<unsigned char>(regex[j]))) {
+        int high = 0;
+        if (parse_bound(&high) && high > limit) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasReachableAcceptingState(const FSMWithStartEnd& fsm) {
+  std::unordered_set<int> reachable;
+  fsm.GetReachableStates(&reachable);
+  for (int state : reachable) {
+    if (fsm.IsEndState(state)) return true;
+  }
+  return false;
+}
+
+FSMWithStartEnd FilterFSMForbiddenBytes(
+    const FSMWithStartEnd& fsm_wse, const std::bitset<256>& forbidden
+) {
+  const auto& fsm = fsm_wse.GetFsm();
+  FSM filtered(fsm_wse.NumStates());
+  for (int state = 0; state < fsm_wse.NumStates(); ++state) {
+    for (const auto& edge : fsm.GetEdges(state)) {
+      if (!edge.IsCharRange()) {
+        filtered.AddEdge(state, edge.target, edge.min, edge.max);
+        continue;
+      }
+      int range_start = -1;
+      for (int c = edge.min; c <= edge.max + 1; ++c) {
+        if (c <= edge.max && !forbidden[static_cast<size_t>(c)]) {
+          if (range_start == -1) range_start = c;
+        } else if (range_start != -1) {
+          filtered.AddEdge(state, edge.target, range_start, c - 1);
+          range_start = -1;
+        }
+      }
+    }
+  }
+  filtered.SetEdgeAuxData(std::vector<int32_t>(fsm.GetEdgeAuxData()));
+  return FSMWithStartEnd(filtered, fsm_wse.GetStart(), fsm_wse.GetEnds());
+}
+
+std::vector<CodepointInterval> MergeCodepointIntervals(std::vector<CodepointInterval> intervals) {
+  std::sort(intervals.begin(), intervals.end());
+  std::vector<CodepointInterval> merged;
+  for (const auto& interval : intervals) {
+    if (!merged.empty() && interval.first <= merged.back().second + 1) {
+      merged.back().second = std::max(merged.back().second, interval.second);
+    } else {
+      merged.push_back(interval);
+    }
+  }
+  return merged;
+}
+
+// Extract the 1-decoded-character transition graph from a byte DFA. Multi-byte UTF-8 paths are
+// collapsed into Unicode codepoint intervals via `UTF8CodepointExtractor`, and when
+// `interpret_json_escapes` is true, JSON backslash escapes (\" \\ \/ \b \f \n \r \t and BMP
+// \uXXXX) are collapsed into single-character transitions. Returns false if the byte DFA uses
+// unsupported backslash/surrogate escape paths or exceeds the escape-branch cap.
+bool ExtractDecodedCharGraph(
+    const FSMWithStartEnd& dfa,
+    bool interpret_json_escapes,
+    size_t max_hex_branches,
+    std::vector<std::vector<std::pair<int, DecodedCharLabel>>>* out_edges,
+    std::vector<bool>* out_productive
+) {
+  const int num_states = dfa.NumStates();
+  for (int state = 0; state < num_states; ++state) {
+    for (const auto& edge : dfa.GetFsm().GetEdges(state)) {
+      if (!edge.IsCharRange()) return false;
+    }
+  }
+  const std::vector<bool> byte_productive = ComputeByteProductiveStates(dfa);
+  UTF8CodepointExtractor utf8_extractor(dfa, byte_productive);
+
+  auto next_on_byte = [&](int state, int32_t byte) -> int {
+    int next = dfa.GetFsm().GetNextState(state, byte);
+    if (next == FSM::kNoNextState || !byte_productive[next]) return FSM::kNoNextState;
+    return next;
+  };
+
+  static constexpr int32_t kAllHexBytes[] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A',
+                                             'B', 'C', 'D', 'E', 'F', 'a', 'b', 'c', 'd', 'e', 'f'};
+  auto is_hex_byte = [](int32_t b) {
+    return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f');
+  };
+  auto is_short_escape_byte = [](int32_t b) {
+    return b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' ||
+           b == 't';
+  };
+  auto collect_hex_step = [&](int state, const std::function<bool(int32_t)>& pred) {
+    std::map<int, std::vector<CodepointInterval>> grouped;
+    for (int32_t h : kAllHexBytes) {
+      if (!pred(h)) continue;
+      int next = next_on_byte(state, h);
+      if (next != FSM::kNoNextState) {
+        grouped[next].push_back({h, h});
+      }
+    }
+    for (auto& [target, intervals] : grouped) {
+      intervals = MergeCodepointIntervals(std::move(intervals));
+    }
+    return grouped;
+  };
+  // Verify that a state visited inside `\uXXXX` has no productive non-hex (or early-accepting)
+  // transitions that would be silently dropped by 4-digit escape grouping.
+  auto state_only_has_hex = [&](int state) -> bool {
+    if (dfa.IsEndState(state)) return false;
+    for (const auto& edge : dfa.GetFsm().GetEdges(state)) {
+      if (!byte_productive[edge.target]) continue;
+      for (int32_t b = edge.min; b <= edge.max; ++b) {
+        if (!is_hex_byte(b)) return false;
+      }
+    }
+    return true;
+  };
+
+  out_edges->assign(num_states, {});
+  std::vector<bool> visited_boundary(num_states, false);
+  std::vector<int> boundary_queue;
+  if (byte_productive[dfa.GetStart()]) {
+    visited_boundary[dfa.GetStart()] = true;
+    boundary_queue.push_back(dfa.GetStart());
+  }
+  for (size_t q_idx = 0; q_idx < boundary_queue.size(); ++q_idx) {
+    int state = boundary_queue[q_idx];
+    std::map<int, DecodedCharLabel> by_target;
+
+    std::vector<TargetedCodepointRange> cp_ranges;
+    int backslash_target = FSM::kNoNextState;
+    if (!utf8_extractor.ExtractFromState(
+            state, interpret_json_escapes, &cp_ranges, &backslash_target
+        )) {
+      return false;
+    }
+    for (const auto& range : cp_ranges) {
+      by_target[range.target].codepoints.push_back({range.min, range.max});
+    }
+
+    if (interpret_json_escapes && backslash_target != FSM::kNoNextState) {
+      if (dfa.IsEndState(backslash_target)) return false;
+      for (const auto& edge : dfa.GetFsm().GetEdges(backslash_target)) {
+        if (!byte_productive[edge.target]) continue;
+        for (int32_t b = edge.min; b <= edge.max; ++b) {
+          if (!is_short_escape_byte(b) && b != 'u') return false;
+          if (is_short_escape_byte(b)) {
+            by_target[edge.target].short_escapes.push_back({b, b});
+          }
+        }
+      }
+      for (auto& [target, label] : by_target) {
+        if (!label.short_escapes.empty()) {
+          label.short_escapes = MergeCodepointIntervals(std::move(label.short_escapes));
+        }
+      }
+
+      int u0 = next_on_byte(backslash_target, 'u');
+      if (u0 != FSM::kNoNextState) {
+        if (!state_only_has_hex(u0)) return false;
+        size_t total_hex_branches = 0;
+
+        auto expand_quad =
+            [&](int start_u,
+                const std::function<bool(int32_t)>& d0_pred,
+                const std::function<bool(int32_t)>& d1_pred,
+                std::vector<std::pair<int, std::array<std::vector<CodepointInterval>, 4>>>* quads
+            ) -> bool {
+          for (const auto& [s1, c0] : collect_hex_step(start_u, d0_pred)) {
+            if (!state_only_has_hex(s1)) return false;
+            for (const auto& [s2, c1] : collect_hex_step(s1, d1_pred)) {
+              if (!state_only_has_hex(s2)) return false;
+              for (const auto& [s3, c2] : collect_hex_step(s2, [](int32_t) { return true; })) {
+                if (!state_only_has_hex(s3)) return false;
+                for (const auto& [s4, c3] : collect_hex_step(s3, [](int32_t) { return true; })) {
+                  if (++total_hex_branches > max_hex_branches) return false;
+                  quads->push_back({s4, {c0, c1, c2, c3}});
+                }
+              }
+            }
+          }
+          return true;
+        };
+
+        auto any_hex = [](int32_t) { return true; };
+        auto non_d = [](int32_t b) { return b != 'D' && b != 'd'; };
+        auto only_d = [](int32_t b) { return b == 'D' || b == 'd'; };
+        auto bmp_d1 = [](int32_t b) { return b >= '0' && b <= '7'; };
+        auto surr_d1 = [](int32_t b) { return !(b >= '0' && b <= '7'); };
+
+        // Built-in JSON format regexes only spell BMP control escapes (\u00XX); never silently
+        // drop surrogate escape paths if any are present.
+        for (const auto& [s1, c0] : collect_hex_step(u0, only_d)) {
+          static_cast<void>(c0);
+          if (!collect_hex_step(s1, surr_d1).empty()) return false;
+        }
+
+        std::vector<std::pair<int, std::array<std::vector<CodepointInterval>, 4>>> bmp_quads;
+        if (!expand_quad(u0, non_d, any_hex, &bmp_quads) ||
+            !expand_quad(u0, only_d, bmp_d1, &bmp_quads)) {
+          return false;
+        }
+        for (auto& [target, quad] : bmp_quads) {
+          by_target[target].hex_escapes.push_back(std::move(quad));
+        }
+      }
+    }
+
+    for (auto& [target, label] : by_target) {
+      if (!label.Empty()) {
+        if (!visited_boundary[target]) {
+          visited_boundary[target] = true;
+          boundary_queue.push_back(target);
+        }
+        (*out_edges)[state].emplace_back(target, std::move(label));
+      }
+    }
+  }
+
+  // Recompute productivity on the reachable decoded-character boundary graph.
+  std::vector<std::vector<int>> char_preds(num_states);
+  for (int state : boundary_queue) {
+    for (const auto& [target, label] : (*out_edges)[state]) {
+      static_cast<void>(label);
+      char_preds[target].push_back(state);
+    }
+  }
+  out_productive->assign(num_states, false);
+  std::vector<int> char_worklist;
+  for (int end : dfa.GetEnds()) {
+    if (end >= 0 && end < num_states && visited_boundary[end]) {
+      (*out_productive)[end] = true;
+      char_worklist.push_back(end);
+    }
+  }
+  for (size_t idx = 0; idx < char_worklist.size(); ++idx) {
+    for (int pred : char_preds[char_worklist[idx]]) {
+      if (!(*out_productive)[pred]) {
+        (*out_productive)[pred] = true;
+        char_worklist.push_back(pred);
+      }
+    }
+  }
+  for (int state = 0; state < num_states; ++state) {
+    auto& edges = (*out_edges)[state];
+    edges.erase(
+        std::remove_if(
+            edges.begin(), edges.end(), [&](const auto& kv) { return !(*out_productive)[kv.first]; }
+        ),
+        edges.end()
+    );
+  }
+  return true;
+}
+
+}  // namespace
+
+int32_t JSONSchemaConverter::GenerateBoundedRegex(
+    const std::string& regex,
+    int min_length,
+    int max_length,
+    bool json_string,
+    bool is_format,
+    const std::string& rule_name
+) {
+  constexpr int kMaxDirectRepeatUnroll = 512;
+  constexpr int kMaxSourceFSMStates = 16384;
+  constexpr size_t kMaxHexEscapeBranches = 64;
+  constexpr size_t kMaxExploredProductStates = 32768;
+  constexpr size_t kMaxProductRules = 8192;
+  const bool interpret_json_escapes = json_string && is_format;
+
+  auto emit_unbounded = [&]() -> int32_t {
+    if (json_string) {
+      if (is_format) {
+        return Sequence({ByteString("\""), RegexExpression(regex, false, true), ByteString("\"")});
+      }
+      return Sequence({ByteString("\""), RegexExpression(regex, true, false), ByteString("\"")});
+    }
+    return RegexExpression(regex, false, true);
+  };
+  auto warn_and_fallback = [&]() -> int32_t {
+    XGRAMMAR_LOG(WARNING) << (is_format ? "format" : "pattern")
+                          << " combined with minLength/maxLength cannot be enforced (unsupported "
+                             "pattern or automaton limit exceeded); ignoring minLength/maxLength";
+    return emit_unbounded();
+  };
+  auto wrap_body = [&](int32_t body_expr) -> int32_t {
+    if (body_expr == Unsatisfiable()) {
+      return Unsatisfiable();
+    }
+    return json_string ? Sequence({ByteString("\""), body_expr, ByteString("\"")}) : body_expr;
+  };
+  auto build_positive_char_class = [&](const std::vector<CodepointInterval>& ranges) -> int32_t {
+    std::vector<CharacterClassElement> elems;
+    elems.reserve(ranges.size());
+    for (const auto& [lo, hi] : ranges) {
+      elems.push_back({lo, hi});
+    }
+    return builder_.AddCharacterClass(elems, false);
+  };
+  auto build_char_class = [&](const std::vector<CodepointInterval>& ranges) -> int32_t {
+    // Prefer a negative character class when the range spans to U+10FFFF with at most as many
+    // holes as positive intervals (e.g. `.*` in a JSON string), preserving the compiler's
+    // counted-repetition fast path (RepetitionRangeExpanderImpl).
+    if (!ranges.empty() && ranges.back().second == 0x10ffff) {
+      std::vector<CharacterClassElement> excluded;
+      int32_t next = 0;
+      for (const auto& [lo, hi] : ranges) {
+        if (lo > next) {
+          excluded.push_back({next, lo - 1});
+        }
+        if (hi >= 0x10ffff) {
+          next = 0x110000;
+          break;
+        }
+        next = hi + 1;
+      }
+      if (!excluded.empty() && excluded.size() <= ranges.size()) {
+        return builder_.AddCharacterClass(excluded, true);
+      }
+    }
+    return build_positive_char_class(ranges);
+  };
+  auto emit_char_label = [&](const DecodedCharLabel& label) -> int32_t {
+    std::vector<int32_t> parts;
+    if (!label.codepoints.empty()) {
+      parts.push_back(build_char_class(label.codepoints));
+    }
+    if (!label.short_escapes.empty()) {
+      parts.push_back(Sequence({ByteString("\\"), build_positive_char_class(label.short_escapes)}));
+    }
+    for (const auto& quad : label.hex_escapes) {
+      std::vector<int32_t> seq{ByteString("\\u")};
+      for (size_t i = 0; i < 4; ++i) {
+        seq.push_back(build_positive_char_class(quad[i]));
+      }
+      parts.push_back(Sequence(seq));
+    }
+    return parts.empty() ? Unsatisfiable() : Choice(parts);
+  };
+
+  // Build a minimized byte DFA for a pattern or built-in format, mirroring RegexExpression's
+  // printable-ASCII routing so non-ASCII patterns go through FromRegularGrammar(RegexToEBNF(...)).
+  // `empty_pattern` is set when the pattern itself accepts nothing (unsatisfiable).
+  // `matches_unbounded` is true when `emit_unbounded()` accepts the exact same language as the DFA.
+  auto build_minimized_dfa = [&](const std::string& pat,
+                                 bool* empty_pattern,
+                                 bool* matches_unbounded) -> std::optional<FSMWithStartEnd> {
+    *empty_pattern = false;
+    *matches_unbounded = false;
+    std::optional<FSMWithStartEnd> source_fsm;
+    if (!is_format && json_string) {
+      const bool is_printable_ascii =
+          std::all_of(pat.begin(), pat.end(), [](unsigned char character) {
+            return character >= 0x20 && character <= 0x7e;
+          });
+      if (is_printable_ascii) {
+        auto fsm_res = GrammarFSMBuilder::Regex(pat, /*json_string=*/true);
+        if (fsm_res.IsOk()) {
+          auto candidate = std::move(fsm_res).Unwrap();
+          if (HasReachableAcceptingState(candidate)) {
+            source_fsm = std::move(candidate);
+            *matches_unbounded = true;
+          } else {
+            auto raw_res = GrammarFSMBuilder::Regex(pat, /*json_string=*/false);
+            if (raw_res.IsOk() && !HasReachableAcceptingState(std::move(raw_res).Unwrap())) {
+              *empty_pattern = true;
+            }
+            return std::nullopt;
+          }
+        }
+      }
+    }
+    if (!source_fsm.has_value()) {
+      auto reg_res = GrammarFSMBuilder::FromRegularGrammar(
+          Grammar::FromEBNF(RegexToEBNF(pat)), kMaxSourceFSMStates
+      );
+      if (reg_res.IsErr()) {
+        return std::nullopt;
+      }
+      auto candidate = std::move(reg_res).Unwrap();
+      if (!HasReachableAcceptingState(candidate)) {
+        *empty_pattern = true;
+        return std::nullopt;
+      }
+      if (!is_format && json_string) {
+        auto filtered =
+            FilterFSMForbiddenBytes(candidate, GrammarFSMBuilder::JSONStringForbiddenChars());
+        if (!HasReachableAcceptingState(filtered)) {
+          return std::nullopt;
+        }
+        candidate = std::move(filtered);
+        *matches_unbounded = false;
+      } else {
+        *matches_unbounded = true;
+      }
+      source_fsm = std::move(candidate);
+    }
+    auto min_res = source_fsm->MinimizeDFA(kMaxSourceFSMStates);
+    if (min_res.IsErr()) {
+      return std::nullopt;
+    }
+    return std::move(min_res).Unwrap();
+  };
+
+  if (HasExplicitRepeatAbove(regex, kMaxDirectRepeatUnroll)) {
+    return warn_and_fallback();
+  }
+
+  bool empty_pattern = false;
+  bool dfa_matches_unbounded = false;
+  auto dfa_opt = build_minimized_dfa(regex, &empty_pattern, &dfa_matches_unbounded);
+  if (empty_pattern) {
+    return Unsatisfiable();
+  }
+  if (!dfa_opt.has_value()) {
+    return warn_and_fallback();
+  }
+  const auto& dfa = *dfa_opt;
+
+  std::vector<std::vector<std::pair<int, DecodedCharLabel>>> char_edges;
+  std::vector<bool> productive;
+  if (!ExtractDecodedCharGraph(
+          dfa, interpret_json_escapes, kMaxHexEscapeBranches, &char_edges, &productive
+      )) {
+    return warn_and_fallback();
+  }
+
+  const int num_states = dfa.NumStates();
+  const int start = dfa.GetStart();
+  if (!productive[start]) {
+    return Unsatisfiable();
+  }
+
+  // Stage B.1: Compute reachable productive states and shortest/longest accepting codepoint paths.
+  std::vector<int> min_dist(num_states, -1);
+  std::vector<int> bfs_order{start};
+  min_dist[start] = 0;
+  for (size_t idx = 0; idx < bfs_order.size(); ++idx) {
+    int u = bfs_order[idx];
+    for (const auto& [v, label] : char_edges[u]) {
+      static_cast<void>(label);
+      if (min_dist[v] == -1) {
+        min_dist[v] = min_dist[u] + 1;
+        bfs_order.push_back(v);
+      }
+    }
+  }
+  int pat_min_len = std::numeric_limits<int>::max();
+  for (int u : bfs_order) {
+    if (dfa.IsEndState(u)) {
+      pat_min_len = std::min(pat_min_len, min_dist[u]);
+    }
+  }
+
+  // Iterative Kahn topological sort over reachable productive states to detect cycles and compute
+  // the longest accepting path without deep recursion on worker-thread stacks.
+  std::vector<int> in_degree(num_states, 0);
+  for (int u : bfs_order) {
+    for (const auto& [v, label] : char_edges[u]) {
+      static_cast<void>(label);
+      if (min_dist[v] != -1) {
+        ++in_degree[v];
+      }
+    }
+  }
+  std::vector<int> topo_order;
+  topo_order.reserve(bfs_order.size());
+  for (int u : bfs_order) {
+    if (in_degree[u] == 0) {
+      topo_order.push_back(u);
+    }
+  }
+  std::vector<int> max_dist(num_states, -1);
+  max_dist[start] = 0;
+  for (size_t idx = 0; idx < topo_order.size(); ++idx) {
+    int u = topo_order[idx];
+    for (const auto& [v, label] : char_edges[u]) {
+      static_cast<void>(label);
+      if (min_dist[v] == -1) continue;
+      if (max_dist[u] >= 0) {
+        max_dist[v] = std::max(max_dist[v], max_dist[u] + 1);
+      }
+      if (--in_degree[v] == 0) {
+        topo_order.push_back(v);
+      }
+    }
+  }
+  const bool has_cycle = topo_order.size() != bfs_order.size();
+  int pat_max_len = -1;
+  if (!has_cycle) {
+    for (int u : topo_order) {
+      if (max_dist[u] >= 0 && dfa.IsEndState(u)) {
+        pat_max_len = std::max(pat_max_len, max_dist[u]);
+      }
+    }
+  }
+
+  if ((max_length != -1 && pat_min_len > max_length) ||
+      (pat_max_len != -1 && pat_max_len < min_length)) {
+    return Unsatisfiable();
+  }
+  if (pat_min_len >= min_length &&
+      (max_length == -1 || (pat_max_len != -1 && pat_max_len <= max_length))) {
+    if (dfa_matches_unbounded) {
+      return emit_unbounded();
+    }
+    // Emit directly from `dfa` when JSON-string byte filtering removed branches that the
+    // unfiltered RegexToEBNF fallback in `emit_unbounded()` would re-admit.
+    std::vector<int32_t> dfa_rules(num_states, -1);
+    dfa_rules[start] = builder_.AddEmptyRuleWithHint(rule_name + "_bounded");
+    std::vector<int> dfa_pending{start};
+    for (size_t idx = 0; idx < dfa_pending.size(); ++idx) {
+      int u = dfa_pending[idx];
+      std::vector<int32_t> choices;
+      if (dfa.IsEndState(u)) {
+        choices.push_back(json_string ? ByteString("\"") : Empty());
+      }
+      for (const auto& [v, label] : char_edges[u]) {
+        if (dfa_rules[v] == -1) {
+          dfa_rules[v] = builder_.AddEmptyRuleWithHint(rule_name + "_bounded");
+          dfa_pending.push_back(v);
+        }
+        choices.push_back(Sequence({emit_char_label(label), RuleRef(dfa_rules[v])}));
+      }
+      if (choices.empty()) {
+        choices.push_back(Unsatisfiable());
+      }
+      builder_.UpdateRuleBody(dfa_rules[u], Choice(choices));
+    }
+    return json_string ? Sequence({ByteString("\""), RuleRef(dfa_rules[start])})
+                       : RuleRef(dfa_rules[start]);
+  }
+
+  // Stage B.2: Deterministic prefix chain + 1-character tail self-loop fast path (`^a+$`,
+  // `^[a-z]+$`, `^.*$`, `^[a-z][a-z0-9_]*$`), emitting O(1) rules via `Repeat` for arbitrarily
+  // large `minLength` / `maxLength` bounds.
+  if (has_cycle) {
+    std::vector<int> chain{start};
+    std::vector<int> chain_pos(num_states, -1);
+    chain_pos[start] = 0;
+    int cycle_start = -1;
+    while (true) {
+      int cur = chain.back();
+      if (char_edges[cur].size() != 1) break;
+      int next = char_edges[cur][0].first;
+      if (chain_pos[next] != -1) {
+        if (chain.size() == bfs_order.size()) {
+          cycle_start = chain_pos[next];
+        }
+        break;
+      }
+      chain_pos[next] = static_cast<int>(chain.size());
+      chain.push_back(next);
+    }
+    const int d = static_cast<int>(chain.size()) - 1;
+    if (cycle_start == d && dfa.IsEndState(chain[d])) {
+      const auto& loop_label = char_edges[chain[d]][0].second;
+      int merge_from = d;
+      while (merge_from > 0 && !dfa.IsEndState(chain[merge_from - 1]) &&
+             char_edges[chain[merge_from - 1]][0].second == loop_label) {
+        --merge_from;
+      }
+      std::vector<int32_t> step_exprs(merge_from, -1);
+      for (int i = 0; i < merge_from; ++i) {
+        step_exprs[i] = emit_char_label(char_edges[chain[i]][0].second);
+      }
+      std::vector<int32_t> choices;
+      for (int j = 0; j < merge_from; ++j) {
+        if (dfa.IsEndState(chain[j]) && j >= min_length && (max_length == -1 || j <= max_length)) {
+          std::vector<int32_t> prefix(step_exprs.begin(), step_exprs.begin() + j);
+          choices.push_back(Sequence(prefix));
+        }
+      }
+      if (max_length == -1 || d <= max_length) {
+        int32_t loop_expr = emit_char_label(loop_label);
+        int eff_min = static_cast<int>(
+            std::max<int64_t>(d - merge_from, static_cast<int64_t>(min_length) - merge_from)
+        );
+        int eff_max = (max_length == -1) ? -1 : (max_length - merge_from);
+        std::vector<int32_t> tail_seq(step_exprs.begin(), step_exprs.end());
+        tail_seq.push_back(Repeat(rule_name + "_characters", loop_expr, eff_min, eff_max));
+        choices.push_back(Sequence(tail_seq));
+      }
+      if (choices.empty()) {
+        return Unsatisfiable();
+      }
+      return wrap_body(Choice(choices));
+    }
+  }
+
+  // Stage C: General product automaton over `(dfa_state, step)` for multi-state regexes and
+  // built-in formats. When `max_length == -1`, `step` saturates at `min_length`.
+  std::vector<DecodedCharLabel> unique_labels;
+  std::map<DecodedCharLabel, int> label_to_id;
+  auto intern_label = [&](const DecodedCharLabel& label) -> int {
+    auto [it, inserted] = label_to_id.emplace(label, static_cast<int>(unique_labels.size()));
+    if (inserted) {
+      unique_labels.push_back(label);
+    }
+    return it->second;
+  };
+
+  struct IndexedEdge {
+    int target;
+    int label_id;
+  };
+  std::vector<std::vector<IndexedEdge>> indexed_edges(num_states);
+  for (int u : bfs_order) {
+    indexed_edges[u].reserve(char_edges[u].size());
+    for (const auto& [v, label] : char_edges[u]) {
+      indexed_edges[u].push_back({v, intern_label(label)});
+    }
+  }
+
+  struct ProductNode {
+    int dfa_state;
+    int step;
+    bool accepting;
+    std::vector<std::pair<int, int>> edges;  // (label_id, target_prod_id)
+  };
+  auto pack_key = [](int state, int step) -> uint64_t {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(state)) << 32) |
+           static_cast<uint32_t>(step);
+  };
+
+  std::unordered_map<uint64_t, int> prod_map;
+  std::vector<ProductNode> prod_nodes;
+  auto get_or_add_prod = [&](int state, int step) -> int {
+    uint64_t key = pack_key(state, step);
+    auto it = prod_map.find(key);
+    if (it != prod_map.end()) return it->second;
+    int id = static_cast<int>(prod_nodes.size());
+    prod_map.emplace(key, id);
+    prod_nodes.push_back({state, step, dfa.IsEndState(state) && step >= min_length, {}});
+    return id;
+  };
+
+  get_or_add_prod(start, 0);
+  for (size_t idx = 0; idx < prod_nodes.size(); ++idx) {
+    int state = prod_nodes[idx].dfa_state;
+    int step = prod_nodes[idx].step;
+    if (max_length != -1 && step == max_length) continue;
+    int next_step = (max_length != -1) ? (step + 1) : (step < min_length ? step + 1 : min_length);
+    for (const auto& edge : indexed_edges[state]) {
+      uint64_t key = pack_key(edge.target, next_step);
+      if (prod_map.find(key) == prod_map.end() && prod_nodes.size() >= kMaxExploredProductStates) {
+        return warn_and_fallback();
+      }
+      int target_id = get_or_add_prod(edge.target, next_step);
+      prod_nodes[idx].edges.emplace_back(edge.label_id, target_id);
+    }
+  }
+
+  // Prune product states that cannot reach an accepting `(state, step >= min_length)` node.
+  const int num_prod = static_cast<int>(prod_nodes.size());
+  std::vector<std::vector<int>> prod_preds(num_prod);
+  std::vector<bool> prod_productive(num_prod, false);
+  std::vector<int> prod_worklist;
+  for (int p = 0; p < num_prod; ++p) {
+    if (prod_nodes[p].accepting) {
+      prod_productive[p] = true;
+      prod_worklist.push_back(p);
+    }
+    for (const auto& [label_id, target] : prod_nodes[p].edges) {
+      static_cast<void>(label_id);
+      prod_preds[target].push_back(p);
+    }
+  }
+  for (size_t idx = 0; idx < prod_worklist.size(); ++idx) {
+    for (int pred : prod_preds[prod_worklist[idx]]) {
+      if (!prod_productive[pred]) {
+        prod_productive[pred] = true;
+        prod_worklist.push_back(pred);
+      }
+    }
+  }
+  if (!prod_productive[0]) {
+    return Unsatisfiable();
+  }
+
+  std::vector<int> compact_id(num_prod, -1);
+  std::vector<int> active_nodes;
+  for (int p = 0; p < num_prod; ++p) {
+    if (prod_productive[p]) {
+      compact_id[p] = static_cast<int>(active_nodes.size());
+      active_nodes.push_back(p);
+    }
+  }
+
+  // Single-pass bottom-up deduplication in reverse `step` order (O(N log N) total). When
+  // `max_length != -1`, every outgoing edge strictly increases `step`, so the product graph is a
+  // layered DAG. When `max_length == -1`, the saturated `step == min_length` layer mirrors the
+  // already-minimized `dfa` (at most `num_states` nodes), and every lower `step` transitions
+  // strictly upward to `step + 1`.
+  const int num_active = static_cast<int>(active_nodes.size());
+  std::vector<int> reverse_step_order(num_active);
+  for (int i = 0; i < num_active; ++i) reverse_step_order[i] = i;
+  std::sort(reverse_step_order.begin(), reverse_step_order.end(), [&](int a, int b) {
+    return prod_nodes[active_nodes[a]].step > prod_nodes[active_nodes[b]].step;
+  });
+
+  using StateSig = std::pair<bool, std::vector<std::pair<int, int>>>;
+  std::map<StateSig, int> sig_to_group;
+  std::vector<int> group_of(num_active, -1);
+  int num_groups = 0;
+  for (int i : reverse_step_order) {
+    const auto& node = prod_nodes[active_nodes[i]];
+    if (max_length == -1 && node.step == min_length) {
+      group_of[i] = num_groups++;
+    } else {
+      std::vector<std::pair<int, int>> norm_edges;
+      norm_edges.reserve(node.edges.size());
+      for (const auto& [label_id, raw_target] : node.edges) {
+        if (compact_id[raw_target] != -1) {
+          norm_edges.emplace_back(label_id, group_of[compact_id[raw_target]]);
+        }
+      }
+      std::sort(norm_edges.begin(), norm_edges.end());
+      norm_edges.erase(std::unique(norm_edges.begin(), norm_edges.end()), norm_edges.end());
+      StateSig sig{node.accepting, std::move(norm_edges)};
+      auto [it, inserted] = sig_to_group.emplace(std::move(sig), num_groups);
+      if (inserted) ++num_groups;
+      group_of[i] = it->second;
+    }
+    if (static_cast<size_t>(num_groups) > kMaxProductRules) {
+      return warn_and_fallback();
+    }
+  }
+
+  std::vector<int> group_rep(num_groups, -1);
+  for (int i = 0; i < num_active; ++i) {
+    if (group_rep[group_of[i]] == -1) {
+      group_rep[group_of[i]] = i;
+    }
+  }
+
+  std::vector<int32_t> label_exprs(unique_labels.size(), -1);
+  auto get_label_expr = [&](int label_id) -> int32_t {
+    if (label_exprs[label_id] == -1) {
+      label_exprs[label_id] = emit_char_label(unique_labels[label_id]);
+    }
+    return label_exprs[label_id];
+  };
+
+  std::vector<int32_t> rules(num_groups, -1);
+  int start_group = group_of[compact_id[0]];
+  rules[start_group] = builder_.AddEmptyRuleWithHint(rule_name + "_bounded");
+  std::vector<int> pending{start_group};
+  for (size_t idx = 0; idx < pending.size(); ++idx) {
+    int g = pending[idx];
+    const auto& rep_node = prod_nodes[active_nodes[group_rep[g]]];
+    std::vector<std::pair<int, int>> edges;
+    for (const auto& [label_id, raw_target] : rep_node.edges) {
+      if (compact_id[raw_target] != -1) {
+        edges.emplace_back(group_of[compact_id[raw_target]], label_id);
+      }
+    }
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+
+    std::vector<int32_t> choices;
+    // Keep the closing quote on accepting states for JSON strings (see ExcludingString).
+    if (rep_node.accepting) {
+      choices.push_back(json_string ? ByteString("\"") : Empty());
+    }
+
+    // Merge multiple labels targeting the same group into one Choice transition.
+    for (size_t e = 0; e < edges.size();) {
+      int target_g = edges[e].first;
+      std::vector<int32_t> step_choices;
+      while (e < edges.size() && edges[e].first == target_g) {
+        step_choices.push_back(get_label_expr(edges[e].second));
+        ++e;
+      }
+      if (rules[target_g] == -1) {
+        rules[target_g] = builder_.AddEmptyRuleWithHint(rule_name + "_bounded");
+        pending.push_back(target_g);
+      }
+      choices.push_back(Sequence({Choice(step_choices), RuleRef(rules[target_g])}));
+    }
+    if (choices.empty()) {
+      choices.push_back(Unsatisfiable());
+    }
+    builder_.UpdateRuleBody(rules[g], Choice(choices));
+  }
+
+  return json_string ? Sequence({ByteString("\""), RuleRef(rules[start_group])})
+                     : RuleRef(rules[start_group]);
+}
+
 int32_t JSONSchemaConverter::GenerateInteger(
     const IntegerSpec& spec, const std::string& rule_name
 ) {
@@ -2978,10 +3857,21 @@ int32_t JSONSchemaConverter::GenerateNumber(const NumberSpec& spec, const std::s
 }
 
 int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::string& rule_name) {
+  const bool has_length = spec.min_length != 0 || spec.max_length != -1;
   // Check for format
   if (spec.format.has_value()) {
     auto regex = JSONFormatToRegexPattern(*spec.format);
     if (regex.has_value()) {
+      if (has_length) {
+        return GenerateBoundedRegex(
+            *regex,
+            spec.min_length,
+            spec.max_length,
+            /*json_string=*/true,
+            /*is_format=*/true,
+            rule_name
+        );
+      }
       // The built-in format regexes use constructs that the FSM regex engine does not fully
       // support yet (e.g. quoted email local parts), so they keep the CFG expansion.
       return Sequence({ByteString("\""), RegexExpression(*regex, false, true), ByteString("\"")});
@@ -2989,6 +3879,16 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
   }
   // Check for pattern
   if (spec.pattern.has_value()) {
+    if (has_length) {
+      return GenerateBoundedRegex(
+          *spec.pattern,
+          spec.min_length,
+          spec.max_length,
+          /*json_string=*/true,
+          /*is_format=*/false,
+          rule_name
+      );
+    }
     return Sequence(
         {ByteString("\""), RegexExpression(*spec.pattern, /*json_string=*/true), ByteString("\"")}
     );
@@ -2998,7 +3898,7 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
   // (about 18 rules per character for three markers), so the string keeps only the exclusions.
   // Exclusions apply only to the strings without pattern and format above: those constraints
   // are the schema's own contract for the string.
-  if (spec.min_length != 0 || spec.max_length != -1) {
+  if (has_length) {
     if (!excludes_.empty()) {
       WarnDroppedLengthConstraints(spec, rule_name);
     } else {
@@ -4312,16 +5212,36 @@ int32_t XMLToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
   if (nested_object_level_ <= 1) {
+    const bool bounded = spec.min_length != 0 || spec.max_length != -1;
     if (spec.format.has_value()) {
       auto regex = JSONFormatToRegexPattern(*spec.format, /*raw_string=*/true);
       if (regex.has_value()) {
+        if (bounded) {
+          return GenerateBoundedRegex(
+              *regex,
+              spec.min_length,
+              spec.max_length,
+              /*json_string=*/false,
+              /*is_format=*/true,
+              rule_name
+          );
+        }
         return RegexExpression(*regex, false, true);
       }
     }
     if (spec.pattern.has_value()) {
+      if (bounded) {
+        return GenerateBoundedRegex(
+            *spec.pattern,
+            spec.min_length,
+            spec.max_length,
+            /*json_string=*/false,
+            /*is_format=*/false,
+            rule_name
+        );
+      }
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
-    const bool bounded = spec.min_length != 0 || spec.max_length != -1;
     if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
       return GenerateGLMBoundedString(spec, rule_name);
     }
