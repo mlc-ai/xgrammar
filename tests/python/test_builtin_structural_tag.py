@@ -4195,6 +4195,49 @@ def test_inkling_2_shared_ref_normalization_keeps_original_root_and_names():
     assert json.dumps(schema) == original
 
 
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("wrapper", [None, "anyOf", "oneOf", "allOf", "$ref", "shared"])
+def test_inkling_2_object_literals_sort_only_outer_keys(keyword, wrapper):
+    value = {"z": {"y": 1, "b": 2}, "a": 3}
+    literal = {keyword: value if keyword == "const" else [value, {"z": 4, "a": 5}]}
+    schema = literal
+    if wrapper == "$ref":
+        schema = {"$ref": "#/$defs/Args", "$defs": {"Args": literal}}
+    elif wrapper == "shared":
+        schema = {"anyOf": [{"$ref": "#/$defs/Args"}] * 2, "$defs": {"Args": literal}}
+    elif wrapper:
+        schema = {wrapper: [literal]}
+    original = json.dumps(schema)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"a":3,"z":{"y":1,"b":2}}')
+    assert not accepts('{"z":{"y":1,"b":2},"a":3}')
+    assert not accepts('{"a":3,"z":{"b":2,"y":1}}')
+    if keyword == "enum":
+        assert accepts('{"a":5,"z":4}')
+    if wrapper == "shared":
+        normalized = _inkling_2_arguments_schema(schema)
+        left, right = normalized["anyOf"]
+        assert left == right
+        assert "$ref" in left
+    assert json.dumps(schema) == original
+
+
+def test_inkling_2_literal_normalization_preserves_nonobjects_and_instance_data():
+    # Keys inside literal values are data, even when they spell schema keywords.
+    value = {"z": {"$ref": "#", "a": 1}, "$ref": "literal"}
+    schema = {"enum": [value, None, 7, "text", [value]]}
+    original = json.dumps(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert list(normalized["enum"][0]) == ["$ref", "z"]
+    assert json.dumps(normalized["enum"][0]["z"]) == json.dumps(value["z"])
+    assert json.dumps(normalized["enum"][1:]) == json.dumps(schema["enum"][1:])
+    assert json.dumps(schema) == original
+    for value in (None, 7, "text", [value]):
+        schema = {"const": value}
+        assert _inkling_2_arguments_schema(schema) is schema
+
+
 def test_inkling_2_top_level_keys_sort_by_code_point():
     """The template's dictsort is case-sensitive, so uppercase keys come first."""
     schema = {

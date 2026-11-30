@@ -3497,8 +3497,8 @@ def _inkling_2_arguments_schema(
     """Match the chat template, which renders ``args`` as an object with sorted top-level keys.
 
     Only the top-level object is changed: follow ``$ref`` and recursively traverse
-    ``anyOf``/``oneOf``/``allOf`` to sort their object ``properties``. Nested property schemas,
-    including the ``$defs`` they refer to, keep their order.
+    ``anyOf``/``oneOf``/``allOf`` to sort their object ``properties``, ``const`` and ``enum``
+    values. Nested property schemas, including the ``$defs`` they refer to, keep their order.
     """
     if parameters is True or parameters == {}:
         return {"type": "object"}
@@ -3647,8 +3647,18 @@ def _inkling_2_normalize_arguments_schema(
 
     result = dict(schema)
     changed = False
-    if isinstance(schema.get("properties"), dict):
-        result["properties"] = dict(sorted(schema["properties"].items()))
+    # Sort only this object's keys; nested values and property schemas stay intact.
+    for key in ("properties", "const"):
+        if isinstance(schema.get(key), dict):
+            result[key] = dict(sorted(schema[key].items()))
+            changed = True
+    if isinstance(schema.get("enum"), list) and any(
+        isinstance(value, dict) for value in schema["enum"]
+    ):
+        result["enum"] = [
+            dict(sorted(value.items())) if isinstance(value, dict) else value
+            for value in schema["enum"]
+        ]
         changed = True
     for key in ("anyOf", "oneOf", "allOf"):
         members = schema.get(key)
