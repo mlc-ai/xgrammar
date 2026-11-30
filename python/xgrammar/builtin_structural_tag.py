@@ -3722,9 +3722,9 @@ def get_inkling_2_structural_tag(
         <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
 
     (shown one block per line; there is no newline between blocks). The
-    thinking block comes first, then at most one text block, then one block per
-    tool call. The template writes one text block per text part of list
-    content; several text blocks in one turn are not accepted.
+    thinking block comes first, then zero or more text blocks, then one block per
+    tool call. With automatic tool choice, a thinking block alone can complete
+    the turn. An entirely empty turn is not accepted.
     ``<|content_model_end_sampling|>`` ends the turn; it is the stop token and
     therefore not part of the structural tag.
 
@@ -3783,10 +3783,14 @@ def get_inkling_2_structural_tag(
         )
 
     tools = tools or []
+    call_blocks: Optional[List[TagFormat]] = None
 
     def _calls(at_least_one: bool) -> TagsWithSeparatorFormat:
+        nonlocal call_blocks
+        if call_blocks is None:
+            call_blocks = [_call_block(tool) for tool in tools]
         return TagsWithSeparatorFormat(
-            tags=[_call_block(tool) for tool in tools],
+            tags=call_blocks,
             separator="",
             at_least_one=at_least_one,
             stop_after_first=not parallel_tool_calls,
@@ -3802,25 +3806,27 @@ def get_inkling_2_structural_tag(
         if not tools:
             raise ValueError("Forced tool choice must resolve to exactly one tool.")
         suffix_tag = SequenceFormat(
-            elements=[OptionalFormat(content=text_block), _call_block(tools[0])]
+            elements=[StarFormat(content=text_block), _call_block(tools[0])]
         )
     elif tool_choice == "required":
         if not tools:
             raise ValueError("Required tool choice needs at least one function tool.")
         suffix_tag = SequenceFormat(
-            elements=[OptionalFormat(content=text_block), _calls(at_least_one=True)]
+            elements=[StarFormat(content=text_block), _calls(at_least_one=True)]
         )
     elif tool_choice == "auto":
         if tools:
             # The answer, optionally followed by tool calls, or tool calls alone.
             suffix_tag = OrFormat(
                 elements=[
-                    SequenceFormat(elements=[text_block, _calls(at_least_one=False)]),
+                    SequenceFormat(
+                        elements=[PlusFormat(content=text_block), _calls(at_least_one=False)]
+                    ),
                     _calls(at_least_one=True),
                 ]
             )
         else:
-            suffix_tag = text_block
+            suffix_tag = PlusFormat(content=text_block)
     else:
         raise ValueError(f"Unsupported tool choice: {tool_choice}")
 
@@ -3832,6 +3838,14 @@ def get_inkling_2_structural_tag(
         reasoning_exclude_tokens=_INKLING_2_MARKER_TOKENS,
         prompt_end_with_think=False,
     )
+    if tool_choice == "auto" and prefix_tag is not None:
+        # A completed thinking block can end an automatic turn, but an absent
+        # optional thinking block must still be followed by text or a tool call.
+        thinking = prefix_tag.content if isinstance(prefix_tag, OptionalFormat) else prefix_tag
+        thinking_turn = SequenceFormat(elements=[thinking, OptionalFormat(content=suffix_tag)])
+        if reasoning == "auto":
+            return StructuralTag(format=OrFormat(elements=[thinking_turn, suffix_tag]))
+        return StructuralTag(format=thinking_turn)
     return _assemble_structural_tag(prefix_tag, suffix_tag)
 
 

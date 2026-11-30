@@ -322,7 +322,6 @@ def test_reasoning_auto_builds_for_every_model(model: str):
         "deepseek_v4_1",
         "cohere",
         "exaone",
-        "inkling_2",
     ],
 )
 def test_reasoning_auto_uses_an_optional_complete_prefix(model: str):
@@ -3683,10 +3682,13 @@ def test_inkling_2_reasoning_and_tool_choice(reasoning, policy):
     assert accepts(prefix + _INKLING_2_ANSWER + call) == (policy != "none")
     assert accepts(prefix + call + call) == (policy in ("auto", "required"))
     assert accepts(prefix + _inkling_2_call("web.find")) == (policy in ("auto", "required"))
-    # A turn has at most one text block, nothing follows the tool calls, and it is not empty.
-    assert not accepts(prefix + _INKLING_2_ANSWER + _INKLING_2_ANSWER)
+    # Multiple text parts precede calls; nothing follows the calls.
+    assert accepts(prefix + _INKLING_2_ANSWER * 2) == (policy in ("auto", "none"))
+    assert accepts(prefix + _INKLING_2_ANSWER * 2 + call) == (policy != "none")
+    assert not accepts(_INKLING_2_ANSWER + _INKLING_2_THINKING)
     assert not accepts(prefix + call + _INKLING_2_ANSWER)
-    assert not accepts(prefix)
+    assert accepts(prefix) == (bool(prefix) and policy in ("auto", "none"))
+    assert not accepts("")
     # The model opens the thinking block itself: required when enabled, optional when auto
     # and forbidden when disabled.
     body = _INKLING_2_ANSWER if policy in ("auto", "none") else call
@@ -3696,7 +3698,6 @@ def test_inkling_2_reasoning_and_tool_choice(reasoning, policy):
     assert not accepts("Plan.\n<|end_message|>" + body)
 
 
-@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
 @pytest.mark.parametrize(
     "output",
     [
@@ -3717,7 +3718,15 @@ def test_inkling_2_reasoning_and_tool_choice(reasoning, policy):
         _inkling_2_call() + "trailing text",
     ],
 )
-def test_inkling_2_rejects_invalid_calls(policy, output):
+def test_inkling_2_rejects_invalid_calls(output):
+    assert not _inkling_2_accepts(output, reasoning="disabled", tool_choice="required")
+
+
+@pytest.mark.parametrize("policy", ["auto", "forced"])
+@pytest.mark.parametrize(
+    "output", [_inkling_2_call("unknown"), _inkling_2_call(args='{"limit":"2","query":"x"}')]
+)
+def test_inkling_2_tool_choice_rejects_invalid_calls(policy, output):
     choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
     assert not _inkling_2_accepts(output, reasoning="disabled", tool_choice=choice)
 

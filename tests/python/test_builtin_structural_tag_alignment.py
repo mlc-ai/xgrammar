@@ -1022,7 +1022,8 @@ def test_inkling_2_official_tokenizer_masks(token_markers, reasoning, policy, sc
         answer_complete = text.endswith("Searching.<|end_message|>")
         call_complete = text.endswith("}<|end_message|>")
         # The turn may stop after a complete tool call, or after the answer when calls are optional.
-        can_stop = call_complete or (answer_complete and policy == "auto")
+        thinking_complete = text.endswith("Plan.<|end_message|>")
+        can_stop = call_complete or ((answer_complete or thinking_complete) and policy == "auto")
         assert allowed(bitmask, _INKLING_2_END_SAMPLING) == can_stop, (index, token_id)
         if call_complete:
             calls_done += 1
@@ -1031,6 +1032,44 @@ def test_inkling_2_official_tokenizer_masks(token_markers, reasoning, policy, sc
         assert allowed(bitmask, token_id), (index, token_id, tokenizer.decode([token_id]))
         assert matcher.accept_token(token_id), (index, token_id)
     assert calls_done == len(message["tool_calls"])
+    assert matcher.is_terminated()
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("token_markers", [False, True])
+@pytest.mark.parametrize("reasoning", ["enabled", "auto"])
+@pytest.mark.parametrize("multipart", [False, True])
+def test_inkling_2_thinking_only_and_multipart_template(token_markers, reasoning, multipart):
+    model_id, revision = _INKLING_2_MINI
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=201024)
+    tag = get_model_structural_tag("inkling_2", reasoning=reasoning, token_markers=token_markers)
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    message = {
+        "role": "assistant",
+        "reasoning_content": "Plan.",
+        "content": (
+            [{"type": "text", "text": "First."}, {"type": "text", "text": "Second."}]
+            if multipart
+            else ""
+        ),
+    }
+    prompt = tokenizer.apply_chat_template([USER_MSG], tokenize=False, add_generation_prompt=True)
+    full = tokenizer.apply_chat_template([USER_MSG, message], tokenize=False)
+    assert full.startswith(prompt)
+    ids = tokenizer.encode(full[len(prompt) :], add_special_tokens=False)
+    assert ids[-1] == _INKLING_2_END_SAMPLING
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+    for index, token_id in enumerate(ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        text = tokenizer.decode(ids[:index])
+        can_stop = text.endswith("<|end_message|>")
+        allowed_stop = bool(
+            (int(bitmask[0, _INKLING_2_END_SAMPLING // 32]) >> (_INKLING_2_END_SAMPLING % 32)) & 1
+        )
+        assert allowed_stop == can_stop
+        assert (int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1
+        assert matcher.accept_token(token_id)
     assert matcher.is_terminated()
 
 
