@@ -45,8 +45,11 @@ message(STATUS "Build C++ tests: ${XGRAMMAR_BUILD_CXX_TESTS}")
 message(STATUS "CUDA architectures: ${XGRAMMAR_CUDA_ARCHITECTURES}")
 message(STATUS "Enable C++ trace: ${XGRAMMAR_ENABLE_CPPTRACE}")
 
+# Keep MSVC warnings per-target; global CMAKE_CXX_FLAGS leak into vendored googletest/cpptrace
+# (#1110).
+set(XGRAMMAR_MSVC_WARNING_FLAGS "")
 if(MSVC)
-  set(CMAKE_CXX_FLAGS "/Wall ${CMAKE_CXX_FLAGS}")
+  set(XGRAMMAR_MSVC_WARNING_FLAGS /Wall)
 else()
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "-O3 ${CMAKE_CXX_FLAGS}")
@@ -79,6 +82,7 @@ file(GLOB_RECURSE XGRAMMAR_SOURCES_PATH CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}
 list(FILTER XGRAMMAR_SOURCES_PATH EXCLUDE REGEX "/cpp/tvm_ffi/.*\\.cc$")
 
 add_library(xgrammar STATIC ${XGRAMMAR_SOURCES_PATH})
+target_compile_options(xgrammar PRIVATE ${XGRAMMAR_MSVC_WARNING_FLAGS})
 target_include_directories(xgrammar PUBLIC include)
 target_include_directories(xgrammar SYSTEM PUBLIC ${XGRAMMAR_INCLUDE_PATH})
 
@@ -122,6 +126,7 @@ if(XGRAMMAR_BUILD_CXX_TESTS)
   enable_testing()
 
   add_executable(xgrammar_test ${XGRAMMAR_TEST_SOURCES_PATH})
+  target_compile_options(xgrammar_test PRIVATE ${XGRAMMAR_MSVC_WARNING_FLAGS})
   target_include_directories(xgrammar_test PUBLIC ${PROJECT_SOURCE_DIR}/cpp)
   target_link_libraries(xgrammar_test xgrammar gtest gmock gtest_main)
 
