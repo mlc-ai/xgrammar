@@ -103,16 +103,23 @@ int32_t GemmaToolCallingConverter::GemmaRegexBody(
 int32_t GemmaToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
+  const bool bounded = spec.min_length != 0 || spec.max_length != -1;
   if (spec.format.has_value()) {
     auto regex = JSONFormatToRegexPattern(*spec.format, /*raw_string=*/true);
     if (regex.has_value()) {
+      if (bounded) {
+        WarnDroppedLengthConstraints(spec, rule_name);
+      }
       return GemmaString(GemmaRegexBody(*regex, rule_name + "_format"));
     }
   }
   if (spec.pattern.has_value()) {
+    if (bounded) {
+      WarnDroppedLengthConstraints(spec, rule_name);
+    }
     return GemmaString(GemmaRegexBody(*spec.pattern, rule_name + "_pattern"));
   }
-  if (spec.min_length != 0 || spec.max_length != -1) {
+  if (bounded) {
     // The delimiter is an exclusion, so the bounds are dropped as in the other styles: unrolling
     // the exclusion automaton per character costs the compiler ~35 ms per character of the bound.
     WarnDroppedLengthConstraints(spec, rule_name);
@@ -247,6 +254,9 @@ int32_t GemmaToolCallingConverter::CreatePropertyNamesKeyRule(
   // Constrain the bare key by a propertyNames pattern or by its enum/const literals; otherwise
   // keep the identifier rule. Other propertyNames constraints do not apply to unquoted keys.
   if (auto* string_spec = std::get_if<StringSpec>(&property_names->spec)) {
+    if (string_spec->min_length != 0 || string_spec->max_length != -1) {
+      WarnDroppedLengthConstraints(*string_spec, rule_name_hint);
+    }
     if (string_spec->pattern.has_value()) {
       return CreatePatternKeyRule(*string_spec->pattern, rule_name_hint);
     }
