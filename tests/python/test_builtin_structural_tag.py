@@ -4,7 +4,7 @@ import copy
 import json
 import re
 import time
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 
 import pytest
 from tokenizer_utils import load_tokenizer
@@ -12,6 +12,8 @@ from tokenizer_utils import load_tokenizer
 import xgrammar as xgr
 from xgrammar.builtin_structural_tag import (
     _bind_marker_tokens,
+    _inkling_2_arguments_schema,
+    _resolve_json_pointer,
     _structural_tag_marker_tokens,
     _structural_tag_registry,
     get_cohere_structural_tag,
@@ -3652,6 +3654,14 @@ def _inkling_2_accepts(output: str, tools: Any = _INKLING_2_TOOLS, **kwargs: Any
     return _is_grammar_accept_string(xgr.Grammar.from_structural_tag(tag), output)
 
 
+def _inkling_2_argument_acceptor(tools: Any, **kwargs: Any) -> Callable[[str], bool]:
+    tag = get_model_structural_tag(
+        "inkling_2", tools=tools, reasoning="disabled", tool_choice="required", **kwargs
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    return lambda args: _is_grammar_accept_string(grammar, _inkling_2_call(args=args))
+
+
 @pytest.mark.parametrize("reasoning", ["enabled", "disabled", "auto"])
 @pytest.mark.parametrize("policy", ["auto", "required", "forced", "none"])
 def test_inkling_2_reasoning_and_tool_choice(reasoning, policy):
@@ -3732,14 +3742,7 @@ def test_inkling_2_argument_key_order(any_order):
     tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
     original = copy.deepcopy(tools)
 
-    def accepts(args: str) -> bool:
-        return _inkling_2_accepts(
-            _inkling_2_call(args=args),
-            tools=tools,
-            reasoning="disabled",
-            tool_choice="required",
-            any_order=any_order,
-        )
+    accepts = _inkling_2_argument_acceptor(tools, any_order=any_order)
 
     assert accepts('{"filter":{"unit":"C","days":2},"query":"x"}')
     assert accepts('{"query":"x","filter":{"unit":"C","days":2}}') == any_order
@@ -3784,35 +3787,55 @@ def test_inkling_2_argument_strings_follow_exclude_special_tokens():
     assert _inkling_2_accepts(output, exclude_special_tokens=False, **kwargs)
 
 
-@pytest.mark.parametrize(
-    "parameters", [None, {}, {"type": "object", "properties": {}, "additionalProperties": False}]
-)
-def test_inkling_2_empty_arguments(parameters):
-    tools = [{"type": "function", "function": {"name": "run", "parameters": parameters}}]
-    output = _inkling_2_call("run", "{}")
-    assert _inkling_2_accepts(output, tools=tools, reasoning="disabled", tool_choice="required")
+def test_inkling_2_empty_arguments():
+    parameters = {"type": "object", "properties": {}, "additionalProperties": False}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": parameters}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts("{}")
+    assert not accepts('{"extra":1}')
 
 
 @pytest.mark.parametrize(
     "function",
     [
         {"name": "search"},
+        {"name": "search", "parameters": None},
         {"name": "search", "parameters": {}},
+        {"name": "search", "parameters": {"description": "Tool arguments"}},
+        {
+            "name": "search",
+            "parameters": {
+                "title": "Arguments",
+                "description": "Tool arguments",
+                "$comment": "Metadata only",
+                "$defs": {"Unused": {"type": "string"}},
+                "default": {},
+                "examples": [{"nested": {"$ref": "literal data"}}],
+                "deprecated": False,
+                "readOnly": False,
+                "writeOnly": True,
+            },
+        },
         {"name": "search", "parameters": _INKLING_2_SCHEMA, "strict": False},
     ],
 )
 def test_inkling_2_unconstrained_parameters(function):
+    original = copy.deepcopy(function)
     tools = [{"type": "function", "function": function}]
 
-    def accepts(args: str) -> bool:
-        return _inkling_2_accepts(
-            _inkling_2_call(args=args), tools=tools, reasoning="disabled", tool_choice="required"
-        )
+    accepts = _inkling_2_argument_acceptor(tools)
 
+    assert accepts("{}")
     assert accepts('{"extra":["free",1]}')
     # The template renders arguments only as an object.
     for args in ("null", '"text"', "[1]", "2"):
         assert not accepts(args)
+
+    assert function == original
+    if (function.get("parameters") or {}).get("description"):
+        normalized = _inkling_2_arguments_schema(function["parameters"])
+        for key, value in function["parameters"].items():
+            assert normalized[key] == value
 
 
 _INKLING_2_ZA = {
@@ -3842,6 +3865,40 @@ _INKLING_2_Q = {
             id="oneOf-refs",
         ),
         pytest.param({"allOf": [_INKLING_2_ZA]}, id="allOf"),
+        *[
+            pytest.param(
+                {"$ref": "#/$defs/Args", "$defs": {"Args": {keyword: [_INKLING_2_ZA]}}},
+                id=f"ref-{keyword}",
+            )
+            for keyword in ("anyOf", "oneOf", "allOf")
+        ],
+        pytest.param(
+            {
+                "$ref": "#/$defs/Args",
+                "$defs": {
+                    "Args": {"anyOf": [{"oneOf": [{"$ref": "#/$defs/ZA"}]}]},
+                    "ZA": {"allOf": [_INKLING_2_ZA]},
+                },
+            },
+            id="ref-nested-combinators",
+        ),
+        pytest.param(
+            {
+                "anyOf": [{"$ref": "#/$defs/Args"}, {"$ref": "#/$defs/Args"}],
+                "$defs": {"Args": {"anyOf": [_INKLING_2_ZA]}},
+            },
+            id="ref-shared-branches",
+        ),
+        pytest.param(
+            {
+                "$ref": "#/$defs/0",
+                "$defs": {
+                    **{str(i): {"$ref": f"#/$defs/{i + 1}"} for i in range(12)},
+                    "12": {"anyOf": [_INKLING_2_ZA]},
+                },
+            },
+            id="ref-long-chain",
+        ),
         pytest.param({"$ref": "#/$defs/Z%20A", "$defs": {"Z A": _INKLING_2_ZA}}, id="ref-percent"),
         pytest.param(
             {"$ref": "#/$defs/U/anyOf/0", "$defs": {"U": {"anyOf": [_INKLING_2_ZA]}}},
@@ -3865,20 +3922,41 @@ _INKLING_2_Q = {
     ],
 )
 def test_inkling_2_top_level_key_order_through_root_ref_and_combinators(schema):
+    _check_inkling_2_top_level_key_order(schema)
+
+
+def _check_inkling_2_top_level_key_order(schema):
     tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
     original = copy.deepcopy(tools)
 
-    def accepts(args: str) -> bool:
-        return _inkling_2_accepts(
-            _inkling_2_call(args=args), tools=tools, reasoning="disabled", tool_choice="required"
-        )
+    accepts = _inkling_2_argument_acceptor(tools)
 
     assert accepts('{"a":"1","z":"2"}')
     assert not accepts('{"z":"2","a":"1"}')
     assert tools == original
 
 
-def test_inkling_2_root_ref_keeps_nested_key_order():
+@pytest.mark.parametrize(
+    "annotation,value",
+    [
+        ("default", {"z": "Z", "a": "A"}),
+        ("examples", [{"z": "Z", "a": "A"}]),
+        ("deprecated", False),
+        ("readOnly", False),
+        ("writeOnly", True),
+    ],
+)
+def test_inkling_2_root_ref_annotations_preserve_sorting(annotation, value):
+    schema = {"$ref": "#/$defs/ZA", "$defs": {"ZA": _INKLING_2_ZA}, annotation: value}
+    original = copy.deepcopy(schema)
+    _check_inkling_2_top_level_key_order(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized[annotation] == value
+    assert schema == original
+
+
+@pytest.mark.parametrize("through_combinator", [False, True])
+def test_inkling_2_root_ref_keeps_nested_key_order(through_combinator):
     schema = {
         "$ref": "#/$defs/Root",
         "$defs": {
@@ -3896,18 +3974,17 @@ def test_inkling_2_root_ref_keeps_nested_key_order():
             },
         },
     }
+    if through_combinator:
+        schema["$defs"]["Root"] = {"anyOf": [schema["$defs"]["Root"]]}
     tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
 
-    def accepts(args: str) -> bool:
-        return _inkling_2_accepts(
-            _inkling_2_call(args=args), tools=tools, reasoning="disabled", tool_choice="required"
-        )
+    accepts = _inkling_2_argument_acceptor(tools)
 
     assert accepts('{"n":{"y":"1","b":"2"},"z":"3"}')
     assert not accepts('{"n":{"b":"2","y":"1"},"z":"3"}')
 
 
-def test_inkling_2_root_ref_with_sibling_keywords_keeps_required_keys():
+def test_inkling_2_root_ref_with_sibling_keywords_preserves_constraints():
     schema = {
         "$ref": "#/$defs/A",
         "properties": {"b": {"type": "string"}},
@@ -3919,9 +3996,100 @@ def test_inkling_2_root_ref_with_sibling_keywords_keeps_required_keys():
             }
         },
     }
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    # Preserve siblings during normalization; enforcing $ref siblings is the
+    # converter's responsibility, not a side effect of argument key ordering.
+    assert normalized["properties"] == schema["properties"]
+    assert normalized["required"] == schema["required"]
+    target = _resolve_json_pointer(normalized, normalized["$ref"])
+    assert list(target["properties"]) == ["c", "z"]
+    assert schema == original
+
+
+def test_inkling_2_root_ref_with_type_sorts_only_outer_keys():
+    target = {
+        "type": "object",
+        "properties": {
+            "z": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Args"}]},
+            "a": {"type": "integer"},
+        },
+        "required": ["z", "a"],
+        "additionalProperties": False,
+    }
+    schema = {"$ref": "#/$defs/Args", "type": "object", "$defs": {"Args": target}}
+    original = copy.deepcopy(schema)
     tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
-    output = _inkling_2_call(args='{"c":"2","z":"3"}')
-    assert not _inkling_2_accepts(output, tools=tools, reasoning="disabled", tool_choice="required")
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"a":1,"z":null}')
+    assert accepts('{"a":1,"z":{"z":null,"a":2}}')
+    assert not accepts('{"z":null,"a":1}')
+    assert not accepts('{"a":1,"z":{"a":2,"z":null}}')
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized["type"] == "object"
+    assert normalized["$defs"]["Args"] == target
+    assert schema == original
+
+
+@pytest.mark.parametrize(
+    "wrapper,branch_ref",
+    [(None, False)]
+    + [
+        (wrapper, branch_ref)
+        for wrapper in ("anyOf", "oneOf", "allOf")
+        for branch_ref in (False, True)
+    ],
+)
+def test_inkling_2_recursive_root_preserves_nested_order(wrapper, branch_ref):
+    schema = {
+        "type": "object",
+        "properties": {"z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]}, "a": {"type": "integer"}},
+        "required": ["z", "a"],
+        "additionalProperties": False,
+    }
+    if wrapper:
+        if branch_ref:
+            schema["properties"]["z"]["anyOf"][1]["$ref"] = f"#/{wrapper}/0"
+        schema = {wrapper: [schema]}
+    original = copy.deepcopy(schema)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+
+    accepts = _inkling_2_argument_acceptor(tools)
+
+    assert accepts('{"a":1,"z":{"z":null,"a":2}}')
+    assert accepts('{"a":1,"z":{"z":{"z":null,"a":3},"a":2}}')
+    assert not accepts('{"a":1,"z":{"a":2,"z":null}}')
+    assert not accepts('{"z":null,"a":1}')
+    assert not accepts('{"a":1,"z":{"z":null,"a":"wrong"}}')
+    assert schema == original
+
+
+def test_inkling_2_relocated_refs_preserve_metadata_and_pointer_encoding():
+    schema = {
+        "type": "object",
+        "properties": {
+            "z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]},
+            "a": {"$ref": "#/$defs/A%20~1~0"},
+        },
+        "required": ["z", "a"],
+        "additionalProperties": False,
+        "$defs": {"__inkling_original": {"type": "boolean"}, "A /~": {"type": "integer"}},
+        "default": {"$ref": "#", "z": None, "a": 1},
+        "examples": [{"$ref": "#/$defs/A%20~1~0"}],
+    }
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized["default"] == schema["default"]
+    assert normalized["examples"] == schema["examples"]
+    assert normalized["$defs"]["__inkling_original"] == {"type": "boolean"}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    assert _inkling_2_accepts(
+        _inkling_2_call(args='{"a":1,"z":{"z":null,"a":2}}'),
+        tools=tools,
+        reasoning="disabled",
+        tool_choice="required",
+    )
+    assert schema == original
 
 
 def test_inkling_2_shared_refs_do_not_expand_the_schema():
@@ -3933,6 +4101,100 @@ def test_inkling_2_shared_refs_do_not_expand_the_schema():
     assert len(json.dumps(node.json_schema)) < 4 * len(json.dumps(schema))
 
 
+@pytest.mark.parametrize(
+    "definitions",
+    [
+        {"A": {"$ref": "#/$defs/A"}},
+        {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}},
+        {"A": {"anyOf": [{"$ref": "#/$defs/A"}, _INKLING_2_ZA]}},
+    ],
+)
+def test_inkling_2_schema_normalization_cycles(definitions):
+    schema = {"$ref": "#/$defs/A", "$defs": definitions}
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    if "anyOf" in definitions["A"]:
+        normalized = _resolve_json_pointer(normalized, normalized["$ref"])
+        assert normalized["anyOf"][0] == {"$ref": "#/$defs/A"}
+        assert list(normalized["anyOf"][1]["properties"]) == ["a", "z"]
+    else:
+        assert normalized == schema
+    assert schema == original
+
+
+def test_inkling_2_schema_normalization_preserves_shared_nested_definition():
+    schema = {
+        "$ref": "#/$defs/Args",
+        "$defs": {
+            "Args": {"anyOf": [{"$ref": "#/$defs/Shared"}]},
+            "Shared": {
+                "type": "object",
+                "properties": {"z": {"$ref": "#/$defs/Shared"}, "a": {"type": "string"}},
+            },
+        },
+    }
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    root = _resolve_json_pointer(normalized, normalized["$ref"])
+    shared = _resolve_json_pointer(normalized, root["anyOf"][0]["$ref"])
+    assert list(shared["properties"]) == ["a", "z"]
+    assert shared["properties"]["z"] == {"$ref": "#/$defs/Shared"}
+    assert list(normalized["$defs"]["Shared"]["properties"]) == ["z", "a"]
+    assert schema == original
+
+
+@pytest.mark.parametrize("depth", [4, 14, 28])
+def test_inkling_2_shared_acyclic_refs_stay_linear(depth):
+    definitions = {"Leaf": copy.deepcopy(_INKLING_2_ZA)}
+    target = "Leaf"
+    for index in range(depth):
+        name = f"Branch{index}"
+        definitions[name] = {"anyOf": [{"$ref": f"#/$defs/{target}"}] * 2}
+        target = name
+    schema = {"$ref": f"#/$defs/{target}", "$defs": definitions}
+    original = json.dumps(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+
+    # Measure serialized size: sharing Python dictionaries alone does not prevent
+    # exponential expansion when the schema is passed to the compiler as JSON.
+    assert len(json.dumps(normalized)) < 5 * len(original)
+    assert json.dumps(schema) == original
+    node = _resolve_json_pointer(normalized, normalized["$ref"])
+    for _ in range(depth):
+        left, right = node["anyOf"]
+        assert left == right
+        node = _resolve_json_pointer(normalized, left["$ref"])
+    assert list(node["properties"]) == ["a", "z"]
+    if depth == 4:
+        _check_inkling_2_top_level_key_order(schema)
+
+
+def test_inkling_2_shared_ref_normalization_keeps_original_root_and_names():
+    schema = {
+        "anyOf": [{"$ref": "#/$defs/Args"}] * 2,
+        "$defs": {
+            "__inkling_sorted": {"type": "integer"},
+            "Args": {
+                "type": "object",
+                "properties": {
+                    "z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]},
+                    "a": {"$ref": "#/$defs/__inkling_sorted"},
+                },
+                "required": ["z", "a"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    original = json.dumps(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized["$defs"]["__inkling_sorted"] == {"type": "integer"}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"a":1,"z":{"z":null,"a":2}}')
+    assert not accepts('{"a":1,"z":{"a":2,"z":null}}')
+    assert json.dumps(schema) == original
+
+
 def test_inkling_2_top_level_keys_sort_by_code_point():
     """The template's dictsort is case-sensitive, so uppercase keys come first."""
     schema = {
@@ -3942,9 +4204,9 @@ def test_inkling_2_top_level_keys_sort_by_code_point():
         "additionalProperties": False,
     }
     tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
-    kwargs: Dict[str, Any] = {"tools": tools, "reasoning": "disabled", "tool_choice": "required"}
-    assert _inkling_2_accepts(_inkling_2_call(args='{"B":"1","b":"2"}'), **kwargs)
-    assert not _inkling_2_accepts(_inkling_2_call(args='{"b":"2","B":"1"}'), **kwargs)
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"B":"1","b":"2"}')
+    assert not accepts('{"b":"2","B":"1"}')
 
 
 def test_inkling_2_tool_name_is_json_encoded_in_the_call_body():

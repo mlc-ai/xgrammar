@@ -1032,3 +1032,35 @@ def test_inkling_2_official_tokenizer_masks(token_markers, reasoning, policy, sc
         assert matcher.accept_token(token_id), (index, token_id)
     assert calls_done == len(message["tool_calls"])
     assert matcher.is_terminated()
+
+
+@pytest.mark.hf_token_required
+def test_inkling_2_recursive_arguments_match_template():
+    model_id, revision = _INKLING_2_MINI
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    schema = {
+        "type": "object",
+        "properties": {"z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]}, "a": {"type": "integer"}},
+        "required": ["z", "a"],
+        "additionalProperties": False,
+    }
+    tools = [{"type": "function", "function": {"name": "run", "parameters": schema}}]
+    message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {"name": "run", "arguments": {"z": {"z": None, "a": 2}, "a": 1}},
+            }
+        ],
+    }
+    prompt = tokenizer.apply_chat_template([USER_MSG], tools=tools, tokenize=False)
+    full = tokenizer.apply_chat_template([USER_MSG, message], tools=tools, tokenize=False)
+    assert full.startswith(prompt)
+    output = full[len(prompt) :].removesuffix("<|content_model_end_sampling|>")
+    assert '"args":{"a":1,"z":{"z":null,"a":2}}' in output
+    tag = get_model_structural_tag(
+        "inkling_2", tools=tools, reasoning="disabled", tool_choice="required"
+    )
+    assert _is_grammar_accept_string(xgr.Grammar.from_structural_tag(tag), output)

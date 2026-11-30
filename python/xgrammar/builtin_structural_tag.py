@@ -1,5 +1,5 @@
 import json
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
 from pydantic import TypeAdapter
@@ -3482,46 +3482,187 @@ _INKLING_2_MARKER_TOKENS = [
 
 _SCHEMA_ANNOTATIONS = {"$defs", "definitions", "$schema", "$id", "$comment", "title", "description"}
 
+_INKLING_2_SCHEMA_ANNOTATIONS = _SCHEMA_ANNOTATIONS | {
+    "default",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+}
+
 
 def _inkling_2_arguments_schema(
     parameters: Union[Dict[str, Any], bool]
 ) -> Union[Dict[str, Any], bool]:
     """Match the chat template, which renders ``args`` as an object with sorted top-level keys.
 
-    Only the top-level object is changed: a root ``$ref`` and the members of a root
-    ``anyOf``/``oneOf``/``allOf`` are resolved and their ``properties`` sorted. Nested schemas,
-    including the ``$defs`` that nested properties refer to, keep their order.
+    Only the top-level object is changed: follow ``$ref`` and recursively traverse
+    ``anyOf``/``oneOf``/``allOf`` to sort their object ``properties``. Nested property schemas,
+    including the ``$defs`` they refer to, keep their order.
     """
     if parameters is True or parameters == {}:
         return {"type": "object"}
     if not isinstance(parameters, dict):
         return parameters
-    schema = _inkling_2_sorted_object(parameters, parameters)
+    if not (parameters.keys() - _INKLING_2_SCHEMA_ANNOTATIONS):
+        return {**parameters, "type": "object", "additionalProperties": True}
+    # Keep normalized root targets separate from the original definitions used
+    # by nested values. Shared references must stay shared after serialization.
+    name = "__inkling_sorted"
+    while name in parameters.get("$defs", {}):
+        name += "_"
+    sorted_prefix = "#/$defs/" + name + "/$defs/"
+    definitions: Dict[str, Any] = {}
+    normalized = _inkling_2_normalize_arguments_schema(
+        parameters, parameters, frozenset(), {}, definitions, sorted_prefix
+    )
+    if definitions:
+        normalized = {
+            **normalized,
+            "$defs": {**normalized.get("$defs", {}), name: {"$defs": definitions}},
+        }
+    sorted_refs = {sorted_prefix + key for key in definitions}
+    if normalized is parameters:
+        return normalized
+
+    needs_original = False
+
+    def check_target(ref: str) -> str:
+        nonlocal needs_original
+        target = _resolve_json_pointer(parameters, ref)
+        if target is not None and target is not _resolve_json_pointer(normalized, ref):
+            needs_original = True
+        return ref
+
+    _inkling_2_map_schema_refs(normalized, check_target)
+    if not needs_original:
+        return normalized
+
+    # A nested reference to the root (or a changed combinator) must still see
+    # the original property order. Keep its entire reference graph together.
+    definitions = normalized.get("$defs", {})
+    name = "__inkling_original"
+    while name in definitions:
+        name += "_"
+    prefix = "#/$defs/" + name
+
+    def rebase(ref: str) -> str:
+        # Match the converter's supported document-local JSON Pointers. Leave
+        # external references and anchors unchanged rather than reinterpret them.
+        if ref not in sorted_refs and (ref == "#" or ref.startswith("#/")):
+            return prefix + ref[1:]
+        return ref
+
+    result = _inkling_2_map_schema_refs(normalized, rebase)
+    result["$defs"] = {
+        **result.get("$defs", {}),
+        name: _inkling_2_map_schema_refs(parameters, rebase),
+    }
+    return result
+
+
+def _inkling_2_map_schema_refs(schema: Any, transform: Callable[[str], str]) -> Any:
+    """Copy schema positions while leaving annotation and instance data untouched."""
+    if not isinstance(schema, dict):
+        return schema
+    result = dict(schema)
+    if isinstance(schema.get("$ref"), str):
+        result["$ref"] = transform(schema["$ref"])
+    for key in (
+        "$defs",
+        "definitions",
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+        "dependencies",
+    ):
+        if isinstance(schema.get(key), dict):
+            result[key] = {
+                name: _inkling_2_map_schema_refs(child, transform)
+                for name, child in schema[key].items()
+            }
+    for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        if isinstance(schema.get(key), list):
+            result[key] = [_inkling_2_map_schema_refs(child, transform) for child in schema[key]]
+    for key in (
+        "items",
+        "additionalItems",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+    ):
+        if key in schema:
+            child = schema[key]
+            result[key] = (
+                [_inkling_2_map_schema_refs(item, transform) for item in child]
+                if isinstance(child, list)
+                else _inkling_2_map_schema_refs(child, transform)
+            )
+    return result
+
+
+def _inkling_2_normalize_arguments_schema(
+    schema: Any,
+    root: Dict[str, Any],
+    active_refs: FrozenSet[int],
+    normalized_refs: Dict[int, Optional[str]],
+    definitions: Dict[str, Any],
+    prefix: str,
+) -> Any:
+    # References and combinators describe the same argument object. Property schemas
+    # describe nested values and deliberately are not traversed.
+    if not isinstance(schema, dict):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        # Redirect to a sorted copy instead of inlining the target, so sibling
+        # validation keywords remain intact and need not block normalization.
+        target = _resolve_json_pointer(root, ref)
+        if not isinstance(target, dict) or id(target) in active_refs:
+            return schema
+        # Different JSON Pointer spellings can resolve to the same definition.
+        target_id = id(target)
+        if target_id not in normalized_refs:
+            normalized = _inkling_2_normalize_arguments_schema(
+                target, root, active_refs | {target_id}, normalized_refs, definitions, prefix
+            )
+            if normalized is target:
+                normalized_refs[target_id] = None
+            else:
+                name = str(len(definitions))
+                definitions[name] = {
+                    key: value
+                    for key, value in normalized.items()
+                    if key not in ("$defs", "definitions")
+                }
+                normalized_refs[target_id] = prefix + name
+        normalized_ref = normalized_refs[target_id]
+        return {**schema, "$ref": normalized_ref} if normalized_ref is not None else schema
+
+    result = dict(schema)
+    changed = False
+    if isinstance(schema.get("properties"), dict):
+        result["properties"] = dict(sorted(schema["properties"].items()))
+        changed = True
     for key in ("anyOf", "oneOf", "allOf"):
         members = schema.get(key)
         if isinstance(members, list):
-            sorted_members = [_inkling_2_sorted_object(member, parameters) for member in members]
-            schema = {**schema, key: sorted_members}
-    return schema
-
-
-def _inkling_2_sorted_object(schema: Any, root: Dict[str, Any]) -> Any:
-    # Inline a $ref only when its siblings are annotations, so no keyword changes meaning,
-    # and only when the target has properties to sort.
-    resolved = schema
-    for _ in range(8):
-        if not isinstance(resolved, dict) or not isinstance(resolved.get("$ref"), str):
-            break
-        if set(resolved) - {"$ref"} - _SCHEMA_ANNOTATIONS:
-            break
-        target = _resolve_json_pointer(root, resolved["$ref"])
-        if not isinstance(target, dict):
-            break
-        own = {key: value for key, value in target.items() if key not in ("$defs", "definitions")}
-        resolved = {**own, **{key: value for key, value in resolved.items() if key != "$ref"}}
-    if isinstance(resolved, dict) and isinstance(resolved.get("properties"), dict):
-        return {**resolved, "properties": dict(sorted(resolved["properties"].items()))}
-    return schema
+            normalized = [
+                _inkling_2_normalize_arguments_schema(
+                    member, root, active_refs, normalized_refs, definitions, prefix
+                )
+                for member in members
+            ]
+            if any(new is not old for new, old in zip(normalized, members)):
+                result[key] = normalized
+                changed = True
+    return result if changed else schema
 
 
 def _resolve_json_pointer(root: Dict[str, Any], ref: str) -> Any:
