@@ -278,7 +278,9 @@
         </div>
         <article role="main" id="furo-main-content">
           <h1>Source code for xgrammar.builtin_structural_tag</h1><div class="highlight"><pre>
-<span></span><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
+<span></span><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">FrozenSet</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">urllib.parse</span><span class="w"> </span><span class="kn">import</span> <span class="n">unquote</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">TypeAdapter</span>
 
@@ -496,7 +498,7 @@
 <span class="sd">        free-text spans constrained to exclude those tokens. Set to ``False``</span>
 <span class="sd">        to allow them to appear as plain text. For models that have no special</span>
 <span class="sd">        tokens to exclude (such as ``"harmony"``), this has no effect.</span>
-<span class="sd">        For Kimi-K3, this also applies to tool-argument string values without</span>
+<span class="sd">        For Kimi-K3, Gemma 4, Muse and Inkling 2, this also applies to tool-argument string values without</span>
 <span class="sd">        ``pattern``/``format`` and to property names, nested JSON strings included;</span>
 <span class="sd">        ``minLength``/``maxLength`` on such strings are dropped with a warning.</span>
 <span class="sd">    max_whitespace_cnt : Optional[int]</span>
@@ -517,7 +519,7 @@
 <span class="sd">    token_markers : bool</span>
 <span class="sd">        Whether to match the control markers (``&lt;tool_call&gt;``, ``&lt;/think&gt;``, ...) as their</span>
 <span class="sd">        dedicated tokens instead of as strings, for output parsers that recognise the markers by</span>
-<span class="sd">        token ID. Supported for ``"glm_4_7"``, ``"qwen_3"``,</span>
+<span class="sd">        token ID. Supported for ``"glm_4_7"``, ``"inkling_2"``, ``"muse"``, ``"qwen_3"``,</span>
 <span class="sd">        ``"qwen_3_5"`` and ``"qwen_3_coder"``. Default: ``False``.</span>
 
 <span class="sd">    Notes</span>
@@ -3801,6 +3803,397 @@
     <span class="k">if</span> <span class="n">reasoning</span> <span class="o">==</span> <span class="s2">"enabled"</span><span class="p">:</span>
         <span class="n">elements</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">_text_message</span><span class="p">(</span><span class="s2">"self"</span><span class="p">))</span>
     <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">SequenceFormat</span><span class="p">(</span><span class="n">elements</span><span class="o">=</span><span class="n">elements</span><span class="p">))</span></div>
+
+
+
+<span class="n">_INKLING_2_MARKER_TOKENS</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="s2">"&lt;|message_model|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|message_user|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|message_system|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|message_tool|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_text|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_thinking|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_image|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_xml|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_tool_error|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_invoke_tool_json|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_invoke_tool_text|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|end_message|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|content_model_end_sampling|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|begin_of_text|&gt;"</span><span class="p">,</span>
+    <span class="s2">"&lt;|endoftext|&gt;"</span><span class="p">,</span>
+<span class="p">]</span>
+
+
+<span class="n">_SCHEMA_ANNOTATIONS</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"$defs"</span><span class="p">,</span> <span class="s2">"definitions"</span><span class="p">,</span> <span class="s2">"$schema"</span><span class="p">,</span> <span class="s2">"$id"</span><span class="p">,</span> <span class="s2">"$comment"</span><span class="p">,</span> <span class="s2">"title"</span><span class="p">,</span> <span class="s2">"description"</span><span class="p">}</span>
+
+<span class="n">_INKLING_2_SCHEMA_ANNOTATIONS</span> <span class="o">=</span> <span class="n">_SCHEMA_ANNOTATIONS</span> <span class="o">|</span> <span class="p">{</span>
+    <span class="s2">"default"</span><span class="p">,</span>
+    <span class="s2">"examples"</span><span class="p">,</span>
+    <span class="s2">"deprecated"</span><span class="p">,</span>
+    <span class="s2">"readOnly"</span><span class="p">,</span>
+    <span class="s2">"writeOnly"</span><span class="p">,</span>
+<span class="p">}</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_inkling_2_arguments_schema</span><span class="p">(</span>
+    <span class="n">parameters</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="nb">bool</span><span class="p">]</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="nb">bool</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Match the chat template, which renders ``args`` as an object with sorted top-level keys.</span>
+
+<span class="sd">    Only the top-level object is changed: follow ``$ref`` and recursively traverse</span>
+<span class="sd">    ``anyOf``/``oneOf``/``allOf`` to sort their object ``properties``, ``const`` and ``enum``</span>
+<span class="sd">    values. Nested property schemas, including the ``$defs`` they refer to, keep their order.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">parameters</span> <span class="ow">is</span> <span class="kc">True</span> <span class="ow">or</span> <span class="n">parameters</span> <span class="o">==</span> <span class="p">{}:</span>
+        <span class="k">return</span> <span class="p">{</span><span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">}</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">parameters</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">parameters</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">parameters</span><span class="o">.</span><span class="n">keys</span><span class="p">()</span> <span class="o">-</span> <span class="n">_INKLING_2_SCHEMA_ANNOTATIONS</span><span class="p">):</span>
+        <span class="k">return</span> <span class="p">{</span><span class="o">**</span><span class="n">parameters</span><span class="p">,</span> <span class="s2">"type"</span><span class="p">:</span> <span class="s2">"object"</span><span class="p">,</span> <span class="s2">"additionalProperties"</span><span class="p">:</span> <span class="kc">True</span><span class="p">}</span>
+    <span class="c1"># Keep normalized root targets separate from the original definitions used</span>
+    <span class="c1"># by nested values. Shared references must stay shared after serialization.</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="s2">"__inkling_sorted"</span>
+    <span class="k">while</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">parameters</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"$defs"</span><span class="p">,</span> <span class="p">{}):</span>
+        <span class="n">name</span> <span class="o">+=</span> <span class="s2">"_"</span>
+    <span class="n">sorted_prefix</span> <span class="o">=</span> <span class="s2">"#/$defs/"</span> <span class="o">+</span> <span class="n">name</span> <span class="o">+</span> <span class="s2">"/$defs/"</span>
+    <span class="n">definitions</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="n">normalized</span> <span class="o">=</span> <span class="n">_inkling_2_normalize_arguments_schema</span><span class="p">(</span>
+        <span class="n">parameters</span><span class="p">,</span> <span class="n">parameters</span><span class="p">,</span> <span class="nb">frozenset</span><span class="p">(),</span> <span class="p">{},</span> <span class="n">definitions</span><span class="p">,</span> <span class="n">sorted_prefix</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">definitions</span><span class="p">:</span>
+        <span class="n">normalized</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="o">**</span><span class="n">normalized</span><span class="p">,</span>
+            <span class="s2">"$defs"</span><span class="p">:</span> <span class="p">{</span><span class="o">**</span><span class="n">normalized</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"$defs"</span><span class="p">,</span> <span class="p">{}),</span> <span class="n">name</span><span class="p">:</span> <span class="p">{</span><span class="s2">"$defs"</span><span class="p">:</span> <span class="n">definitions</span><span class="p">}},</span>
+        <span class="p">}</span>
+    <span class="n">sorted_refs</span> <span class="o">=</span> <span class="p">{</span><span class="n">sorted_prefix</span> <span class="o">+</span> <span class="n">key</span> <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">definitions</span><span class="p">}</span>
+    <span class="k">if</span> <span class="n">normalized</span> <span class="ow">is</span> <span class="n">parameters</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">normalized</span>
+
+    <span class="n">needs_original</span> <span class="o">=</span> <span class="kc">False</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">check_target</span><span class="p">(</span><span class="n">ref</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="k">nonlocal</span> <span class="n">needs_original</span>
+        <span class="n">target</span> <span class="o">=</span> <span class="n">_resolve_json_pointer</span><span class="p">(</span><span class="n">parameters</span><span class="p">,</span> <span class="n">ref</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">target</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">target</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">_resolve_json_pointer</span><span class="p">(</span><span class="n">normalized</span><span class="p">,</span> <span class="n">ref</span><span class="p">):</span>
+            <span class="n">needs_original</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="n">ref</span>
+
+    <span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">normalized</span><span class="p">,</span> <span class="n">check_target</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">needs_original</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">normalized</span>
+
+    <span class="c1"># A nested reference to the root (or a changed combinator) must still see</span>
+    <span class="c1"># the original property order. Keep its entire reference graph together.</span>
+    <span class="n">definitions</span> <span class="o">=</span> <span class="n">normalized</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"$defs"</span><span class="p">,</span> <span class="p">{})</span>
+    <span class="n">name</span> <span class="o">=</span> <span class="s2">"__inkling_original"</span>
+    <span class="k">while</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">definitions</span><span class="p">:</span>
+        <span class="n">name</span> <span class="o">+=</span> <span class="s2">"_"</span>
+    <span class="n">prefix</span> <span class="o">=</span> <span class="s2">"#/$defs/"</span> <span class="o">+</span> <span class="n">name</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">rebase</span><span class="p">(</span><span class="n">ref</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="c1"># Match the converter's supported document-local JSON Pointers. Leave</span>
+        <span class="c1"># external references and anchors unchanged rather than reinterpret them.</span>
+        <span class="k">if</span> <span class="n">ref</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sorted_refs</span> <span class="ow">and</span> <span class="p">(</span><span class="n">ref</span> <span class="o">==</span> <span class="s2">"#"</span> <span class="ow">or</span> <span class="n">ref</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"#/"</span><span class="p">)):</span>
+            <span class="k">return</span> <span class="n">prefix</span> <span class="o">+</span> <span class="n">ref</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+        <span class="k">return</span> <span class="n">ref</span>
+
+    <span class="n">result</span> <span class="o">=</span> <span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">normalized</span><span class="p">,</span> <span class="n">rebase</span><span class="p">)</span>
+    <span class="n">result</span><span class="p">[</span><span class="s2">"$defs"</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="o">**</span><span class="n">result</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"$defs"</span><span class="p">,</span> <span class="p">{}),</span>
+        <span class="n">name</span><span class="p">:</span> <span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">parameters</span><span class="p">,</span> <span class="n">rebase</span><span class="p">),</span>
+    <span class="p">}</span>
+    <span class="k">return</span> <span class="n">result</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">schema</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">transform</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">str</span><span class="p">],</span> <span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Copy schema positions while leaving annotation and instance data untouched."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">schema</span>
+    <span class="n">result</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"$ref"</span><span class="p">),</span> <span class="nb">str</span><span class="p">):</span>
+        <span class="n">result</span><span class="p">[</span><span class="s2">"$ref"</span><span class="p">]</span> <span class="o">=</span> <span class="n">transform</span><span class="p">(</span><span class="n">schema</span><span class="p">[</span><span class="s2">"$ref"</span><span class="p">])</span>
+    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span>
+        <span class="s2">"$defs"</span><span class="p">,</span>
+        <span class="s2">"definitions"</span><span class="p">,</span>
+        <span class="s2">"properties"</span><span class="p">,</span>
+        <span class="s2">"patternProperties"</span><span class="p">,</span>
+        <span class="s2">"dependentSchemas"</span><span class="p">,</span>
+        <span class="s2">"dependencies"</span><span class="p">,</span>
+    <span class="p">):</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">),</span> <span class="nb">dict</span><span class="p">):</span>
+            <span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+                <span class="n">name</span><span class="p">:</span> <span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">child</span><span class="p">,</span> <span class="n">transform</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">child</span> <span class="ow">in</span> <span class="n">schema</span><span class="p">[</span><span class="n">key</span><span class="p">]</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+            <span class="p">}</span>
+    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"anyOf"</span><span class="p">,</span> <span class="s2">"oneOf"</span><span class="p">,</span> <span class="s2">"allOf"</span><span class="p">,</span> <span class="s2">"prefixItems"</span><span class="p">):</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">),</span> <span class="nb">list</span><span class="p">):</span>
+            <span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">child</span><span class="p">,</span> <span class="n">transform</span><span class="p">)</span> <span class="k">for</span> <span class="n">child</span> <span class="ow">in</span> <span class="n">schema</span><span class="p">[</span><span class="n">key</span><span class="p">]]</span>
+    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span>
+        <span class="s2">"items"</span><span class="p">,</span>
+        <span class="s2">"additionalItems"</span><span class="p">,</span>
+        <span class="s2">"additionalProperties"</span><span class="p">,</span>
+        <span class="s2">"unevaluatedProperties"</span><span class="p">,</span>
+        <span class="s2">"unevaluatedItems"</span><span class="p">,</span>
+        <span class="s2">"propertyNames"</span><span class="p">,</span>
+        <span class="s2">"contains"</span><span class="p">,</span>
+        <span class="s2">"not"</span><span class="p">,</span>
+        <span class="s2">"if"</span><span class="p">,</span>
+        <span class="s2">"then"</span><span class="p">,</span>
+        <span class="s2">"else"</span><span class="p">,</span>
+    <span class="p">):</span>
+        <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">schema</span><span class="p">:</span>
+            <span class="n">child</span> <span class="o">=</span> <span class="n">schema</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
+            <span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="p">[</span><span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">transform</span><span class="p">)</span> <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">child</span><span class="p">]</span>
+                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">child</span><span class="p">,</span> <span class="nb">list</span><span class="p">)</span>
+                <span class="k">else</span> <span class="n">_inkling_2_map_schema_refs</span><span class="p">(</span><span class="n">child</span><span class="p">,</span> <span class="n">transform</span><span class="p">)</span>
+            <span class="p">)</span>
+    <span class="k">return</span> <span class="n">result</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_inkling_2_normalize_arguments_schema</span><span class="p">(</span>
+    <span class="n">schema</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
+    <span class="n">root</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span>
+    <span class="n">active_refs</span><span class="p">:</span> <span class="n">FrozenSet</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
+    <span class="n">normalized_refs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]],</span>
+    <span class="n">definitions</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span>
+    <span class="n">prefix</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+    <span class="c1"># References and combinators describe the same argument object. Property schemas</span>
+    <span class="c1"># describe nested values and deliberately are not traversed.</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">schema</span>
+    <span class="n">ref</span> <span class="o">=</span> <span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"$ref"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">ref</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+        <span class="c1"># Redirect to a sorted copy instead of inlining the target, so sibling</span>
+        <span class="c1"># validation keywords remain intact and need not block normalization.</span>
+        <span class="n">target</span> <span class="o">=</span> <span class="n">_resolve_json_pointer</span><span class="p">(</span><span class="n">root</span><span class="p">,</span> <span class="n">ref</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">target</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">id</span><span class="p">(</span><span class="n">target</span><span class="p">)</span> <span class="ow">in</span> <span class="n">active_refs</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">schema</span>
+        <span class="c1"># Different JSON Pointer spellings can resolve to the same definition.</span>
+        <span class="n">target_id</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">target</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">target_id</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">normalized_refs</span><span class="p">:</span>
+            <span class="n">normalized</span> <span class="o">=</span> <span class="n">_inkling_2_normalize_arguments_schema</span><span class="p">(</span>
+                <span class="n">target</span><span class="p">,</span> <span class="n">root</span><span class="p">,</span> <span class="n">active_refs</span> <span class="o">|</span> <span class="p">{</span><span class="n">target_id</span><span class="p">},</span> <span class="n">normalized_refs</span><span class="p">,</span> <span class="n">definitions</span><span class="p">,</span> <span class="n">prefix</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="n">normalized</span> <span class="ow">is</span> <span class="n">target</span><span class="p">:</span>
+                <span class="n">normalized_refs</span><span class="p">[</span><span class="n">target_id</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">name</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">definitions</span><span class="p">))</span>
+                <span class="n">definitions</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+                    <span class="n">key</span><span class="p">:</span> <span class="n">value</span>
+                    <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">normalized</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="n">key</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"$defs"</span><span class="p">,</span> <span class="s2">"definitions"</span><span class="p">)</span>
+                <span class="p">}</span>
+                <span class="n">normalized_refs</span><span class="p">[</span><span class="n">target_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">prefix</span> <span class="o">+</span> <span class="n">name</span>
+        <span class="n">normalized_ref</span> <span class="o">=</span> <span class="n">normalized_refs</span><span class="p">[</span><span class="n">target_id</span><span class="p">]</span>
+        <span class="k">return</span> <span class="p">{</span><span class="o">**</span><span class="n">schema</span><span class="p">,</span> <span class="s2">"$ref"</span><span class="p">:</span> <span class="n">normalized_ref</span><span class="p">}</span> <span class="k">if</span> <span class="n">normalized_ref</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">schema</span>
+
+    <span class="n">result</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">schema</span><span class="p">)</span>
+    <span class="n">changed</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="c1"># Sort only this object's keys; nested values and property schemas stay intact.</span>
+    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"properties"</span><span class="p">,</span> <span class="s2">"const"</span><span class="p">):</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">),</span> <span class="nb">dict</span><span class="p">):</span>
+            <span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">schema</span><span class="p">[</span><span class="n">key</span><span class="p">]</span><span class="o">.</span><span class="n">items</span><span class="p">()))</span>
+            <span class="n">changed</span> <span class="o">=</span> <span class="kc">True</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"enum"</span><span class="p">),</span> <span class="nb">list</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">for</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">schema</span><span class="p">[</span><span class="s2">"enum"</span><span class="p">]</span>
+    <span class="p">):</span>
+        <span class="n">result</span><span class="p">[</span><span class="s2">"enum"</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="nb">dict</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">value</span><span class="o">.</span><span class="n">items</span><span class="p">()))</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="k">else</span> <span class="n">value</span>
+            <span class="k">for</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">schema</span><span class="p">[</span><span class="s2">"enum"</span><span class="p">]</span>
+        <span class="p">]</span>
+        <span class="n">changed</span> <span class="o">=</span> <span class="kc">True</span>
+    <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"anyOf"</span><span class="p">,</span> <span class="s2">"oneOf"</span><span class="p">,</span> <span class="s2">"allOf"</span><span class="p">):</span>
+        <span class="n">members</span> <span class="o">=</span> <span class="n">schema</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">members</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+            <span class="n">normalized</span> <span class="o">=</span> <span class="p">[</span>
+                <span class="n">_inkling_2_normalize_arguments_schema</span><span class="p">(</span>
+                    <span class="n">member</span><span class="p">,</span> <span class="n">root</span><span class="p">,</span> <span class="n">active_refs</span><span class="p">,</span> <span class="n">normalized_refs</span><span class="p">,</span> <span class="n">definitions</span><span class="p">,</span> <span class="n">prefix</span>
+                <span class="p">)</span>
+                <span class="k">for</span> <span class="n">member</span> <span class="ow">in</span> <span class="n">members</span>
+            <span class="p">]</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">new</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">old</span> <span class="k">for</span> <span class="n">new</span><span class="p">,</span> <span class="n">old</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">normalized</span><span class="p">,</span> <span class="n">members</span><span class="p">)):</span>
+                <span class="n">result</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">normalized</span>
+                <span class="n">changed</span> <span class="o">=</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="n">result</span> <span class="k">if</span> <span class="n">changed</span> <span class="k">else</span> <span class="n">schema</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_resolve_json_pointer</span><span class="p">(</span><span class="n">root</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="n">ref</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Resolve a local ``$ref`` the way the JSON schema converter does."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">ref</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"#"</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">pointer</span> <span class="o">=</span> <span class="n">unquote</span><span class="p">(</span><span class="n">ref</span><span class="p">[</span><span class="mi">1</span><span class="p">:])</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">pointer</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">root</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">pointer</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"/"</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">node</span><span class="p">:</span> <span class="n">Any</span> <span class="o">=</span> <span class="n">root</span>
+    <span class="k">for</span> <span class="n">part</span> <span class="ow">in</span> <span class="n">pointer</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"/"</span><span class="p">):</span>
+        <span class="n">part</span> <span class="o">=</span> <span class="n">part</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"~1"</span><span class="p">,</span> <span class="s2">"/"</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"~0"</span><span class="p">,</span> <span class="s2">"~"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="ow">and</span> <span class="n">part</span> <span class="ow">in</span> <span class="n">node</span><span class="p">:</span>
+            <span class="n">node</span> <span class="o">=</span> <span class="n">node</span><span class="p">[</span><span class="n">part</span><span class="p">]</span>
+        <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="nb">list</span><span class="p">)</span> <span class="ow">and</span> <span class="n">part</span><span class="o">.</span><span class="n">isdigit</span><span class="p">()</span> <span class="ow">and</span> <span class="nb">int</span><span class="p">(</span><span class="n">part</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">node</span><span class="p">):</span>
+            <span class="n">node</span> <span class="o">=</span> <span class="n">node</span><span class="p">[</span><span class="nb">int</span><span class="p">(</span><span class="n">part</span><span class="p">)]</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="n">node</span>
+
+
+<div class="viewcode-block" id="get_inkling_2_structural_tag">
+<a class="viewcode-back" href="../../api/python/builtin_structural_tag.html#xgrammar.builtin_structural_tag.get_inkling_2_structural_tag">[docs]</a>
+<span class="nd">@register_model_structural_tag</span><span class="p">(</span><span class="s2">"inkling_2"</span><span class="p">,</span> <span class="n">marker_tokens</span><span class="o">=</span><span class="n">_INKLING_2_MARKER_TOKENS</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_inkling_2_structural_tag</span><span class="p">(</span>
+    <span class="n">tools</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">FunctionToolParam</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">builtin_tools</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">BuiltinToolParam</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">tool_choice</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"required"</span><span class="p">,</span> <span class="s2">"forced"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"auto"</span><span class="p">,</span>
+    <span class="n">reasoning</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"enabled"</span><span class="p">,</span> <span class="s2">"disabled"</span><span class="p">,</span> <span class="s2">"auto"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"enabled"</span><span class="p">,</span>
+    <span class="n">any_order</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">exclude_special_tokens</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">max_whitespace_cnt</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">parallel_tool_calls</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">StructuralTag</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Get Inkling 2 style structural tag format.</span>
+
+<span class="sd">    Corresponding model key: ``"inkling_2"``.</span>
+
+<span class="sd">    Reference: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja</span>
+
+<span class="sd">    An Inkling 2 turn is a sequence of blocks. The chat template renders no</span>
+<span class="sd">    generation prompt, so the model opens every block itself::</span>
+
+<span class="sd">        &lt;|message_model|&gt;&lt;|content_thinking|&gt;REASONING&lt;|end_message|&gt;</span>
+<span class="sd">        &lt;|message_model|&gt;&lt;|content_text|&gt;ANSWER&lt;|end_message|&gt;</span>
+<span class="sd">        &lt;|message_model|&gt;NAME&lt;|content_invoke_tool_json|&gt;{"name":"NAME","args":{...}}&lt;|end_message|&gt;</span>
+
+<span class="sd">    (shown one block per line; there is no newline between blocks). The</span>
+<span class="sd">    thinking block comes first, then zero or more text blocks, then one block per</span>
+<span class="sd">    tool call. With automatic tool choice, a thinking block alone can complete</span>
+<span class="sd">    the turn. An entirely empty turn is not accepted.</span>
+<span class="sd">    ``&lt;|content_model_end_sampling|&gt;`` ends the turn; it is the stop token and</span>
+<span class="sd">    therefore not part of the structural tag.</span>
+
+<span class="sd">    Arguments are a JSON object. As in the template, its top-level keys are</span>
+<span class="sd">    sorted by code point, also through a root ``$ref`` or ``anyOf``/``oneOf``/</span>
+<span class="sd">    ``allOf``, while nested keys keep the schema's order. Extra keys that</span>
+<span class="sd">    ``additionalProperties`` or ``patternProperties`` allow must follow the</span>
+<span class="sd">    declared keys; set ``any_order`` to accept them in sorted order too. With</span>
+<span class="sd">    ``exclude_special_tokens``, the Inkling 2 special tokens cannot appear in</span>
+<span class="sd">    the thinking text, the answer text or argument strings.</span>
+
+<span class="sd">    ``reasoning="enabled"`` requires the thinking block, ``"auto"`` makes it</span>
+<span class="sd">    optional, and ``"disabled"`` forbids it. The model may open the thinking</span>
+<span class="sd">    block even with ``reasoning_effort="none"``, so ``"disabled"`` can force it</span>
+<span class="sd">    away from its usual output.</span>
+
+<span class="sd">    Parameters are normalized by :func:`get_model_structural_tag` before this</span>
+<span class="sd">    function is called:</span>
+
+<span class="sd">    - ``tools``: a list of function tools. Each tool should have a ``function``</span>
+<span class="sd">      object containing ``name`` and ``parameters`` fields.</span>
+<span class="sd">    - ``reasoning``: selects ``"enabled"``, ``"disabled"``, or optional</span>
+<span class="sd">      ``"auto"`` reasoning.</span>
+
+<span class="sd">    Supported models:</span>
+
+<span class="sd">    - Inkling-2-Mini</span>
+<span class="sd">    - Inkling-2-Small</span>
+
+<span class="sd">    Returns</span>
+<span class="sd">    -------</span>
+<span class="sd">    StructuralTag</span>
+<span class="sd">        A structural tag for Inkling 2 reasoning and function calling.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">builtin_tools</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Inkling 2 does not support builtin tools."</span><span class="p">)</span>
+
+    <span class="n">MESSAGE</span> <span class="o">=</span> <span class="s2">"&lt;|message_model|&gt;"</span>
+    <span class="n">END_OF_MESSAGE</span> <span class="o">=</span> <span class="s2">"&lt;|end_message|&gt;"</span>
+    <span class="n">text_excludes</span> <span class="o">=</span> <span class="n">_text_excludes</span><span class="p">(</span><span class="n">exclude_special_tokens</span><span class="p">,</span> <span class="n">_INKLING_2_MARKER_TOKENS</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_call_block</span><span class="p">(</span><span class="n">tool</span><span class="p">:</span> <span class="n">FunctionToolParam</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">TagFormat</span><span class="p">:</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">tool</span><span class="o">.</span><span class="n">function</span><span class="o">.</span><span class="n">name</span>
+        <span class="k">return</span> <span class="n">TagFormat</span><span class="p">(</span>
+            <span class="n">begin</span><span class="o">=</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">MESSAGE</span><span class="si">}{</span><span class="n">name</span><span class="si">}</span><span class="s2">&lt;|content_invoke_tool_json|&gt;"</span>
+                <span class="sa">f</span><span class="s1">'</span><span class="se">{{</span><span class="s1">"name":</span><span class="si">{</span><span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">name</span><span class="p">,</span><span class="w"> </span><span class="n">ensure_ascii</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span><span class="si">}</span><span class="s1">,"args":'</span>
+            <span class="p">),</span>
+            <span class="n">content</span><span class="o">=</span><span class="n">JSONSchemaFormat</span><span class="p">(</span>
+                <span class="n">json_schema</span><span class="o">=</span><span class="n">_inkling_2_arguments_schema</span><span class="p">(</span><span class="n">_get_function_parameters</span><span class="p">(</span><span class="n">tool</span><span class="o">.</span><span class="n">function</span><span class="p">)),</span>
+                <span class="n">any_order</span><span class="o">=</span><span class="n">any_order</span><span class="p">,</span>
+                <span class="n">excludes</span><span class="o">=</span><span class="n">text_excludes</span><span class="p">,</span>
+                <span class="n">max_whitespace_cnt</span><span class="o">=</span><span class="n">max_whitespace_cnt</span><span class="p">,</span>
+            <span class="p">),</span>
+            <span class="n">end</span><span class="o">=</span><span class="s2">"}"</span> <span class="o">+</span> <span class="n">END_OF_MESSAGE</span><span class="p">,</span>
+        <span class="p">)</span>
+
+    <span class="n">tools</span> <span class="o">=</span> <span class="n">tools</span> <span class="ow">or</span> <span class="p">[]</span>
+    <span class="n">call_blocks</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">TagFormat</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_calls</span><span class="p">(</span><span class="n">at_least_one</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">TagsWithSeparatorFormat</span><span class="p">:</span>
+        <span class="k">nonlocal</span> <span class="n">call_blocks</span>
+        <span class="k">if</span> <span class="n">call_blocks</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">call_blocks</span> <span class="o">=</span> <span class="p">[</span><span class="n">_call_block</span><span class="p">(</span><span class="n">tool</span><span class="p">)</span> <span class="k">for</span> <span class="n">tool</span> <span class="ow">in</span> <span class="n">tools</span><span class="p">]</span>
+        <span class="k">return</span> <span class="n">TagsWithSeparatorFormat</span><span class="p">(</span>
+            <span class="n">tags</span><span class="o">=</span><span class="n">call_blocks</span><span class="p">,</span>
+            <span class="n">separator</span><span class="o">=</span><span class="s2">""</span><span class="p">,</span>
+            <span class="n">at_least_one</span><span class="o">=</span><span class="n">at_least_one</span><span class="p">,</span>
+            <span class="n">stop_after_first</span><span class="o">=</span><span class="ow">not</span> <span class="n">parallel_tool_calls</span><span class="p">,</span>
+        <span class="p">)</span>
+
+    <span class="n">text_block</span> <span class="o">=</span> <span class="n">TagFormat</span><span class="p">(</span>
+        <span class="n">begin</span><span class="o">=</span><span class="n">MESSAGE</span> <span class="o">+</span> <span class="s2">"&lt;|content_text|&gt;"</span><span class="p">,</span>
+        <span class="n">content</span><span class="o">=</span><span class="n">AnyTextFormat</span><span class="p">(</span><span class="n">excludes</span><span class="o">=</span><span class="n">text_excludes</span><span class="p">),</span>
+        <span class="n">end</span><span class="o">=</span><span class="n">END_OF_MESSAGE</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">suffix_tag</span><span class="p">:</span> <span class="n">Format</span>
+    <span class="k">if</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"forced"</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">tools</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Forced tool choice must resolve to exactly one tool."</span><span class="p">)</span>
+        <span class="n">suffix_tag</span> <span class="o">=</span> <span class="n">SequenceFormat</span><span class="p">(</span>
+            <span class="n">elements</span><span class="o">=</span><span class="p">[</span><span class="n">StarFormat</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="n">text_block</span><span class="p">),</span> <span class="n">_call_block</span><span class="p">(</span><span class="n">tools</span><span class="p">[</span><span class="mi">0</span><span class="p">])]</span>
+        <span class="p">)</span>
+    <span class="k">elif</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"required"</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">tools</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Required tool choice needs at least one function tool."</span><span class="p">)</span>
+        <span class="n">suffix_tag</span> <span class="o">=</span> <span class="n">SequenceFormat</span><span class="p">(</span>
+            <span class="n">elements</span><span class="o">=</span><span class="p">[</span><span class="n">StarFormat</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="n">text_block</span><span class="p">),</span> <span class="n">_calls</span><span class="p">(</span><span class="n">at_least_one</span><span class="o">=</span><span class="kc">True</span><span class="p">)]</span>
+        <span class="p">)</span>
+    <span class="k">elif</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"auto"</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">tools</span><span class="p">:</span>
+            <span class="c1"># The answer, optionally followed by tool calls, or tool calls alone.</span>
+            <span class="n">suffix_tag</span> <span class="o">=</span> <span class="n">OrFormat</span><span class="p">(</span>
+                <span class="n">elements</span><span class="o">=</span><span class="p">[</span>
+                    <span class="n">SequenceFormat</span><span class="p">(</span>
+                        <span class="n">elements</span><span class="o">=</span><span class="p">[</span><span class="n">PlusFormat</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="n">text_block</span><span class="p">),</span> <span class="n">_calls</span><span class="p">(</span><span class="n">at_least_one</span><span class="o">=</span><span class="kc">False</span><span class="p">)]</span>
+                    <span class="p">),</span>
+                    <span class="n">_calls</span><span class="p">(</span><span class="n">at_least_one</span><span class="o">=</span><span class="kc">True</span><span class="p">),</span>
+                <span class="p">]</span>
+            <span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">suffix_tag</span> <span class="o">=</span> <span class="n">PlusFormat</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="n">text_block</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unsupported tool choice: </span><span class="si">{</span><span class="n">tool_choice</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+
+    <span class="n">prefix_tag</span> <span class="o">=</span> <span class="n">_build_reasoning_prefix</span><span class="p">(</span>
+        <span class="n">reasoning_mode</span><span class="o">=</span><span class="n">reasoning</span><span class="p">,</span>
+        <span class="n">think_tag_begin</span><span class="o">=</span><span class="n">MESSAGE</span> <span class="o">+</span> <span class="s2">"&lt;|content_thinking|&gt;"</span><span class="p">,</span>
+        <span class="n">think_tag_end</span><span class="o">=</span><span class="n">END_OF_MESSAGE</span><span class="p">,</span>
+        <span class="n">exclude_special_tokens</span><span class="o">=</span><span class="n">exclude_special_tokens</span><span class="p">,</span>
+        <span class="n">reasoning_exclude_tokens</span><span class="o">=</span><span class="n">_INKLING_2_MARKER_TOKENS</span><span class="p">,</span>
+        <span class="n">prompt_end_with_think</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">tool_choice</span> <span class="o">==</span> <span class="s2">"auto"</span> <span class="ow">and</span> <span class="n">prefix_tag</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># A completed thinking block can end an automatic turn, but an absent</span>
+        <span class="c1"># optional thinking block must still be followed by text or a tool call.</span>
+        <span class="n">thinking</span> <span class="o">=</span> <span class="n">prefix_tag</span><span class="o">.</span><span class="n">content</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">prefix_tag</span><span class="p">,</span> <span class="n">OptionalFormat</span><span class="p">)</span> <span class="k">else</span> <span class="n">prefix_tag</span>
+        <span class="n">thinking_turn</span> <span class="o">=</span> <span class="n">SequenceFormat</span><span class="p">(</span><span class="n">elements</span><span class="o">=</span><span class="p">[</span><span class="n">thinking</span><span class="p">,</span> <span class="n">OptionalFormat</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="n">suffix_tag</span><span class="p">)])</span>
+        <span class="k">if</span> <span class="n">reasoning</span> <span class="o">==</span> <span class="s2">"auto"</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">OrFormat</span><span class="p">(</span><span class="n">elements</span><span class="o">=</span><span class="p">[</span><span class="n">thinking_turn</span><span class="p">,</span> <span class="n">suffix_tag</span><span class="p">]))</span>
+        <span class="k">return</span> <span class="n">StructuralTag</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">thinking_turn</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">_assemble_structural_tag</span><span class="p">(</span><span class="n">prefix_tag</span><span class="p">,</span> <span class="n">suffix_tag</span><span class="p">)</span></div>
 
 
 
