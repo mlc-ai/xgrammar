@@ -2253,7 +2253,7 @@ def test_generate_range_regex():
     )
 
     # Negative to positive range
-    assert _generate_range_regex(-5, 10) == r"^(-([1-5])|0|([1-9]|10))$"
+    assert _generate_range_regex(-5, 10) == r"^(-([1-5])|-?0|([1-9]|10))$"
 
     # Pure negative range
     assert _generate_range_regex(-15, -10) == r"^(-(1[0-5]))$"
@@ -2265,8 +2265,8 @@ def test_generate_range_regex():
     # Unbounded ranges (None cases)
     assert _generate_range_regex(None, None) == r"^-?\d+$"
     assert _generate_range_regex(5, None) == r"^([5-9]|[1-9]\d{1,})$"
-    assert _generate_range_regex(None, 0) == r"^(-[1-9]\d*|0)$"
-    assert _generate_range_regex(-5, None) == r"^(-([1-5])|0|[1-9]\d*)$"
+    assert _generate_range_regex(None, 0) == r"^(-[1-9]\d*|-?0)$"
+    assert _generate_range_regex(-5, None) == r"^(-([1-5])|-?0|[1-9]\d*)$"
     assert _generate_range_regex(None, -2) == r"^(-[2-9]|-[1-9]\d{1,})$"
 
     # Medium range
@@ -2276,7 +2276,7 @@ def test_generate_range_regex():
     )
 
     # Symmetric range around zero
-    assert _generate_range_regex(-100, 100) == r"^(-([1-9]|[1-9]\d|100)|0|([1-9]|[1-9]\d|100))$"
+    assert _generate_range_regex(-100, 100) == r"^(-([1-9]|[1-9]\d|100)|-?0|([1-9]|[1-9]\d|100))$"
 
     # Upper bound negative
     assert (
@@ -2289,8 +2289,8 @@ def test_generate_range_regex():
     assert _generate_range_regex(5, 5) == r"^((5))$"
 
     # Zero-inclusive ranges
-    assert _generate_range_regex(-10, 0) == r"^(-([1-9]|10)|0)$"
-    assert _generate_range_regex(0, 10) == r"^(0|([1-9]|10))$"
+    assert _generate_range_regex(-10, 0) == r"^(-([1-9]|10)|-?0)$"
+    assert _generate_range_regex(0, 10) == r"^(-?0|([1-9]|10))$"
 
     # Regression: multi-digit two-sided ranges must not over-accept values that
     # share the lower bound's leading digits (e.g. [100, 110] rejecting 111).
@@ -3226,6 +3226,15 @@ integer_range_instances = [
     # exclusive at a multi-digit boundary
     ({"type": "integer", "exclusiveMinimum": 99}, "99", False),
     ({"type": "integer", "exclusiveMinimum": 99}, "100", True),
+    # -0 is a valid spelling of zero (RFC 8259); JSON Schema compares values (issue #1113)
+    ({"type": "integer", "minimum": 0}, "-0", True),
+    ({"type": "integer", "minimum": 0}, "0", True),
+    ({"type": "integer", "minimum": 0}, "+0", False),
+    ({"type": "integer", "exclusiveMinimum": 0}, "-0", False),
+    ({"type": "integer", "maximum": 0}, "-0", True),
+    ({"type": "integer", "minimum": 0, "maximum": 5}, "-0", True),
+    ({"type": "integer", "minimum": -5, "maximum": -1}, "-0", False),
+    ({"type": "integer"}, "-0", True),
 ]
 
 
