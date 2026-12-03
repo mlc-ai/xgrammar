@@ -4,6 +4,7 @@
  */
 #include "regex_converter.h"
 
+#include <cstdio>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -113,7 +114,11 @@ std::string RegexConverter::HandleCharacterClass() {
     } else if (*current_ < 0x20 || *current_ == 0x7F) {
       // Raw control characters (e.g. a JSON Schema pattern whose "\n" was decoded by the JSON
       // parser) must be escaped: the EBNF lexer rejects a raw newline inside a character class.
-      char_class += EscapeString(*current_);
+      // Use the fixed-width \uXXXX form: the lexer reads \x with any number of hex digits, so
+      // "\x1f" followed by "A" would be read as U+01FA.
+      char escaped[7];
+      std::snprintf(escaped, sizeof(escaped), "\\u%04X", static_cast<unsigned>(*current_));
+      char_class += escaped;
       ++current_;
     } else {
       char_class += CharToUTF8(*current_);
