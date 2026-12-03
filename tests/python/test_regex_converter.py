@@ -113,6 +113,24 @@ def test_whitespace_class_rejects_other_characters(char: str):
     assert _is_grammar_accept_string(_regex_to_ebnf(r"a[\S]b"), f"a{char}b")
 
 
+# A raw control character inside a character class (e.g. a JSON Schema pattern
+# "[\t\n]" whose escapes were decoded by the JSON parser) must be escaped when
+# emitted to EBNF; the EBNF lexer rejects a raw newline inside a class.
+@pytest.mark.parametrize("char", ["\n", "\r", "\t", "\x0b", "\x0c", "\x1b", "\x7f"])
+def test_raw_control_char_in_char_class(char: str):
+    assert _is_grammar_accept_string(_regex_to_ebnf(f"a[{char}x]b"), f"a{char}b")
+    assert not _is_grammar_accept_string(_regex_to_ebnf(f"a[{char}x]b"), "ayb")
+    assert _is_grammar_accept_string(_regex_to_ebnf(f"a[^{char}x]b"), "ayb")
+    assert not _is_grammar_accept_string(_regex_to_ebnf(f"a[^{char}x]b"), f"a{char}b")
+
+
+def test_raw_control_char_range_in_char_class():
+    grammar_str = _regex_to_ebnf("a[\t-\r]b")
+    for char in "\t\n\x0b\x0c\r":
+        assert _is_grammar_accept_string(grammar_str, f"a{char}b")
+    assert not _is_grammar_accept_string(grammar_str, "a b")
+
+
 def test_non_whitespace_accepts_bracket():
     # Regression: \S is the negation of \s, so it must accept every
     # non-whitespace character, including a literal "[". A stray "[" right

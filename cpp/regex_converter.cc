@@ -110,6 +110,11 @@ std::string RegexConverter::HandleCharacterClass() {
   while (*current_ != ']' && current_ != end_) {
     if (*current_ == '\\') {
       char_class += HandleEscapeInCharClass();
+    } else if (*current_ < 0x20 || *current_ == 0x7F) {
+      // Raw control characters (e.g. a JSON Schema pattern whose "\n" was decoded by the JSON
+      // parser) must be escaped: the EBNF lexer rejects a raw newline inside a character class.
+      char_class += EscapeString(*current_);
+      ++current_;
     } else {
       char_class += CharToUTF8(*current_);
       ++current_;

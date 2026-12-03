@@ -1432,6 +1432,23 @@ def test_pattern_whitespace_class(char: str, is_accepted: bool):
     check_schema_with_instance(schema, instance, is_accepted=is_accepted, any_whitespace=False)
 
 
+# The JSON parser decodes "\t" / "\n" inside a pattern into raw control characters; a
+# character class holding them must still compile.
+@pytest.mark.parametrize(
+    "value, is_accepted", [("x", True), ("  x y", True), ("", False), ("   ", False)]
+)
+def test_pattern_char_class_with_raw_control_chars(value: str, is_accepted: bool):
+    schema = {
+        "type": "object",
+        "properties": {
+            "v": {"type": "string", "pattern": "^[\t\n\u000b\u000c\r ]*[^\t\n\u000b\u000c\r ].*$"}
+        },
+        "required": ["v"],
+    }
+    instance = json.dumps({"v": value})
+    check_schema_with_instance(schema, instance, is_accepted=is_accepted, any_whitespace=False)
+
+
 def test_complex_restrictions():
     class RestrictedModel(BaseModel):
         restricted_string: str = Field(..., pattern=r"[^\"]*")
