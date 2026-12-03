@@ -244,8 +244,11 @@ int32_t GemmaToolCallingConverter::CreatePatternKeyRule(
 int32_t GemmaToolCallingConverter::GeneratePropertyNameString(
     const StringSpec& spec, const std::string& rule_name
 ) {
-  if (spec.pattern.has_value()) return GemmaRegexBody(*spec.pattern, rule_name);
-  if (!spec.format.has_value() && spec.min_length == 0 && spec.max_length == -1) {
+  const bool has_builtin_format = spec.format.has_value() && IsBuiltinFormat(*spec.format);
+  if (!has_builtin_format && spec.pattern.has_value()) {
+    return GemmaRegexBody(*spec.pattern, rule_name);
+  }
+  if (!has_builtin_format && spec.min_length == 0 && spec.max_length == -1) {
     return KeyPatternExpression();
   }
   auto result = FSMWithStartEnd::Intersect(
