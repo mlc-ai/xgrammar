@@ -1116,7 +1116,12 @@ forces at least one tool call; <code class="docutils literal notranslate"><span 
 resolved tool.</p></li>
 </ul>
 <p>Tool-call arguments use <code class="xref py py-class docutils literal notranslate"><span class="pre">JSONSchemaFormat</span></code> with <code class="docutils literal notranslate"><span class="pre">style=&quot;gemma&quot;</span></code>:
-keys are unquoted and strings are delimited by the <code class="docutils literal notranslate"><span class="pre">&lt;|&quot;|&gt;</span></code> token. With
+keys are unquoted and strings are delimited by the <code class="docutils literal notranslate"><span class="pre">&lt;|&quot;|&gt;</span></code> token. As in
+the chat template, which renders arguments with <code class="docutils literal notranslate"><span class="pre">dictsort</span></code>, keys at every
+nesting level are sorted case-insensitively instead of following the schema
+order. Extra keys that <code class="docutils literal notranslate"><span class="pre">additionalProperties</span></code> or <code class="docutils literal notranslate"><span class="pre">patternProperties</span></code>
+allow must follow the declared keys; set <code class="docutils literal notranslate"><span class="pre">any_order</span></code> to accept them in
+sorted order too. With
 <code class="docutils literal notranslate"><span class="pre">exclude_special_tokens=True</span></code>, argument strings and property names exclude
 <code class="docutils literal notranslate"><span class="pre">&lt;|tool_call&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;tool_call|&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">&lt;|channel&gt;</span></code> and <code class="docutils literal notranslate"><span class="pre">&lt;channel|&gt;</span></code> (see
 <code class="xref py py-class docutils literal notranslate"><span class="pre">JSONSchemaFormat</span></code> for the exact rules).</p>
