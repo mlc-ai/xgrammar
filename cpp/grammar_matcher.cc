@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "compiled_grammar_impl.h"
+#include "configuration_dfa.h"
 #include "earley_parser.h"
 #include "grammar_impl.h"
 #include "support/dynamic_bitset.h"
@@ -761,6 +762,84 @@ class GrammarMatcher::Impl : public EarleyParser {
   DynamicBitset tmp_accepted_bitset_;
   std::vector<int32_t> tmp_rejected_indices_;
   std::vector<int32_t> tmp_rejected_indices_delta_;
+
+  /*!
+   * \brief Next-token masks that this matcher has already computed, keyed by the parser
+   * configuration (EarleyParser::SerializeConfiguration) they were computed in.
+   * \details Equal configurations accept the same continuations, so they have the same mask, and
+   * a matcher often returns to a configuration: after each array element or string character,
+   * for example. The cache belongs to one matcher, so it needs no locking and does not count
+   * towards the compiler's cache limit. Each entry takes vocab_size / 8 bytes plus its key.
+   */
+  struct ContextMaskCache {
+    /*! \brief The cache is cleared when it holds this many masks. */
+    static constexpr size_t kMaxEntries = 32;
+    /*!
+     * \brief Positions with fewer uncertain tokens than this are not cached: checking the tokens
+     * costs less than building the key.
+     */
+    static constexpr size_t kMinUncertainTokens = 64;
+
+    ContextMaskCache() = default;
+    // A copy starts empty. Fork() and the trial copies made during mask generation copy the
+    // whole matcher, and the entries are only derived data that can be computed again.
+    ContextMaskCache(const ContextMaskCache&) {}
+    ContextMaskCache& operator=(const ContextMaskCache&) {
+      entries.clear();
+      return *this;
+    }
+
+    std::unordered_map<std::string, std::vector<int32_t>> entries;
+    /*! \brief The key of the current position. A member so that its storage is reused. */
+    std::string key;
+  };
+  ContextMaskCache context_mask_cache_;
+
+  /*!
+   * \brief Build the ContextMaskCache key of the current position.
+   * \return False if the mask of this position should not be cached.
+   */
+  bool BuildContextMaskKey(std::string* key);
+
+  /*!
+   * \brief The configuration DFA through which this matcher checks uncertain tokens.
+   * \details The uncertain tokens of a state are checked in sorted order, which lets a token
+   * reuse the parser work of the prefix it shares with the previous one. Many of them differ
+   * early and then bring the parser to the same configuration, though: inside a JSON string,
+   * every character followed by a closing quote does. A ConfigurationDfa shares that work
+   * as well. Like the mask cache, it belongs to one matcher, and a copy starts empty.
+   */
+  struct UncertainTokenDfa {
+    /*! \brief Bounds the transitions to 1 MiB, to which the configurations themselves add. */
+    static constexpr int32_t kMaxStates = 1024;
+    /*!
+     * \brief States with fewer uncertain tokens than this are checked with the parser alone.
+     * Adding a configuration to the DFA costs more than a parser step, which only pays off
+     * when many tokens pass through the configuration.
+     */
+    static constexpr size_t kMinUncertainTokens = 2048;
+
+    UncertainTokenDfa() = default;
+    UncertainTokenDfa(const UncertainTokenDfa&) {}
+    UncertainTokenDfa& operator=(const UncertainTokenDfa&) {
+      dfa.Clear();
+      cursor = ConfigurationDfaCursor();
+      is_supported.reset();
+      return *this;
+    }
+
+    ConfigurationDfa dfa{kMaxStates};
+    ConfigurationDfaCursor cursor;
+    /*! \brief ConfigurationDfa::Supports for the grammar, computed on first use. */
+    std::optional<bool> is_supported;
+  };
+  UncertainTokenDfa uncertain_token_dfa_;
+
+  /*!
+   * \brief Start the cursor that checks the uncertain tokens of one state at the parser's
+   * current position. It uses the DFA if the grammar supports it and the tokens are many.
+   */
+  ConfigurationDfaCursor& StartUncertainTokenCursor(size_t num_uncertain_tokens, bool debug_print);
 };
 
 class BatchGrammarMatcher::Impl {
@@ -1736,6 +1815,36 @@ bool GrammarMatcher::Impl::IsTokenBitmaskAllTrue(int32_t* bitmask_data_ptr) {
   return next_token_bitset.All();
 }
 
+bool GrammarMatcher::Impl::BuildContextMaskKey(std::string* key) {
+  // With budgets, token edges or captures, the mask also depends on state that is not part of
+  // the configuration: the token and character counts, the token boundaries and the capture
+  // events.
+  if (has_budget_rules_ || has_char_budget_rules_ || capture_tracking_ ||
+      grammar_->has_token_edges) {
+    return false;
+  }
+  const auto latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
+  size_t num_uncertain_tokens = 0;
+  for (const auto& state : latest_states) {
+    num_uncertain_tokens += compiled_grammar_->GetAdaptiveTokenMask(state).uncertain_indices.size();
+  }
+  if (num_uncertain_tokens < ContextMaskCache::kMinUncertainTokens) return false;
+  return SerializeConfiguration(key);
+}
+
+ConfigurationDfaCursor& GrammarMatcher::Impl::StartUncertainTokenCursor(
+    size_t num_uncertain_tokens, bool debug_print
+) {
+  auto& [dfa, cursor, is_supported] = uncertain_token_dfa_;
+  bool use_dfa = !debug_print && num_uncertain_tokens >= UncertainTokenDfa::kMinUncertainTokens;
+  if (use_dfa) {
+    if (!is_supported.has_value()) is_supported = ConfigurationDfa::Supports(grammar_);
+    use_dfa = is_supported.value();
+  }
+  cursor.Start(this, use_dfa ? &dfa : nullptr);
+  return cursor;
+}
+
 bool GrammarMatcher::Impl::FillNextTokenBitmask(
     DLTensor* next_token_bitmask, int index, bool debug_print
 ) {
@@ -1791,7 +1900,26 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
     budget_enforce_pending_ = false;
     budget_force_close_pending_ = false;
   }
+  std::string& context_key = context_mask_cache_.key;
+  const bool cacheable = !debug_print && BuildContextMaskKey(&context_key);
+  if (cacheable) {
+    const auto it = context_mask_cache_.entries.find(context_key);
+    if (it != context_mask_cache_.entries.end()) {
+      std::copy(it->second.begin(), it->second.end(), bitmask_data_ptr);
+      return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
+    }
+  }
   FillBitmaskForStates(bitmask_data_ptr, index, /*skip_expired=*/false, debug_print);
+  if (cacheable) {
+    auto& entries = context_mask_cache_.entries;
+    if (entries.size() >= ContextMaskCache::kMaxEntries) entries.clear();
+    entries.emplace(
+        std::move(context_key),
+        std::vector<int32_t>(
+            bitmask_data_ptr, bitmask_data_ptr + GetBitmaskSize(tokenizer_info_.GetVocabSize())
+        )
+    );
+  }
   return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
 }
 
@@ -2073,6 +2201,8 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
 
     // Examine only the current one ParserState
     PushOneStateToCheck(state);
+    auto& cursor =
+        StartUncertainTokenCursor(adaptive_token_mask.uncertain_indices.size(), debug_print);
     bool track_temporary_input = has_char_budget_rules_ && has_budget_marker_rules_;
     int32_t saved_temporary_input_start_row = -1;
     std::string saved_temporary_input_bytes;
@@ -2130,7 +2260,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
           last_rejected_uncertain_range = subtree_range[cur_token_idx];
           accepted = false;
         } else if (lcp_len < prev_matched_size) {
-          PopLastStates(prev_matched_size - lcp_len);
+          cursor.Pop(prev_matched_size - lcp_len);
           if (track_temporary_input) {
             temporary_input_bytes_.resize(lcp_len);
           }
@@ -2143,7 +2273,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
         for (int j = prev_matched_size; j < static_cast<int>(cur_token.size()); ++j) {
           bool byte_accepted = has_char_budget_rules_
                                    ? AdvanceWithCharacterBudget(static_cast<uint8_t>(cur_token[j]))
-                                   : Advance(static_cast<uint8_t>(cur_token[j]));
+                                   : cursor.Advance(static_cast<uint8_t>(cur_token[j]));
           if (!byte_accepted) {
             last_rejected_uncertain_range = subtree_range[cur_token_idx];
             accepted = false;
@@ -2211,7 +2341,8 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
       prev_token = retried_atomically ? nullptr : &cur_token;
     }
 
-    PopLastStates(prev_matched_size + 1);
+    cursor.Pop(prev_matched_size);
+    PopLastStates(1);
     if (track_temporary_input) {
       temporary_input_start_row_ = saved_temporary_input_start_row;
       temporary_input_bytes_ = std::move(saved_temporary_input_bytes);
