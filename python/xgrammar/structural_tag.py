@@ -62,10 +62,13 @@ class JSONSchemaFormat(BaseModel):
 
     - False (default): properties follow the schema's declared order, fully validated (required
       keys present, no duplicates).
-    - True: properties may appear in any order; only key validity and each key's value schema are
-      enforced. Key presence and uniqueness are not checked, so required keys may be missing and
-      keys may repeat. The entry count is bounded to ``[max(minProperties, n_required),
-      maxProperties]`` (unbounded when maxProperties is unset).
+    - True: properties may appear in any order. Every entry must be a permitted key with a value
+      matching that key's schema. When the object has at most 8 required keys and no
+      ``maxProperties``, each required key must appear exactly once, while optional and additional
+      keys may repeat. In the other cases (more than 8 required keys, ``maxProperties``, a
+      ``minProperties`` above the number of required keys, or a required key that is missing from
+      ``properties``) only the number of entries is bounded, to ``[max(minProperties, n_required),
+      maxProperties]``: a required key may then be missing and any key may repeat.
 
     Applies to every object, nested included."""
     max_whitespace_cnt: Optional[int] = None
