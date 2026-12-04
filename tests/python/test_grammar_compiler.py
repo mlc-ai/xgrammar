@@ -46,6 +46,55 @@ def test_compiled_grammar():
     check_matcher(matcher_2)
 
 
+_THREAD_COUNT_CASES = [
+    (
+        xgr.Grammar.from_json_schema(
+            json.dumps(
+                {
+                    "type": "object",
+                    "properties": {"a": {"type": "boolean"}, "b": {"type": "string"}},
+                    "required": ["a", "b"],
+                }
+            )
+        ),
+        '{"a": true, "b": "x"}',
+    ),
+    # A grammar with fewer mask states than worker threads.
+    (xgr.Grammar.from_ebnf('root ::= "ab"'), "ab"),
+]
+
+
+@pytest.mark.parametrize("grammar, text", _THREAD_COUNT_CASES)
+@pytest.mark.parametrize("max_threads", (2, 8, 64))
+def test_grammar_compiler_thread_count_does_not_change_masks(grammar, text, max_threads):
+    """The worker threads share the mask states of a grammar among themselves. Any number of
+    threads, including more threads than states, gives the masks of a single-threaded compile."""
+    single_bytes = [bytes([i]) for i in range(32, 127)]
+    vocab = single_bytes + [b'{"', b'": ', b'", "', b"true", b"false", b"<eos>"]
+    tokenizer_info = xgr.TokenizerInfo(
+        vocab, vocab_type=xgr.VocabType.RAW, stop_token_ids=[len(vocab) - 1]
+    )
+
+    def masks(num_threads: int) -> List[torch.Tensor]:
+        compiler = xgr.GrammarCompiler(tokenizer_info, max_threads=num_threads, cache_enabled=False)
+        matcher = xgr.GrammarMatcher(compiler.compile_grammar(grammar))
+        bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+        result = []
+        for byte in text.encode("utf-8"):
+            matcher.fill_next_token_bitmask(bitmask)
+            result.append(bitmask.clone())
+            assert matcher.accept_token(byte - 32)
+        matcher.fill_next_token_bitmask(bitmask)
+        result.append(bitmask.clone())
+        return result
+
+    expected = masks(1)
+    actual = masks(max_threads)
+    assert len(actual) == len(expected)
+    for step, (lhs, rhs) in enumerate(zip(actual, expected)):
+        assert torch.equal(lhs, rhs), f"mask differs at step {step}"
+
+
 # Test max_threads=1 since we have a special logic to avoid using ThreadPool and mutex
 @pytest.mark.hf_token_required
 @pytest.mark.parametrize("max_threads", (8, 1))
