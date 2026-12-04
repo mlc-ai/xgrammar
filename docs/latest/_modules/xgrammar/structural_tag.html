@@ -347,10 +347,13 @@
 
 <span class="sd">    - False (default): properties follow the schema's declared order, fully validated (required</span>
 <span class="sd">      keys present, no duplicates).</span>
-<span class="sd">    - True: properties may appear in any order; only key validity and each key's value schema are</span>
-<span class="sd">      enforced. Key presence and uniqueness are not checked, so required keys may be missing and</span>
-<span class="sd">      keys may repeat. The entry count is bounded to ``[max(minProperties, n_required),</span>
-<span class="sd">      maxProperties]`` (unbounded when maxProperties is unset).</span>
+<span class="sd">    - True: properties may appear in any order. Every entry must be a permitted key with a value</span>
+<span class="sd">      matching that key's schema. When the object has at most 8 required keys and no</span>
+<span class="sd">      ``maxProperties``, each required key must appear exactly once, while optional and additional</span>
+<span class="sd">      keys may repeat. In the other cases (more than 8 required keys, ``maxProperties``, a</span>
+<span class="sd">      ``minProperties`` above the number of required keys, or a required key that is missing from</span>
+<span class="sd">      ``properties``) only the number of entries is bounded, to ``[max(minProperties, n_required),</span>
+<span class="sd">      maxProperties]``: a required key may then be missing and any key may repeat.</span>
 
 <span class="sd">    Applies to every object, nested included."""</span>
     <span class="n">max_whitespace_cnt</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
