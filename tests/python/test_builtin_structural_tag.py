@@ -2642,6 +2642,23 @@ def test_gemma_4_uses_gemma_style_arguments():
     assert nodes and all(node.style == "gemma" for node in nodes)
 
 
+def test_gemma_4_arguments_in_template_key_order():
+    """The chat template renders arguments with dictsort, so keys follow it, not the schema."""
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+        "required": ["query", "limit"],
+    }
+    stag = get_model_structural_tag(
+        "gemma_4", tools=make_tools(["search"], schema), tool_choice="required", reasoning=False
+    )
+    grammar = xgr.Grammar.from_structural_tag(stag)
+    template_output = '<|tool_call>call:search{limit:5,query:<|"|>x<|"|>}<tool_call|>'
+    schema_order = '<|tool_call>call:search{query:<|"|>x<|"|>,limit:5}<tool_call|>'
+    assert _is_grammar_accept_string(grammar, template_output)
+    assert not _is_grammar_accept_string(grammar, schema_order)
+
+
 def test_gemma_4_single_token_delimiter_walk():
     """Gemma-4's <|"|> / <|tool_call> markers are single tokens in the real tokenizer.
 

@@ -2694,7 +2694,12 @@ def get_gemma_4_structural_tag(
       resolved tool.
 
     Tool-call arguments use :class:`JSONSchemaFormat` with ``style="gemma"``:
-    keys are unquoted and strings are delimited by the ``<|"|>`` token. With
+    keys are unquoted and strings are delimited by the ``<|"|>`` token. As in
+    the chat template, which renders arguments with ``dictsort``, keys at every
+    nesting level are sorted case-insensitively instead of following the schema
+    order. Extra keys that ``additionalProperties`` or ``patternProperties``
+    allow must follow the declared keys; set ``any_order`` to accept them in
+    sorted order too. With
     ``exclude_special_tokens=True``, argument strings and property names exclude
     ``<|tool_call>``, ``<tool_call|>``, ``<|channel>`` and ``<channel|>`` (see
     :class:`JSONSchemaFormat` for the exact rules).
