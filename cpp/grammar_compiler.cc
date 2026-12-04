@@ -37,6 +37,8 @@
 
 namespace xgrammar {
 
+static bool IsRootRuleReferenced(const Grammar& grammar);
+
 /************** AdaptiveTokenMaskCache Generator **************/
 
 /*! \brief The concrete implementation of GrammarMatcherNode. */
@@ -59,16 +61,16 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
         rule_level_cache_(rule_level_cache) {}
   /*!
    * \brief Get the adaptive token mask for the given ParserState.
-   * \param is_root_rule Whether to consider the parent rule. If false, there will be
-   * no uncertain tokens. Useful for the root rule.
+   * \param is_root_rule Whether this is the outermost root rule, which cannot have a parent on the
+   * stack (the root rule when no rule references it).
    */
   AdaptiveTokenMask GetAdaptiveTokenMask(bool is_root_rule);
 
   /*!
    * \brief Get the token mask for the given ParserState.
    * \param first_char_mask The first character mask.
-   * \param is_root_rule Whether to consider the parent rule. If false, there will be
-   * no uncertain tokens. Useful for the root rule.
+   * \param is_root_rule Whether this is the outermost root rule, which cannot have a parent on the
+   * stack (the root rule when no rule references it).
    * \returns True if the rejected indices are filled as usual, False otherwise.
    * It's used to determine which construction function will be used.
    */
@@ -81,7 +83,8 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
   /*!
    * \brief Adapt the cache with lookahead assertion.
    * \param cache The adaptive token mask to be adapted.
-   * \param is_root_rule Whether to consider the parent rule.
+   * \param is_root_rule Whether this is the outermost root rule, which cannot have a parent on the
+   * stack (the root rule when no rule references it).
    */
   void AdaptCacheWithLookahead(AdaptiveTokenMask* cache, bool is_root_rule);
 
@@ -1057,6 +1060,7 @@ CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
     const ParserState& state, std::unique_lock<std::mutex> lock
 ) {
   std::shared_ptr<PendingMask> pending;
+  bool root_rule_is_referenced_value;
   {
     auto active = pending_masks.find(state);
     if (active != pending_masks.end()) {
@@ -1072,6 +1076,10 @@ CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
       }
       return *pending->result;
     }
+    if (!root_rule_is_referenced.has_value()) {
+      root_rule_is_referenced = IsRootRuleReferenced(grammar);
+    }
+    root_rule_is_referenced_value = root_rule_is_referenced.value();
     pending = std::make_shared<PendingMask>();
     pending_masks.emplace(state, pending);
   }
@@ -1095,14 +1103,17 @@ CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
         -1,
         state.sub_element_id
     );
-    auto generated_mask = GrammarMatcherForTokenMaskCache(
-                              grammar,
-                              cache_state,
-                              tag_dispatch_rule_id_to_second_slicing_bitset,
-                              tokenizer_info,
-                              retained_rule_level_cache
-    )
-                              .GetAdaptiveTokenMask(state.rule_id == grammar->GetRootRuleId());
+    auto generated_mask =
+        GrammarMatcherForTokenMaskCache(
+            grammar,
+            cache_state,
+            tag_dispatch_rule_id_to_second_slicing_bitset,
+            tokenizer_info,
+            retained_rule_level_cache
+        )
+            .GetAdaptiveTokenMask(
+                state.rule_id == grammar->GetRootRuleId() && !root_rule_is_referenced_value
+            );
     // Apply the same repetition classification as eager compilation before publishing the mask.
     // Work on a private entry: masks already used by other matchers must remain immutable.
     decltype(adaptive_token_mask_cache) generated_cache;
@@ -1241,6 +1252,26 @@ static void CheckTokenIdsInVocab(const Grammar& grammar, int vocab_size) {
   }
 }
 
+/*!
+ * \brief Whether any rule, the root rule included, refers to the root rule through a rule
+ * reference or a repetition. If so, a nested root can be followed by input, so its token masks
+ * must keep tokens that run past its end as uncertain.
+ */
+static bool IsRootRuleReferenced(const Grammar& grammar) {
+  const int32_t root_rule_id = grammar->GetRootRuleId();
+  const CompactFSM& fsm = grammar->complete_fsm;
+  for (int state = 0; state < fsm.NumStates(); ++state) {
+    for (const auto& edge : fsm.GetEdges(state)) {
+      if ((edge.IsRuleRef() && edge.GetRefRuleId() == root_rule_id) ||
+          (edge.IsRepeatRef() && fsm.GetRepeatEdgeInfo(edge.GetAuxIndex()).RuleId() == root_rule_id
+          )) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_unoptimized) {
   auto compiled_grammar_impl = std::make_shared<CompiledGrammar::Impl>();
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
@@ -1312,6 +1343,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   };
 
   auto root_rule_id = compiled_grammar_impl->grammar->GetRootRuleId();
+  const bool root_has_no_parent = !IsRootRuleReferenced(compiled_grammar_impl->grammar);
 
   for (int32_t rule_id = 0; rule_id < static_cast<int>(compiled_grammar_impl->grammar->NumRules());
        ++rule_id) {
@@ -1327,7 +1359,9 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
       if (!rule_fsm->GetFsm().IsScanableState(i)) {
         continue;
       }
-      add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
+      add_task_adaptive_token_mask(
+          cur_stack_element, rule_id == root_rule_id && root_has_no_parent
+      );
     }
   }
 
