@@ -3023,6 +3023,23 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
     }
   }
 
+  // Track the required keys when there are few enough of them and the object has no bound on its
+  // number of entries. Otherwise only the number of entries is held.
+  std::vector<int32_t> required_items;
+  std::vector<int32_t> other_items;
+  for (size_t index = 0; index < items.size(); ++index) {
+    bool is_required = index < properties.size() && required.count(properties[index].name) != 0;
+    (is_required ? required_items : other_items).push_back(items[index]);
+  }
+  int num_required = static_cast<int>(required_items.size());
+  if (num_required > 0 && num_required <= kMaxTrackedRequiredKeys &&
+      required_items.size() == required.size() && max_properties == -1 &&
+      min_properties <= num_required) {
+    return GetAnyOrderRuleTrackingRequired(
+        required_items, other_items, rule_name, first_separator, middle_separator, last_separator
+    );
+  }
+
   int32_t item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(items));
 
   // Repeat `item` between n = max(minProperties, #required) and m = maxProperties times; only the
@@ -3036,6 +3053,66 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
       rule_name
   );
   return Sequence({first_separator, RuleRef(item_rule_id), repeated_items, last_separator});
+}
+
+int32_t JSONSchemaConverter::GetAnyOrderRuleTrackingRequired(
+    const std::vector<int32_t>& required_items,
+    const std::vector<int32_t>& other_items,
+    const std::string& rule_name,
+    int32_t first_separator,
+    int32_t middle_separator,
+    int32_t last_separator
+) {
+  // The other entries may come anywhere and any number of times.
+  std::optional<int32_t> other_ref;
+  int32_t trailing_others = Empty();
+  if (!other_items.empty()) {
+    other_ref = RuleRef(builder_.AddRuleWithHint(rule_name + "_item", Choice(other_items)));
+    trailing_others =
+        Repeat(rule_name + "_properties", Sequence({middle_separator, *other_ref}), 0, -1);
+  }
+  // A required entry is a rule of its own, shared by every rule below that refers to it. Inlined
+  // into each of those rules it would be compiled once per rule.
+  std::vector<int32_t> required_refs;
+  for (size_t position = 0; position < required_items.size(); ++position) {
+    required_refs.push_back(RuleRef(builder_.AddRuleWithHint(
+        rule_name + "_required_" + std::to_string(position), required_items[position]
+    )));
+  }
+
+  // Two rules for each non-empty set of required keys still to come (a bit mask): missing[mask]
+  // is the next entry followed by the rest of the object, and next[mask] is the separator
+  // followed by missing[mask]. The separator has a rule of its own rather than starting every
+  // alternative of missing[mask], because alternatives only share their leading characters when
+  // those are plain text: with whitespace in the separator, every alternative would keep its own
+  // copy of the separator's states and token masks.
+  const uint32_t all = (1u << required_refs.size()) - 1;
+  std::vector<int32_t> missing(all + 1, -1);
+  std::vector<int32_t> next(all + 1, -1);
+  for (uint32_t mask = 1; mask <= all; ++mask) {
+    missing[mask] = builder_.AddEmptyRuleWithHint(rule_name + "_missing_" + std::to_string(mask));
+    next[mask] = builder_.AddRuleWithHint(
+        rule_name + "_next_" + std::to_string(mask),
+        Sequence({middle_separator, RuleRef(missing[mask])})
+    );
+  }
+  for (uint32_t mask = 1; mask <= all; ++mask) {
+    std::vector<int32_t> choices;
+    for (size_t position = 0; position < required_refs.size(); ++position) {
+      if (mask & (1u << position)) {
+        uint32_t still_missing = mask & ~(1u << position);
+        choices.push_back(Sequence(
+            {required_refs[position],
+             still_missing == 0 ? trailing_others : RuleRef(next[still_missing])}
+        ));
+      }
+    }
+    if (other_ref.has_value()) {
+      choices.push_back(Sequence({*other_ref, RuleRef(next[mask])}));
+    }
+    builder_.UpdateRuleBody(missing[mask], Choice(choices));
+  }
+  return Sequence({first_separator, RuleRef(missing[all]), last_separator});
 }
 
 int32_t JSONSchemaConverter::GetPartialRuleForProperties(

@@ -3800,10 +3800,14 @@ def test_any_order_ebnf():
         "additionalProperties": False,
     }
     ebnf = _json_schema_to_ebnf(schema, any_whitespace=False, any_order=True)
-    # One "item" alternation repeated [n=#required=2, m=unbounded] times.
-    assert "root_item ::=" in ebnf
+    # One rule per required key, and for each set of required keys still missing a rule for the
+    # next entry and a rule for the separator before it; the optional key is the "item" that may
+    # come anywhere.
     assert "root ::= " in ebnf
-    assert "{1, -1}" in ebnf
+    assert "root_item ::=" in ebnf
+    assert "root_required_0 ::=" in ebnf and "root_required_1 ::=" in ebnf
+    assert all(f"root_missing_{mask} ::=" in ebnf for mask in (1, 2, 3))
+    assert all(f"root_next_{mask} ::=" in ebnf for mask in (1, 2, 3))
 
 
 @pytest.mark.parametrize(
@@ -3811,16 +3815,15 @@ def test_any_order_ebnf():
     [
         ('{"a": 1, "b": "x"}', True),  # declared order
         ('{"b": "x", "a": 1}', True),  # reordered required
-        (
-            '{"a": 1, "a": 2}',
-            True,
-        ),  # duplicate required, b missing -> only the count (2) is enforced
+        ('{"a": 1, "a": 2}', False),  # a required key twice, and b missing
+        ('{"a": 1, "b": "x", "a": 2}', False),  # a required key twice
+        ('{"a": 1, "c": true}', False),  # an optional key does not stand in for a required one
         ('{"a": 1, "b": "x", "c": true}', True),  # with optional
         ('{"b": "x", "a": 1, "c": true}', True),  # reordered required + optional
         ('{"c": true, "a": 1, "b": "x"}', True),  # optional fully interleaved before required
         ('{"a": 1, "c": true, "b": "x"}', True),  # optional between the two required entries
         ('{"a": 1}', False),  # only one required entry
-        ('{"a": 1, "b": "x", "c": true, "c": false}', True),  # other entries are not count-limited
+        ('{"a": 1, "b": "x", "c": true, "c": false}', True),  # an optional key may repeat
         ('{"a": 1, "b": "x", "d": 5}', False),  # additionalProperties false
         ("{}", False),  # required present -> not empty
     ],
@@ -3847,6 +3850,7 @@ def test_any_order_additional_properties_unbounded():
     _accept_any_order(
         schema, '{"a": 1, "z": 5, "y": "q", "w": true}', True
     )  # extra keys, unbounded
+    _accept_any_order(schema, '{"z": 5, "y": "q"}', False)  # no extra key stands in for a
 
 
 def test_any_order_pattern_properties_unbounded():
@@ -3880,6 +3884,8 @@ def test_any_order_applies_to_nested_objects():
     _accept_any_order(schema, '{"nested": {"x": 1, "y": 2}, "outer_a": 5}', True)
     _accept_any_order(schema, '{"outer_a": 5, "nested": {"y": 2, "x": 1}}', True)
     _accept_any_order(schema, '{"nested": {"y": 2, "x": 1}, "outer_a": 5}', True)
+    # Required keys are tracked in the nested object too.
+    _accept_any_order(schema, '{"nested": {"x": 1, "x": 2}, "outer_a": 5}', False)
 
 
 def test_any_order_no_required_fields():
@@ -3909,6 +3915,8 @@ def test_any_order_min_max_properties():
     _accept_any_order(schema, '{"a": 1, "b": "x", "c": true}', True)  # 3 props
     _accept_any_order(schema, '{"a": 1, "c": true, "b": "x"}', True)  # 3 props, optional reordered
     _accept_any_order(schema, '{"a": 1}', False)  # 1 prop < minProperties=2
+    # With a bound on the number of entries only the count is held, not the required key.
+    _accept_any_order(schema, '{"b": "x", "c": true}', True)
 
 
 def test_any_order_max_properties_equals_required_count():
@@ -3939,6 +3947,8 @@ def test_any_order_min_properties_with_additional():
     _accept_any_order(schema, '{"a": 1, "b": "x"}', False)  # 2 props < min=3
     _accept_any_order(schema, '{"a": 1, "b": "x", "z": 5}', True)  # 3 props (extra key)
     _accept_any_order(schema, '{"a": 1, "z": 5, "y": 6, "w": 7}', True)  # 4 props, unbounded above
+    # minProperties above the number of required keys: only the count is held, not the key a.
+    _accept_any_order(schema, '{"b": "x", "z": 5, "y": 6}', True)
 
 
 def test_any_order_backward_compatible():
@@ -3952,9 +3962,9 @@ def test_any_order_backward_compatible():
     default = _json_schema_to_ebnf(schema, any_whitespace=False)
     explicit_false = _json_schema_to_ebnf(schema, any_whitespace=False, any_order=False)
     assert default == explicit_false
-    # The any_order-only "item" alternation rule must not appear in the fixed-order grammar.
-    assert "root_item" not in default
-    assert "root_item" in _json_schema_to_ebnf(schema, any_whitespace=False, any_order=True)
+    # The any_order-only rules must not appear in the fixed-order grammar.
+    assert "root_missing_" not in default
+    assert "root_missing_" in _json_schema_to_ebnf(schema, any_whitespace=False, any_order=True)
 
 
 def test_any_order_qwen_xml():
@@ -3967,9 +3977,9 @@ def test_any_order_qwen_xml():
     ordered = _json_schema_to_ebnf(json.dumps(schema), json_format="qwen_xml", any_order=False)
     any_order = _json_schema_to_ebnf(json.dumps(schema), json_format="qwen_xml", any_order=True)
 
-    # Ordered keeps declared order; any_order emits one repeated item alternation.
-    assert "root_item ::=" not in ordered
-    assert "root_item ::=" in any_order
+    # Ordered keeps declared order; any_order follows the required keys still missing.
+    assert "root_missing_" not in ordered
+    assert "root_missing_3 ::=" in any_order
     assert _is_grammar_accept_string(
         ordered, "<parameter=a>1</parameter><parameter=b>x</parameter>"
     )
@@ -3979,6 +3989,52 @@ def test_any_order_qwen_xml():
     assert _is_grammar_accept_string(
         any_order, "<parameter=b>x</parameter><parameter=a>1</parameter>"
     )
+    assert not _is_grammar_accept_string(
+        any_order, "<parameter=a>1</parameter><parameter=a>2</parameter>"
+    )
+
+
+def _all_required(count: int) -> dict:
+    keys = [f"k{index}" for index in range(count)]
+    return {
+        "type": "object",
+        "properties": {key: {"type": "integer"} for key in keys},
+        "required": keys,
+        "additionalProperties": False,
+    }
+
+
+def test_any_order_tracks_up_to_eight_required_keys():
+    def instance(keys):
+        return "{" + ", ".join(f'"{key}": 1' for key in keys) + "}"
+
+    tracked = _all_required(8)
+    keys = tracked["required"]
+    _accept_any_order(tracked, instance(reversed(keys)), True)
+    _accept_any_order(tracked, instance(keys[:-1]), False)  # one required key missing
+    _accept_any_order(tracked, instance(keys[:-1] + keys[:1]), False)  # a repeat in its place
+
+    # Above eight required keys only their number is held.
+    counted = _all_required(9)
+    keys = counted["required"]
+    _accept_any_order(counted, instance(reversed(keys)), True)
+    _accept_any_order(counted, instance(keys[:-1]), False)
+    _accept_any_order(counted, instance(keys[:-1] + keys[:1]), True)
+    assert "root_missing_" not in _json_schema_to_ebnf(
+        counted, any_whitespace=False, any_order=True
+    )
+
+
+def test_any_order_counts_a_required_key_that_is_not_declared():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a", "z"],
+        "additionalProperties": True,
+    }
+    _accept_any_order(schema, '{"z": 1, "a": 2}', True)
+    _accept_any_order(schema, '{"a": 2}', False)
+    _accept_any_order(schema, '{"q": 1, "a": 2}', True)  # two entries: z is not tracked
 
 
 @pytest.mark.parametrize("cache_enabled", [True, False])
@@ -3997,9 +4053,9 @@ def test_compile_json_schema_any_order(cache_enabled: bool):
     any_order = str(
         compiler.compile_json_schema(schema, any_whitespace=False, any_order=True).grammar
     )
-    # any_order=True relaxes ordering via the flat "item" alternation; the default does not.
-    assert "root_item" not in ordered
-    assert "root_item" in any_order
+    # any_order=True relaxes ordering through its own rules; the default has none of them.
+    assert "root_missing_" not in ordered
+    assert "root_missing_" in any_order
     assert ordered != any_order
 
 
