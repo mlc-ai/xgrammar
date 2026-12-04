@@ -1847,7 +1847,11 @@ void GrammarFSMBuilderImpl::BuildRegex(
   auto build_result =
       json_string
           ? RegexFSMBuilder::BuildWithForbiddenChars(
-                regex, GrammarFSMBuilder::JSONStringForbiddenChars(), grammar_builder_, rule_hint
+                regex,
+                GrammarFSMBuilder::JSONStringForbiddenChars(),
+                grammar_builder_,
+                rule_hint,
+                /*add_json_escapes=*/true
             )
           : RegexFSMBuilder::Build(regex, grammar_builder_, rule_hint);
   if (build_result.IsErr()) {
@@ -1979,7 +1983,11 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TagDispatch(
 
 Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(const std::string& regex, bool json_string) {
   auto build_result = json_string ? RegexFSMBuilder::BuildWithForbiddenChars(
-                                        regex, GrammarFSMBuilder::JSONStringForbiddenChars()
+                                        regex,
+                                        GrammarFSMBuilder::JSONStringForbiddenChars(),
+                                        nullptr,
+                                        "",
+                                        /*add_json_escapes=*/true
                                     )
                                   : RegexFSMBuilder::Build(regex);
   if (build_result.IsErr()) {
