@@ -111,12 +111,6 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   int32_t GenerateConst(const ConstSpec& spec, const std::string& rule_name) override;
   int32_t GenerateEnum(const EnumSpec& spec, const std::string& rule_name) override;
 
-  std::unordered_map<int32_t, int32_t> glm_formatted_value_rules_;
-
-  int32_t FormatGLMValue(
-      const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
-  );
-
   // Override format hooks
   int32_t FormatPropertyKey(const std::string& key, const SchemaSpecPtr& schema) override;
   int32_t FormatProperty(
@@ -190,6 +184,13 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   // Parameter suffix rules are independent of the key, so references can be shared across
   // named and dynamic parameters. Allocate them before resolving refs to handle cycles.
   std::unordered_map<std::string, int32_t> deepseek_param_ref_rules_;
+
+  // GLM-specific string bounds and value formatting, implemented in converter_ext/glm.cc.
+  int32_t GenerateGLMBoundedString(const StringSpec& spec, const std::string& rule_name);
+  int32_t FormatGLMValue(
+      const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
+  );
+  std::unordered_map<int32_t, int32_t> glm_formatted_value_rules_;
 
   JSONFormat json_format_;
   // Root parameter lists, raw parameter values, and nested JSON have distinct grammars.
