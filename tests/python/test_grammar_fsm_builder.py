@@ -77,7 +77,12 @@ def test_deep_regex_rejected_at_grammar_entry_points(entry_point):
         "ebnf": lambda: xgr.Grammar.from_ebnf(f'root ::= Regex("{pattern}")'),
         "lark": lambda: xgr.Grammar.from_lark(f"start: /{pattern}/i"),
     }
-    with pytest.raises(RuntimeError, match="[Dd]epth|nesting"):
+    expected_error = (
+        "Regex nesting exceeds the maximum depth"
+        if entry_point in {"ebnf", "lark"}
+        else "Nest layer exceeded the maximum limit"
+    )
+    with pytest.raises(RuntimeError, match=expected_error):
         xgr.GrammarCompiler(xgr.TokenizerInfo([])).compile_grammar(constructors[entry_point]())
 
 
