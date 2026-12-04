@@ -2400,6 +2400,7 @@ instance__accepted__test_time_format = [
     (r"00:00:00Z", True),
     (r"23:59:60Z", True),
     (r"12:34:56Z", True),
+    (r"12:34:56z", True),
     (r"12:34:56+07:08", True),
     (r"12:34:56-07:08", True),
     (r"12:34:56.7Z", True),
@@ -2430,6 +2431,9 @@ def test_time_format(instance: str, accepted: bool):
 
 instance__accepted__test_date_time_format = [
     (r"2024-05-19T14:23:45Z", True),
+    (r"2024-05-19T14:23:45z", True),
+    (r"2024-05-19t14:23:45Z", True),
+    (r"2024-05-19t14:23:45z", True),
     (r"2019-11-30T08:15:27+05:30", True),
     (r"2030-02-01T22:59:59-07:00", True),
     (r"2021-07-04T00:00:00.123456Z", True),
