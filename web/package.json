@@ -24,6 +24,10 @@
   ],
   "license": "Apache-2.0",
   "homepage": "https://github.com/mlc-ai/xgrammar/tree/main/web",
+  "overrides": {
+    "glob": "^14.0.7",
+    "minimatch@>=7 <11": "^11.0.10"
+  },
   "devDependencies": {
     "@eslint/js": "^9.9.0",
     "@eslint/eslintrc": "^3.3.1",
