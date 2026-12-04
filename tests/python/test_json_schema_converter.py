@@ -1155,6 +1155,118 @@ def test_reference_circular_chain_raises(schema):
         xgr.Grammar.from_json_schema(json.dumps(schema))
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        # draft 2020-12 "$anchor" in $defs
+        {"$defs": {"pet": {"$anchor": "pet", "type": "integer"}}},
+        # "$anchor" on a property schema
+        {"properties": {"other": {"$anchor": "pet", "type": "integer"}}},
+        # draft 4 style "id" fragment in definitions
+        {"definitions": {"pet": {"id": "#pet", "type": "integer"}}},
+        # draft 6/7 style "$id" fragment
+        {"definitions": {"pet": {"$id": "#pet", "type": "integer"}}},
+        # anchor under a key that needs JSON Pointer escaping
+        {"$defs": {"a/b~c%": {"$anchor": "pet", "type": "integer"}}},
+        # anchor inside an array of subschemas
+        {"$defs": {"wrap": {"anyOf": [{"$anchor": "pet", "type": "integer"}]}}},
+        # draft 2020-12 "$dynamicAnchor" is also a plain-name fragment for "$ref"
+        {"$defs": {"pet": {"$dynamicAnchor": "pet", "type": "integer"}}},
+    ],
+)
+def test_reference_named_anchor(schema):
+    schema = {
+        **schema,
+        "type": "object",
+        "properties": {**schema.get("properties", {}), "pet": {"$ref": "#pet"}},
+        "required": ["pet"],
+    }
+
+    check_schema_with_instance(schema, {"pet": 1}, any_whitespace=False, strict_mode=False)
+    check_schema_with_instance(
+        schema, {"pet": "x"}, is_accepted=False, any_whitespace=False, strict_mode=False
+    )
+
+
+def test_reference_named_anchor_on_root_is_recursive():
+    schema = {
+        "$anchor": "node",
+        "type": "object",
+        "properties": {"child": {"$ref": "#node"}},
+        "additionalProperties": False,
+    }
+
+    check_schema_with_instance(schema, {"child": {"child": {}}}, any_whitespace=False)
+    check_schema_with_instance(schema, {"child": 1}, is_accepted=False, any_whitespace=False)
+
+
+def test_reference_named_anchor_ignores_literal_data():
+    # A "$anchor" key inside enum/const/default data is not a schema and declares nothing.
+    schema = {
+        "type": "object",
+        "properties": {
+            "data": {"enum": [{"$anchor": "pet", "type": "string"}]},
+            "pet": {"$ref": "#pet"},
+        },
+        "$defs": {"real": {"$anchor": "pet", "type": "integer"}},
+        "required": ["pet"],
+    }
+
+    check_schema_with_instance(schema, {"pet": 1}, any_whitespace=False, strict_mode=False)
+    check_schema_with_instance(
+        schema, {"pet": "x"}, is_accepted=False, any_whitespace=False, strict_mode=False
+    )
+
+
+def test_reference_named_anchor_in_separate_resource_is_not_reachable():
+    # Anchors under a subschema with its own base URI belong to that resource.
+    schema = {
+        "type": "object",
+        "properties": {"pet": {"$ref": "#pet"}},
+        "$defs": {"ext": {"$id": "https://example.com/ext", "$anchor": "pet", "type": "integer"}},
+    }
+
+    with pytest.raises(RuntimeError, match="Cannot find anchor 'pet'"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
+def test_reference_missing_named_anchor_raises():
+    schema = {"type": "object", "properties": {"pet": {"$ref": "#missing"}}}
+
+    with pytest.raises(RuntimeError, match="Cannot find anchor 'missing'"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
+def test_reference_duplicate_named_anchor_raises():
+    schema = {
+        "type": "object",
+        "properties": {"pet": {"$ref": "#pet"}},
+        "$defs": {
+            "a": {"$anchor": "pet", "type": "integer"},
+            "b": {"$anchor": "pet", "type": "string"},
+        },
+    }
+
+    with pytest.raises(RuntimeError, match="declared more than once"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$anchor": "a", "$ref": "#a"},
+        {"$defs": {"x": {"$anchor": "a", "$ref": "#/$defs/x"}}, "$ref": "#a"},
+        {
+            "$defs": {"x": {"$anchor": "a", "$ref": "#b"}, "y": {"$anchor": "b", "$ref": "#a"}},
+            "$ref": "#a",
+        },
+    ],
+)
+def test_reference_named_anchor_circular_chain_raises(schema):
+    with pytest.raises(RuntimeError, match=r"Circular \$ref chain"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
 def test_reference_long_alias_chain_converts_quickly():
     """A long chain of pure $ref aliases converts in linear time.
 
