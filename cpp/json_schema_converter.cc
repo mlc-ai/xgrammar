@@ -705,8 +705,21 @@ class SchemaParser {
       const picojson::object& schema, const std::vector<std::string>& keywords, bool verbose = false
   );
 
+  /*!
+   * \brief Record the location of every plain-name fragment in the root schema: "$anchor"
+   * (draft 2019-09 / 2020-12), "$dynamicAnchor" (draft 2020-12) and "$id" / "id" values of the
+   * form "#name" (draft 4 to 7).
+   * Each name maps to the JSON Pointer reference of the subschema that declares it.
+   */
+  void CollectAnchors(const picojson::value& schema, const std::string& pointer);
+  void AddAnchor(const std::string& name, const std::string& pointer);
+
   Config config_;
   picojson::value root_schema_;
+  /*! \brief Plain-name fragment -> "#/..." pointer reference; built on the first "#name" $ref. */
+  std::optional<std::unordered_map<std::string, std::string>> anchors_;
+  /*! \brief Plain-name fragments declared more than once, which a "#name" $ref can't resolve. */
+  std::unordered_set<std::string> duplicate_anchors_;
   std::unordered_map<std::string, SchemaSpecPtr> ref_cache_;
   std::unordered_map<std::string, SchemaSpecPtr> schema_cache_;
 };
@@ -1544,6 +1557,95 @@ static std::string UnescapeJSONPointerToken(std::string token) {
   return token;
 }
 
+/*! \brief Escape a key as a JSON Pointer token in a URI fragment (RFC 6901 and RFC 3986). */
+static std::string EscapeJSONPointerToken(const std::string& key) {
+  std::string result;
+  for (char c : key) {
+    if (c == '~') {
+      result += "~0";
+    } else if (c == '/') {
+      result += "~1";
+    } else if (c == '%') {
+      result += "%25";
+    } else {
+      result += c;
+    }
+  }
+  return result;
+}
+
+void SchemaParser::AddAnchor(const std::string& name, const std::string& pointer) {
+  if (duplicate_anchors_.count(name)) return;
+  auto [it, inserted] = anchors_->emplace(name, pointer);
+  if (!inserted && it->second != pointer) {
+    anchors_->erase(it);
+    duplicate_anchors_.insert(name);
+  }
+}
+
+void SchemaParser::CollectAnchors(const picojson::value& schema, const std::string& pointer) {
+  if (!schema.is<picojson::object>()) return;
+  const auto& obj = schema.get<picojson::object>();
+
+  for (const char* id_key : {"$id", "id"}) {
+    auto it = obj.find(id_key);
+    if (it == obj.end() || !it->second.is<std::string>()) continue;
+    const auto& id = it->second.get<std::string>();
+    if (id.size() >= 2 && id[0] == '#') {
+      AddAnchor(id.substr(1), pointer);
+    } else if (pointer != "#" && !id.empty() && id[0] != '#') {
+      // A subschema with its own base URI is a separate resource: its anchors are scoped to it,
+      // and external base URIs aren't supported, so don't make them reachable from "#name".
+      return;
+    }
+  }
+  // In draft 2020-12, "$dynamicAnchor" also declares a plain-name fragment that $ref can target.
+  for (const char* anchor_key : {"$anchor", "$dynamicAnchor"}) {
+    if (auto it = obj.find(anchor_key); it != obj.end() && it->second.is<std::string>()) {
+      AddAnchor(it->second.get<std::string>(), pointer);
+    }
+  }
+
+  // Only descend into keywords whose values are schemas, so data inside "enum", "const",
+  // "default" or "examples" is never read as a schema.
+  static const std::unordered_set<std::string> kSchemaKeys = {
+      "additionalProperties",
+      "additionalItems",
+      "items",
+      "contains",
+      "not",
+      "if",
+      "then",
+      "else",
+      "propertyNames",
+      "unevaluatedItems",
+      "unevaluatedProperties",
+      "contentSchema",
+  };
+  static const std::unordered_set<std::string> kSchemaArrayKeys = {
+      "allOf", "anyOf", "oneOf", "prefixItems", "items"
+  };
+  static const std::unordered_set<std::string> kSchemaMapKeys = {
+      "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"
+  };
+  auto prefix = (pointer == "#" ? std::string("#") : pointer) + "/";
+  for (const auto& [key, value] : obj) {
+    auto child = prefix + EscapeJSONPointerToken(key);
+    if (kSchemaKeys.count(key) && value.is<picojson::object>()) {
+      CollectAnchors(value, child);
+    } else if (kSchemaArrayKeys.count(key) && value.is<picojson::array>()) {
+      const auto& arr = value.get<picojson::array>();
+      for (size_t i = 0; i < arr.size(); ++i) {
+        CollectAnchors(arr[i], child + "/" + std::to_string(i));
+      }
+    } else if (kSchemaMapKeys.count(key) && value.is<picojson::object>()) {
+      for (const auto& [name, sub] : value.get<picojson::object>()) {
+        CollectAnchors(sub, child + "/" + EscapeJSONPointerToken(name));
+      }
+    }
+  }
+}
+
 Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
     const std::string& uri, const std::string& rule_name_hint
 ) {
@@ -1553,6 +1655,34 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
     auto placeholder = SchemaSpec::Make(AnySpec{}, "", "root");
     ref_cache_[uri] = placeholder;
     auto result = Parse(root_schema_, "root");
+    if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
+    auto resolved = std::move(result).Unwrap();
+    ref_cache_[uri] = resolved;
+    return ResultOk(resolved);
+  }
+
+  // A plain-name fragment ("#pet") refers to the subschema that declares it with "$anchor": "pet"
+  // (or, before draft 2019-09, with "$id" / "id": "#pet"). Resolve it through the JSON Pointer
+  // of that subschema, so the anchor shares the pointer's parsing, caching and recursion.
+  if (uri.size() >= 2 && uri[0] == '#' && uri[1] != '/') {
+    if (!anchors_.has_value()) {
+      anchors_.emplace();
+      CollectAnchors(root_schema_, "#");
+    }
+    std::string name = PercentDecode(uri.substr(1));
+    if (duplicate_anchors_.count(name)) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kInvalidSchema,
+          "Cannot resolve " + uri + ": the anchor '" + name + "' is declared more than once"
+      );
+    }
+    auto it = anchors_->find(name);
+    if (it == anchors_->end()) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kInvalidSchema, "Cannot find anchor '" + name + "' for " + uri
+      );
+    }
+    auto result = ResolveRef(it->second, rule_name_hint);
     if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
     auto resolved = std::move(result).Unwrap();
     ref_cache_[uri] = resolved;
