@@ -3099,6 +3099,32 @@ def test_generate_float_regex_fractional_upper_bound_includes_floor_integer():
     assert mixed_regex.fullmatch("3") is None
 
 
+def test_generate_float_regex_large_decimal_bounds():
+    # Above about 2^33 a double is not within 5e-7 of a short decimal such as 999999999999.99,
+    # so rounding the bound to 6 fraction digits moves it off the value written in the schema.
+    for bound in ("9140086553.8", "999999999999.99", "78890592901617.55"):
+        maximum_regex = re.compile(_generate_float_regex(None, float(bound)))
+        assert maximum_regex.fullmatch(bound) is not None
+        minimum_regex = re.compile(_generate_float_regex(-float(bound), None))
+        assert minimum_regex.fullmatch("-" + bound) is not None
+
+    for bound in ("99999999999.99", "437465154777079.1"):
+        exclusive_regex = re.compile(_generate_float_regex(None, float(bound), exclusive_end=True))
+        assert exclusive_regex.fullmatch(bound) is None
+        exclusive_regex = re.compile(
+            _generate_float_regex(-float(bound), None, exclusive_start=True)
+        )
+        assert exclusive_regex.fullmatch("-" + bound) is None
+
+    schema = {"type": "number", "minimum": 0, "maximum": 999999999999.99}
+    check_schema_with_instance(schema, "999999999999.99")
+    check_schema_with_instance(schema, "999999999999.98")
+    check_schema_with_instance(schema, "999999999999.991", is_accepted=False)
+    schema = {"type": "number", "exclusiveMaximum": 99999999999.99}
+    check_schema_with_instance(schema, "99999999999.99", is_accepted=False)
+    check_schema_with_instance(schema, "99999999999.98")
+
+
 def test_float_minimum_no_wildcard_in_grammar():
     """Float minimum/maximum boundary values should not produce regex wildcard in grammar."""
     schema = '{"type":"number","minimum":0.5}'
