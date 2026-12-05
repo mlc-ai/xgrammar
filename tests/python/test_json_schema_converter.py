@@ -1822,6 +1822,61 @@ def test_object_with_only_properties_keyword():
     )
 
 
+@pytest.mark.parametrize("explicit_object", [False, True], ids=["typeless", "object"])
+@pytest.mark.parametrize(
+    "instance, accepts_typeless, accepts_object",
+    [
+        ('{"dog":"x"}', True, True),
+        ('{"dog":1}', False, False),
+        ("{}", False, False),
+        ('{"dog":"x","cat":1}', False, False),
+        ("[]", True, False),
+        ('[{"cat":1}]', True, False),
+        ('"x"', True, False),
+        ("0", True, False),
+        ("false", True, False),
+        ("null", True, False),
+    ],
+)
+def test_object_keywords_without_type(explicit_object, instance, accepts_typeless, accepts_object):
+    schema = {
+        "properties": {"dog": {"type": "string"}},
+        "required": ["dog"],
+        "additionalProperties": False,
+    }
+    if explicit_object:
+        schema["type"] = "object"
+    expected = accepts_object if explicit_object else accepts_typeless
+    check_schema_with_instance(schema, instance, is_accepted=expected, strict_mode=False)
+
+
+@pytest.mark.parametrize(
+    "instance, expected", [('"x"', False), ('"xy"', True), ("[0]", False), ('["x"]', True)]
+)
+def test_object_keywords_with_other_type_constraints(instance, expected):
+    schema = {"additionalProperties": False, "minLength": 2, "items": {"type": "string"}}
+    check_schema_with_instance(schema, instance, is_accepted=expected, strict_mode=False)
+
+
+@pytest.mark.parametrize("instance, expected", [("{}", False), ("0", True)])
+def test_unsatisfiable_object_constraints_without_type(instance, expected):
+    schema = {"additionalProperties": False, "minProperties": 1}
+    check_schema_with_instance(schema, instance, is_accepted=expected, strict_mode=False)
+
+
+@pytest.mark.parametrize("keyword", ["minProperties", "maxProperties"])
+def test_invalid_object_constraints_without_type(keyword):
+    with pytest.raises(RuntimeError, match=f"{keyword} must be a non-negative integer"):
+        xgr.Grammar.from_json_schema(json.dumps({"properties": {}, keyword: -1}))
+
+
+def test_empty_optional_property_range_without_type():
+    schema = {"properties": {"x": {"type": "string", "minLength": 2, "maxLength": 1}}}
+    # The converter reports this unsupported child. Dropping the object branch would also lose {}.
+    with pytest.raises(RuntimeError, match="minLength 2 is greater than maxLength 1"):
+        xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=False)
+
+
 def test_object_with_pattern_properties_and_property_names():
     schema = {
         "type": "object",

@@ -152,6 +152,7 @@ enum class SchemaErrorType : int {
   kInvalidSchema = 0,
   kUnsatisfiableSchema = 1,
   kUnsupportedSchema = 2,
+  kEmptyTypeRange = 3,
 };
 
 using SchemaError = TypedError<SchemaErrorType>;
@@ -680,6 +681,11 @@ class SchemaParser {
   );
 
  private:
+  Result<SchemaSpecPtr, SchemaError> ParseNode(
+      const picojson::value& schema,
+      const std::string& rule_name_hint,
+      std::optional<std::string> default_type
+  );
   Result<IntegerSpec, SchemaError> ParseInteger(const picojson::object& schema);
   Result<NumberSpec, SchemaError> ParseNumber(const picojson::object& schema);
   Result<StringSpec, SchemaError> ParseString(const picojson::object& schema);
@@ -799,6 +805,19 @@ void SchemaParser::WarnUnsupportedKeywords(
 }
 
 Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
+    const picojson::value& schema,
+    const std::string& rule_name_hint,
+    std::optional<std::string> default_type
+) {
+  auto result = ParseNode(schema, rule_name_hint, std::move(default_type));
+  // An empty range in a child (e.g. an optional property) need not exclude the parent type.
+  if (result.IsErr() && result.ErrRef().Type() == SchemaErrorType::kEmptyTypeRange) {
+    return ResultErr<SchemaError>(SchemaErrorType::kUnsatisfiableSchema, result.ErrRef().what());
+  }
+  return result;
+}
+
+Result<SchemaSpecPtr, SchemaError> SchemaParser::ParseNode(
     const picojson::value& schema,
     const std::string& rule_name_hint,
     std::optional<std::string> default_type
@@ -925,9 +944,20 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     }
   } else if (schema_obj.count("properties") || schema_obj.count("additionalProperties") ||
              schema_obj.count("unevaluatedProperties")) {
-    auto obj_result = ParseObject(schema_obj);
-    if (obj_result.IsErr()) return ResultErr(std::move(obj_result).UnwrapErr());
-    result = SchemaSpec::Make(std::move(obj_result).Unwrap(), cache_key, rule_name_hint);
+    if (config_.json_format != JSONFormat::kJSON) {
+      return Parse(schema, rule_name_hint, "object");
+    }
+    // Object keywords constrain only objects. Parse each JSON type with its own keywords.
+    TypeArraySpec types;
+    for (const char* type : {"object", "array", "string", "number", "boolean", "null"}) {
+      auto type_result = ParseNode(schema, rule_name_hint + "_" + type, type);
+      if (type_result.IsErr()) {
+        if (type_result.ErrRef().Type() == SchemaErrorType::kEmptyTypeRange) continue;
+        return ResultErr(std::move(type_result).UnwrapErr());
+      }
+      types.type_schemas.push_back(std::move(type_result).Unwrap());
+    }
+    result = SchemaSpec::Make(std::move(types), cache_key, rule_name_hint);
   } else if (schema_obj.count("items") || schema_obj.count("prefixItems") ||
              schema_obj.count("unevaluatedItems")) {
     auto array_result = ParseArray(schema_obj);
@@ -1126,9 +1156,7 @@ Result<NumberSpec, SchemaError> SchemaParser::ParseNumber(const picojson::object
   // The range is empty if any lower bound conflicts with any upper bound. An
   // exclusive bound also rules out equality, so it uses ">=" instead of ">".
   auto empty = []() {
-    return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema, "Invalid range: empty range"
-    );
+    return ResultErr<SchemaError>(SchemaErrorType::kEmptyTypeRange, "Invalid range: empty range");
   };
 
   // minimum (x >= min) vs maximum (x <= max).
@@ -1180,7 +1208,7 @@ Result<StringSpec, SchemaError> SchemaParser::ParseString(const picojson::object
   }
   if (spec.max_length != -1 && spec.min_length > spec.max_length) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema,
+        SchemaErrorType::kEmptyTypeRange,
         "minLength " + std::to_string(spec.min_length) + " is greater than maxLength " +
             std::to_string(spec.max_length)
     );
@@ -1311,7 +1339,7 @@ Result<ArraySpec, SchemaError> SchemaParser::ParseArray(const picojson::object& 
 
   if (spec.max_items != -1 && spec.min_items > spec.max_items) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema,
+        SchemaErrorType::kEmptyTypeRange,
         "minItems is greater than maxItems: " + std::to_string(spec.min_items) + " > " +
             std::to_string(spec.max_items)
     );
@@ -1327,7 +1355,7 @@ Result<ArraySpec, SchemaError> SchemaParser::ParseArray(const picojson::object& 
     int64_t prefix_size = static_cast<int64_t>(spec.prefix_items.size());
     if (prefix_size < spec.min_items) {
       return ResultErr<SchemaError>(
-          SchemaErrorType::kUnsatisfiableSchema,
+          SchemaErrorType::kEmptyTypeRange,
           "minItems is greater than the number of prefixItems, but additional items are not "
           "allowed: " +
               std::to_string(spec.min_items) + " > " + std::to_string(prefix_size)
@@ -1463,14 +1491,14 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
 
   if (spec.max_properties != -1 && spec.min_properties > spec.max_properties) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema,
+        SchemaErrorType::kEmptyTypeRange,
         "minProperties is greater than maxProperties: " + std::to_string(spec.min_properties) +
             " > " + std::to_string(spec.max_properties)
     );
   }
   if (spec.max_properties != -1 && static_cast<int>(spec.required.size()) > spec.max_properties) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema,
+        SchemaErrorType::kEmptyTypeRange,
         "maxProperties is less than the number of required properties: " +
             std::to_string(spec.max_properties) + " < " + std::to_string(spec.required.size())
     );
@@ -1479,7 +1507,7 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
       !spec.allow_additional_properties && !spec.allow_unevaluated_properties &&
       spec.min_properties > static_cast<int>(spec.properties.size())) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema,
+        SchemaErrorType::kEmptyTypeRange,
         "minProperties is greater than the number of properties, but additional properties aren't "
         "allowed: " +
             std::to_string(spec.min_properties) + " > " + std::to_string(spec.properties.size())
