@@ -41,3 +41,12 @@ from xgrammar import GrammarCompiler
 
 compiler = GrammarCompiler(tokenizer_info, cache_limit_bytes=10000)
 ```
+
+With dynamic compilation enabled, `cache_limit_bytes` also budgets retained character-class
+summaries. Disabling caching prevents summary retention.
+
+`compiler.clear_cache()` clears the compiler's caches without invalidating existing compiled
+grammars. `get_cache_size_bytes()` includes retained summaries.
+
+Cache limits are approximate: individual entries can exceed the configured budget. The limit
+does not cover existing compiled grammars' own JIT masks or total process memory.
