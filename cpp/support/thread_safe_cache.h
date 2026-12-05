@@ -289,9 +289,18 @@ class ThreadSafeLRUCache {
   void Clear() {
     // Remove all the ready entries.
     const auto lock_map = std::lock_guard{map_mutex_};
-    if (this->max_size_ == kUnlimitedSize)
+    if (this->max_size_ == kUnlimitedSize) {
+      // Wait for in-flight computations before subtracting their accounted sizes.
+      // Computation runs outside map_mutex_, so waiting here cannot block publication.
+      for (const auto& [key, entry] : cache_.GetMap()) {
+        try {
+          current_size_ -= entry.value.get().size;
+        } catch (...) {
+          // Failed computations do not contribute to current_size_.
+        }
+      }
       cache_.GetMap().clear();
-    else
+    } else
       cache_.LRUEvict(
           [] { return true; },
           [&](const std::shared_future<SizedValue>& value) {

@@ -149,5 +149,35 @@ TEST(DynamicCompilation, MemorySizeIsSafeDuringMaskGeneration) {
   EXPECT_EQ(mask[0] & 0xf, 0xf);
 }
 
+TEST(DynamicCompilation, CharacterClassSummaryCacheClearBudgetsAndMaskParity) {
+  TokenizerInfo info({"(", ")", "<", ">", "a", "b", "abc", "ab)", "1", "12", "中", "中)"});
+  for (int64_t limit : {-1, 0, 600, 65536}) {
+    GrammarCompiler compiler(info, 1, true, limit, true);
+    EXPECT_EQ(compiler.CacheLimitBytes(), limit);
+    GrammarCompiler eager(info, 1, false);
+    for (int round = 0; round < 3; ++round) {
+      for (const auto& cls : {"[a-z]", "[0-9]", "[中-文]", "[^a-z]"}) {
+        std::string source = "root ::= \"(\" r \")\" | \"<\" r \">\"\nr ::= " + std::string(cls) +
+                             " | " + cls + " r";
+        auto compiled = compiler.CompileGrammar(source);
+        GrammarMatcher actual(compiled), expected(eager.CompileGrammar(source));
+        ASSERT_TRUE(actual.AcceptToken(0));
+        ASSERT_TRUE(expected.AcceptToken(0));
+        EXPECT_EQ(Mask(&actual, info.GetVocabSize()), Mask(&expected, info.GetVocabSize()));
+        compiler.ClearCache();
+        EXPECT_EQ(compiler.GetCacheSizeBytes(), 0);
+        // Compiled grammars and their existing masks survive compiler cache clearing.
+        EXPECT_EQ(Mask(&actual, info.GetVocabSize()), Mask(&expected, info.GetVocabSize()));
+      }
+    }
+  }
+  GrammarCompiler disabled(info, 1, false, -1, true);
+  GrammarMatcher matcher(
+      disabled.CompileGrammar("root ::= \"(\" r \")\" | \"<\" r \">\"\nr ::= [a-z] | [a-z] r")
+  );
+  ASSERT_TRUE(matcher.AcceptToken(0));
+  Mask(&matcher, info.GetVocabSize());
+  EXPECT_EQ(disabled.GetCacheSizeBytes(), 0);
+}
 }  // namespace
 }  // namespace xgrammar

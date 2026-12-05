@@ -39,19 +39,28 @@
 
 namespace xgrammar {
 
+struct CharacterClassSummaryKey {
+  std::vector<int32_t> values;
+  bool operator==(const CharacterClassSummaryKey& other) const { return values == other.values; }
+};
+}  // namespace xgrammar
+
+namespace std {
+template <>
+struct hash<xgrammar::CharacterClassSummaryKey> {
+  size_t operator()(const xgrammar::CharacterClassSummaryKey& key) const {
+    uint64_t hash = 0;
+    for (int32_t value : key.values) {
+      xgrammar::HashCombineBinary(hash, static_cast<uint64_t>(value));
+    }
+    return hash;
+  }
+};
+}  // namespace std
+
+namespace xgrammar {
 /************** AdaptiveTokenMaskCache Generator **************/
 class CharacterClassTokenSummaryCache {
- private:
-  struct KeyHash {
-    size_t operator()(const std::vector<int32_t>& key) const {
-      uint64_t hash = 0;
-      for (int32_t value : key) {
-        HashCombineBinary(hash, static_cast<uint64_t>(value));
-      }
-      return hash;
-    }
-  };
-
  public:
   struct Result {
     std::vector<CharacterClassTokenSummary> summaries;
@@ -62,17 +71,13 @@ class CharacterClassTokenSummaryCache {
     int32_t consumed_whole_token_count;
   };
 
-  std::shared_ptr<const Result> GetOrCreate(
-      const Grammar::Impl::GrammarExpr& character_class, const TokenizerInfo& tokenizer_info
+  using Key = CharacterClassSummaryKey;
+  using Value = std::shared_ptr<const Result>;
+
+ private:
+  static Value Build(
+      const std::vector<int32_t>& character_class, const TokenizerInfo& tokenizer_info
   ) {
-    std::vector<int32_t> key(character_class.begin(), character_class.end());
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      auto found = cache_.find(key);
-      if (found != cache_.end()) {
-        return found->second;
-      }
-    }
     const auto& vocab = tokenizer_info.GetSortedDecodedVocab();
     const int32_t sorted_vocab_size = static_cast<int32_t>(vocab.size());
     auto summaries = BuildCharacterClassTokenSummaries(
@@ -117,7 +122,7 @@ class CharacterClassTokenSummaryCache {
     if (accepted_count >= AdaptiveTokenMask::USE_BITSET_THRESHOLD) {
       small_accepted.clear();
     }
-    auto computed = std::make_shared<const Result>(Result{
+    return std::make_shared<const Result>(Result{
         std::move(summaries),
         std::move(accepted),
         std::move(small_accepted),
@@ -125,13 +130,45 @@ class CharacterClassTokenSummaryCache {
         std::move(small_rejected),
         accepted_count
     });
-    std::lock_guard<std::mutex> lock(mutex_);
-    return cache_.emplace(std::move(key), std::move(computed)).first->second;
   }
 
+  struct Computer {
+    TokenizerInfo tokenizer_info;
+    Value operator()(const Key& key) const { return Build(key.values, tokenizer_info); }
+  };
+
+  struct SizeEstimator {
+    size_t operator()(const Value& result) const {
+      return sizeof(Result) + result->summaries.capacity() * sizeof(CharacterClassTokenSummary) +
+             MemorySize(result->consumed_whole_token_bitset) +
+             (result->small_consumed_whole_token_indices.capacity() +
+              result->completed_prefix_unconsumed_indices.capacity() +
+              result->small_rejected_indices.capacity()) *
+                 sizeof(int32_t);
+    }
+  };
+
+ public:
+  CharacterClassTokenSummaryCache(const TokenizerInfo& tokenizer_info, size_t max_bytes)
+      : tokenizer_info_(tokenizer_info), cache_(max_bytes, Computer{tokenizer_info}) {}
+
+  Value GetOrCreate(
+      const Grammar::Impl::GrammarExpr& character_class, const TokenizerInfo& tokenizer_info
+  ) {
+    XGRAMMAR_DCHECK(tokenizer_info.ImplPtr() == tokenizer_info_.ImplPtr());
+    Key key{{character_class.begin(), character_class.end()}};
+    // A disabled cache still uses the direct builder, without retaining summaries.
+    if (cache_.MaxMemorySize() == 0) return Build(key.values, tokenizer_info_);
+    return cache_.Get(key);
+  }
+
+  void Clear() { cache_.Clear(); }
+  size_t MemorySizeBytes() const { return cache_.MemorySize(); }
+  size_t MaxMemorySize() const { return cache_.MaxMemorySize(); }
+
  private:
-  std::mutex mutex_;
-  std::unordered_map<std::vector<int32_t>, std::shared_ptr<const Result>, KeyHash> cache_;
+  const TokenizerInfo tokenizer_info_;
+  ThreadSafeLRUCache<Key, Value, Computer, SizeEstimator> cache_;
 };
 
 /*! \brief The concrete implementation of GrammarMatcherNode. */
@@ -1339,9 +1376,11 @@ class GrammarCompilerSub {
       const TokenizerInfo& tokenizer_info,
       int max_threads,
       std::optional<RuleLevelCache> rule_level_cache,
-      bool enable_dynamic_compilation
+      bool enable_dynamic_compilation,
+      std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache
   )
-      : tokenizer_info_(tokenizer_info),
+      : character_class_token_summary_cache_(std::move(character_class_token_summary_cache)),
+        tokenizer_info_(tokenizer_info),
         max_threads_(max_threads),
         rule_level_cache_(rule_level_cache),
         enable_dynamic_compilation_(enable_dynamic_compilation) {}
@@ -1384,8 +1423,7 @@ class GrammarCompilerSub {
   );
 
   /*! \brief The vocabulary associated with this storage class. */
-  std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache_ =
-      std::make_shared<CharacterClassTokenSummaryCache>();
+  std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache_;
 
   const TokenizerInfo tokenizer_info_;
   /*! \brief The maximum number of threads to use. */
@@ -1779,16 +1817,33 @@ class GrammarCompiler::Impl {
   )
       : cache_enabled_(cache_enabled && (!enable_dynamic_compilation || max_memory_bytes == -1)),
         rule_level_cache_(
-            cache_enabled
-                ? std::optional<RuleLevelCache>(
-                      max_memory_bytes == -1
-                          ? static_cast<std::size_t>(-1)
-                          : static_cast<std::size_t>(max_memory_bytes - max_memory_bytes / 3 * 2)
+            cache_enabled ? std::optional<RuleLevelCache>(
+                                max_memory_bytes == -1
+                                    ? static_cast<std::size_t>(-1)
+                                    : static_cast<std::size_t>(
+                                          (max_memory_bytes - max_memory_bytes / 3 * 2) -
+                                          (enable_dynamic_compilation ? max_memory_bytes / 6 : 0)
+                                      )
+                            )
+                          : std::nullopt
+        ),
+        character_class_token_summary_cache_(
+            enable_dynamic_compilation
+                ? std::make_shared<CharacterClassTokenSummaryCache>(
+                      tokenizer_info,
+                      !cache_enabled
+                          ? 0
+                          : (max_memory_bytes == -1 ? static_cast<size_t>(-1)
+                                                    : static_cast<size_t>(max_memory_bytes / 6))
                   )
-                : std::nullopt
+                : nullptr
         ),
         no_cache_compiler_(
-            tokenizer_info, max_threads, rule_level_cache_, enable_dynamic_compilation
+            tokenizer_info,
+            max_threads,
+            rule_level_cache_,
+            enable_dynamic_compilation,
+            character_class_token_summary_cache_
         ),
         grammar_level_cache_(
             max_memory_bytes == -1 ? static_cast<std::size_t>(-1)
@@ -1859,6 +1914,9 @@ class GrammarCompiler::Impl {
 
   /*! \brief The crossing cache manager for compiled grammars. */
   std::optional<RuleLevelCache> rule_level_cache_ = std::nullopt;
+
+  /*! \brief Shared JIT summaries; uses half the cross-grammar budget when bounded. */
+  std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache_;
 
   /*! \brief The no cache compiler. */
   GrammarCompilerSub no_cache_compiler_;
@@ -1999,6 +2057,9 @@ CompiledGrammar GrammarCompiler::Impl::CompileGrammar(
 
 void GrammarCompiler::Impl::ClearCache() {
   grammar_level_cache_.Clear();
+  if (character_class_token_summary_cache_ != nullptr) {
+    character_class_token_summary_cache_->Clear();
+  }
   if (rule_level_cache_.has_value()) {
     rule_level_cache_->ClearCache();
   }
@@ -2006,15 +2067,21 @@ void GrammarCompiler::Impl::ClearCache() {
 
 int64_t GrammarCompiler::Impl::GetCacheSizeBytes() const {
   return static_cast<int64_t>(grammar_level_cache_.MemorySize()) +
-         static_cast<int64_t>(MemorySize(rule_level_cache_));
+         static_cast<int64_t>(MemorySize(rule_level_cache_)) +
+         (character_class_token_summary_cache_ == nullptr
+              ? 0
+              : static_cast<int64_t>(character_class_token_summary_cache_->MemorySizeBytes()));
 }
 
 int64_t GrammarCompiler::Impl::CacheLimitBytes() const {
   const auto size = grammar_level_cache_.MaxMemorySize();
   if (size == grammar_level_cache_.kUnlimitedSize) return -1;
-  return static_cast<int64_t>(size) + (rule_level_cache_.has_value()
-                                           ? static_cast<int64_t>(rule_level_cache_->GetMaxSize())
-                                           : 0);
+  return static_cast<int64_t>(size) +
+         (rule_level_cache_.has_value() ? static_cast<int64_t>(rule_level_cache_->GetMaxSize()) : 0
+         ) +
+         (character_class_token_summary_cache_ == nullptr
+              ? 0
+              : static_cast<int64_t>(character_class_token_summary_cache_->MaxMemorySize()));
 }
 
 /******************* GrammarCompiler *******************/

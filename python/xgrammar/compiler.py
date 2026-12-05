@@ -135,7 +135,9 @@ class GrammarCompiler(XGRObject):
             When False, all entries are generated while compiling the grammar.
             This reduces upfront work but moves mask construction to first use during decoding.
             With a finite cache_limit_bytes, growing compiled grammars are not retained in the
-            compiler cache; the bounded rule-level cache remains available. Serializing a dynamic
+            compiler cache; bounded rule-level and character-class summary caches remain available.
+            The summary cache shares the cross-grammar budget with the rule-level cache.
+            Disabling caching also disables summary retention. Serializing a dynamic
             compiled grammar materializes all masks before writing the existing eager format.
         """
         if not isinstance(tokenizer_info, TokenizerInfo):
@@ -391,7 +393,10 @@ class GrammarCompiler(XGRObject):
             raise ValueError("Invalid grammar type. Please pass a string or a Grammar object.")
 
     def clear_cache(self) -> None:
-        """Clear all cached compiled grammars."""
+        """Clear cached compiled grammars, rule masks, and character-class summaries.
+
+        Existing compiled grammars remain usable and retain their own token masks.
+        """
         self._handle.clear_cache()
 
     def get_cache_size_bytes(self) -> int:
