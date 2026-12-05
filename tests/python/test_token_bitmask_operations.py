@@ -125,8 +125,9 @@ def test_apply_token_bitmask_inplace_shape_stride_mismatch(device: str):
     torch.testing.assert_close(logits, expected)
 
 
-# (storage shape, view of the storage used as logits): the logits rows are not contiguous.
-non_unit_element_stride_layouts = {
+# (storage shape, view of the storage used as logits): the last dimension of each view has a
+# stride other than 1.
+non_unit_last_dim_stride_layouts = {
     # Every other element of a wider buffer: stride (2 * vocab_size, 2).
     "strided": ((3, 140), lambda storage: storage[:, ::2]),
     # A (vocab_size, batch_size) buffer seen as (batch_size, vocab_size): stride (1, 3).
@@ -137,38 +138,22 @@ non_unit_element_stride_layouts = {
 
 
 @pytest.mark.parametrize("logits_dtype", (torch.float32, torch.float16, torch.bfloat16))
-@pytest.mark.parametrize(
-    "layout, indices",
-    (
-        ("strided", None),
-        ("strided", [0, 2]),
-        ("transposed", None),
-        ("transposed", [0, 2]),
-        ("strided_1d", None),
-    ),
-)
-def test_apply_token_bitmask_inplace_cpu_non_unit_element_stride(
-    logits_dtype: torch.dtype, layout: str, indices: Optional[List[int]]
+@pytest.mark.parametrize("layout", list(non_unit_last_dim_stride_layouts))
+def test_apply_token_bitmask_inplace_cpu_rejects_non_unit_last_dim_stride(
+    logits_dtype: torch.dtype, layout: str
 ):
-    storage_shape, make_view = non_unit_element_stride_layouts[layout]
+    # The CPU kernel reads each logits row as contiguous memory, so it must reject these views
+    # rather than mask the wrong logits and write outside the view.
+    storage_shape, make_view = non_unit_last_dim_stride_layouts[layout]
     storage = torch.full(storage_shape, 7.0, dtype=logits_dtype)
     logits = make_view(storage)
     assert logits.stride()[-1] != 1
-    logits.copy_(torch.arange(logits.numel(), dtype=torch.float32).reshape(logits.shape))
+    # Reject every token, so any write by the kernel would show up as -inf.
+    bitmask = torch.zeros(*logits.shape[:-1], (logits.shape[-1] + 31) // 32, dtype=torch.int32)
 
-    bool_mask = torch.rand(logits.shape, generator=torch.Generator().manual_seed(0)) < 0.5
-    bitmask = bool_mask_to_bitmask(bool_mask.reshape(-1, logits.shape[-1]))
-    if logits.dim() == 1:
-        bitmask = bitmask[0]
-
-    # The documented operation on the logits view; the rest of the buffer keeps its value.
-    expected = storage.clone()
-    expected_view = make_view(expected)
-    rows = slice(None) if indices is None else indices
-    expected_view[rows] = torch.where(bool_mask[rows], expected_view[rows], float("-inf"))
-
-    xgr.apply_token_bitmask_inplace(logits, bitmask, indices=indices, backend="cpu")
-    torch.testing.assert_close(storage, expected)
+    with pytest.raises(ValueError, match="stride 1"):
+        xgr.apply_token_bitmask_inplace(logits, bitmask, backend="cpu")
+    assert (storage == 7.0).all()
 
 
 def get_apply_token_bitmask_kernel(impl: str) -> Callable:
