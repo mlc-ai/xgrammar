@@ -4,11 +4,14 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -249,5 +252,171 @@ namespace {
 //     EXPECT_EQ(futures[i].get(), std::to_string(-i));
 //   }
 // }
+
+
+using CacheComputer = std::function<std::size_t(const int&)>;
+using CacheEstimator = std::function<std::size_t(const std::size_t&)>;
+using SizedCache = ThreadSafeLRUCache<int, std::size_t, CacheComputer, CacheEstimator>;
+
+TEST(ThreadSafeLRUCacheTest, CompletionEnforcesBudgetAndHitUpdatesLRU) {
+  std::unordered_map<int, int> calls;
+  SizedCache cache(100, [&](int key) { ++calls[key]; return 40; },
+                   [](std::size_t value) { return value; });
+  cache.Get(1);
+  cache.Get(2);
+  cache.Get(1);  // Make key 2 the least recently used.
+  cache.Get(3);
+  EXPECT_EQ(cache.MemorySize(), 80);
+  cache.Get(1);
+  cache.Get(3);
+  EXPECT_EQ(calls[1], 1);
+  EXPECT_EQ(calls[3], 1);
+  cache.Get(2);
+  EXPECT_EQ(calls[2], 2);
+  EXPECT_LE(cache.MemorySize(), 100);
+}
+
+TEST(ThreadSafeLRUCacheTest, OversizedZeroAndExactFit) {
+  for (std::size_t budget : {0, 100}) {
+    std::unordered_map<int, int> calls;
+    SizedCache cache(budget, [&](int key) { ++calls[key]; return key; },
+                     [](std::size_t value) { return value; });
+    cache.Get(static_cast<int>(budget));
+    EXPECT_EQ(cache.MemorySize(), budget);
+    EXPECT_EQ(cache.Get(101), 101);
+    EXPECT_EQ(cache.MemorySize(), budget);
+    cache.Get(static_cast<int>(budget));
+    EXPECT_EQ(calls[static_cast<int>(budget)], 1);
+    cache.Get(101);
+    EXPECT_EQ(calls[101], 2);
+    cache.Clear();
+    EXPECT_EQ(cache.MemorySize(), 0);
+    cache.Get(static_cast<int>(budget));
+    EXPECT_EQ(calls[static_cast<int>(budget)], 2);
+  }
+}
+
+TEST(ThreadSafeLRUCacheTest, ConcurrentMissesSkipPendingEntries) {
+  std::promise<void> started[3];
+  std::promise<void> release[3];
+  std::shared_future<void> gates[3];
+  for (int i = 0; i < 3; ++i) gates[i] = release[i].get_future().share();
+  SizedCache cache(100, [&](int key) {
+    started[key].set_value();
+    gates[key].wait();
+    return 60;
+  }, [](std::size_t value) { return value; });
+  std::future<std::size_t> results[3];
+  for (int i = 0; i < 3; ++i) {
+    results[i] = std::async(std::launch::async, [&, i] { return cache.Get(i); });
+    started[i].get_future().wait();
+  }
+  EXPECT_EQ(cache.MemorySize(), 0);
+  // Complete out of insertion order: eviction must skip pending entries.
+  for (int i : {2, 1, 0}) {
+    release[i].set_value();
+    EXPECT_EQ(results[i].get(), 60);
+    EXPECT_EQ(cache.MemorySize(), 60);
+  }
+}
+
+TEST(ThreadSafeLRUCacheTest, SimultaneousCompletionsEnforceBudget) {
+  constexpr int kThreads = 8;
+  std::promise<void> started[kThreads];
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  SizedCache cache(100, [&](int key) {
+    started[key].set_value();
+    gate.wait();
+    return 60;
+  }, [](std::size_t value) { return value; });
+  std::vector<std::future<std::size_t>> results;
+  for (int i = 0; i < kThreads; ++i) {
+    results.push_back(std::async(std::launch::async, [&, i] { return cache.Get(i); }));
+  }
+  for (auto& signal : started) signal.get_future().wait();
+  release.set_value();
+  for (auto& result : results) EXPECT_EQ(result.get(), 60);
+  EXPECT_EQ(cache.MemorySize(), 60);
+}
+
+TEST(ThreadSafeLRUCacheTest, SameKeyComputesOnce) {
+  std::atomic<int> calls{0};
+  std::promise<void> started;
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  SizedCache cache(100, [&](int) {
+    ++calls;
+    started.set_value();
+    gate.wait();
+    return 60;
+  }, [](std::size_t value) { return value; });
+  auto first = std::async(std::launch::async, [&] { return cache.Get(1); });
+  started.get_future().wait();
+  std::vector<std::future<std::size_t>> waiters;
+  for (int i = 0; i < 8; ++i) {
+    waiters.push_back(std::async(std::launch::async, [&] { return cache.Get(1); }));
+  }
+  release.set_value();
+  EXPECT_EQ(first.get(), 60);
+  for (auto& waiter : waiters) EXPECT_EQ(waiter.get(), 60);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(cache.MemorySize(), 60);
+}
+
+TEST(ThreadSafeLRUCacheTest, ClearDuringComputationAndUnlimitedAccounting) {
+  for (std::size_t budget : {std::size_t(100), SizedCache::kUnlimitedSize}) {
+    std::promise<void> started;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<int> calls{0};
+    SizedCache cache(budget, [&](int) {
+      if (++calls == 1) {
+        started.set_value();
+        gate.wait();
+      }
+      return 60;
+    }, [](std::size_t value) { return value; });
+    auto result = std::async(std::launch::async, [&] { return cache.Get(1); });
+    started.get_future().wait();
+    std::promise<void> clearing;
+    auto clear = std::async(std::launch::async, [&] {
+      clearing.set_value();
+      cache.Clear();
+    });
+    clearing.get_future().wait();
+    EXPECT_EQ(clear.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(result.get(), 60);
+    clear.get();
+    EXPECT_EQ(cache.MemorySize(), 0);
+    EXPECT_EQ(cache.Get(1), 60);
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(cache.MemorySize(), 60);
+  }
+}
+
+TEST(ThreadSafeLRUCacheTest, ExceptionsAreSharedAndNotAccounted) {
+  for (bool fail_estimator : {false, true}) {
+    std::atomic<int> calls{0};
+    SizedCache cache(100, [&](int) -> std::size_t {
+      ++calls;
+      if (!fail_estimator) throw std::runtime_error("compute failed");
+      return 60;
+    }, [](std::size_t) -> std::size_t { throw std::runtime_error("estimate failed"); });
+    std::vector<std::future<void>> waiters;
+    for (int i = 0; i < 8; ++i) {
+      waiters.push_back(std::async(std::launch::async, [&] {
+        EXPECT_THROW(cache.Get(1), std::runtime_error);
+      }));
+    }
+    for (auto& waiter : waiters) waiter.get();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(cache.MemorySize(), 0);
+    cache.Clear();
+    EXPECT_THROW(cache.Get(1), std::runtime_error);
+    EXPECT_EQ(calls, 2);
+  }
+}
 
 }  // namespace

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -237,6 +238,19 @@ class LRUCacheImpl {
     } while (predicate() && iter != lru_list_.end());
   }
 
+  void Clear() {
+    lru_list_.Clear();
+    map_.clear();
+  }
+
+  void LRUErase(const Key& key) {
+    auto it = map_.find(key);
+    lru_list_.Erase(
+        typename List<std::pair<const Key, Entry>*>::iterator(it->second.index, lru_list_)
+    );
+    map_.erase(it);
+  }
+
   std::unordered_map<Key, Entry>& GetMap() { return map_; }
 
  private:
@@ -254,18 +268,21 @@ class LRUCacheImpl {
  * \tparam SizeEstimator The functor that estimates the size of a value in bytes
  * \details This cache provides thread-safe access to computed values with the following features:
  * - Lazy computation: Values are only computed when first requested
- * - LRU eviction: When the cache is full, the least recently used value is evicted
- * - Thread safety: Uses reader-writer locks for concurrent reads
- * \attention User should guarantee the following:
- * 1. The policy class should provide a compute method that takes a key and returns a value.
- * 2. The value type should have a MemorySize method that returns the size of the value in bytes.
+ * - LRU eviction: Completed entries are accounted and evicted before publishing their results.
+ *   Pending computations and values retained by callers are outside the cache memory budget.
+ * - Thread safety: Uses reader-writer locks for concurrent reads. Clear waits for active Get calls.
+ * \attention Computer must accept a key and return a value; SizeEstimator must accept a value
+ * and return its estimated size in bytes.
  */
 template <typename Key, typename Value, typename Computer, typename SizeEstimator>
 class ThreadSafeLRUCache {
  private:
-  struct SizedValue {
-    Value value;
-    std::size_t size;
+  struct Entry {
+    std::promise<std::shared_ptr<const Value>> promise;
+    std::shared_future<std::shared_ptr<const Value>> future = promise.get_future().share();
+    // Protected by map_mutex_. Pending entries are never evicted.
+    bool completed = false;
+    std::size_t size = 0;
   };
 
  public:
@@ -282,119 +299,91 @@ class ThreadSafeLRUCache {
   std::size_t MemorySize() const { return current_size_; }
 
   Value Get(const Key& key) {
-    auto future = GetFuture(key);
-    return future.get().value;
+    // Clear must wait without holding the map lock needed by completion.
+    const auto lifecycle_lock = std::shared_lock{lifecycle_mutex_};
+    return *GetFuture(key).get();
   }
 
   void Clear() {
-    // Remove all the ready entries.
-    const auto lock_map = std::lock_guard{map_mutex_};
-    if (this->max_size_ == kUnlimitedSize)
-      cache_.GetMap().clear();
-    else
-      cache_.LRUEvict(
-          [] { return true; },
-          [&](const std::shared_future<SizedValue>& value) {
-            // always evict and block until the value is ready
-            try {
-              current_size_ -= value.get().size;
-            } catch (...) {
-              // fine, just ignore the exception, size is not updated
-            }
-            return true;
-          }
-      );
+    const auto lifecycle_lock = std::unique_lock{lifecycle_mutex_};
+    const auto map_lock = std::unique_lock{map_mutex_};
+    cache_.Clear();
+    current_size_ = 0;
   }
 
  private:
-  std::shared_future<SizedValue> GetFuture(const Key& key) {
-    if (this->max_size_ == kUnlimitedSize) return GetFutureUnlimited(key);
+  std::shared_future<std::shared_ptr<const Value>> GetFuture(const Key& key) {
     auto& map = cache_.GetMap();
-
     {
-      auto lock_map = std::shared_lock{map_mutex_};
+      const auto map_lock = std::shared_lock{map_mutex_};
       auto it = map.find(key);
       if (it != map.end()) {
-        // We only need to hold LRU lock when shared lock is held here.
-        // When unique lock of map_mutex_ is held, only 1 thread can access the
-        // LRU list at the same time, so we do not need to hold the LRU lock then.
-        const auto lock_lru = std::lock_guard{lru_mutex_};
-        return cache_.LRUVisit(*it);
+        if (max_size_ == kUnlimitedSize) return it->second.value->future;
+        const auto lru_lock = std::lock_guard{lru_mutex_};
+        return cache_.LRUVisit(*it)->future;
       }
     }
 
-    auto task = std::packaged_task<SizedValue()>{[this, &key] {
-      auto value = computer_(key);
-      auto result = SizedValue{value, size_estimator_(value)};
-      current_size_ += result.size;
-      return result;
-    }};
+    auto entry = std::make_shared<Entry>();
+    auto map_lock = std::unique_lock{map_mutex_};
+    auto [it, inserted] = map.try_emplace(key);
+    if (!inserted) {
+      return max_size_ == kUnlimitedSize ? it->second.value->future
+                                        : cache_.LRUVisit(*it)->future;
+    }
+    if (max_size_ == kUnlimitedSize) {
+      it->second.value = entry;
+    } else {
+      cache_.LRUInit(*it, entry);
+    }
+    map_lock.unlock();
 
-    auto lock_map = std::unique_lock{map_mutex_};
-    auto [it, success] = map.try_emplace(key);
-    if (!success) return cache_.LRUVisit(*it);
-
-    // in this case, we insert the task, and we need to compute the value
-    auto future = task.get_future().share();
-
-    // perform eviction if the cache is full
-    cache_.LRUInit(*it, future);
-    cache_.LRUEvict(
-        [&] { return current_size_ > max_size_; },
-        [&](const std::shared_future<SizedValue>& value) {
-          using namespace std::chrono_literals;
-          // if not ready, then do not wait and block here
-          if (value.wait_for(0s) != std::future_status::ready) return false;
-          try {
-            current_size_ -= value.get().size;
-          } catch (...) {
-            // fine, just ignore the exception, size is not updated
-          }
-          return true;
-        }
-    );
-
-    // perform the costly computation outside all locks
-    lock_map.unlock();
-    task();
-    return future;
-  }
-
-  std::shared_future<SizedValue> GetFutureUnlimited(const Key& key) {
-    auto& map = cache_.GetMap();
-
-    {
-      auto lock_map = std::shared_lock{map_mutex_};
-      auto it = map.find(key);
-      if (it != map.end()) return it->second.value;
+    std::shared_ptr<const Value> value;
+    std::size_t size;
+    try {
+      value = std::make_shared<const Value>(computer_(key));
+      size = size_estimator_(*value);
+    } catch (...) {
+      map_lock.lock();
+      entry->completed = true;
+      entry->promise.set_exception(std::current_exception());
+      return entry->future;
     }
 
-    auto task = std::packaged_task<SizedValue()>{[this, &key] {
-      auto value = computer_(key);
-      auto result = SizedValue{value, size_estimator_(value)};
-      current_size_ += result.size;
-      return result;
-    }};
-
-    auto lock_map = std::unique_lock{map_mutex_};
-    auto [it, success] = map.try_emplace(key);
-    if (!success) return it->second.value;
-
-    auto future = task.get_future().share();
-    it->second.value = future;
-
-    // perform the costly computation outside all locks
-    lock_map.unlock();
-    task();
-    return future;
+    map_lock.lock();
+    if (max_size_ != kUnlimitedSize && size > max_size_) {
+      // Return oversized values without discarding useful cached entries.
+      cache_.LRUErase(key);
+    } else {
+      entry->size = size;
+      entry->completed = true;
+      current_size_ += size;
+      if (max_size_ != kUnlimitedSize) {
+        cache_.LRUEvict(
+            [&] { return current_size_ > max_size_; },
+            [&](const std::shared_ptr<Entry>& candidate) {
+              if (!candidate->completed) return false;
+              current_size_ -= candidate->size;
+              return true;
+            }
+        );
+      }
+    }
+    entry->completed = true;
+    // Publish only after accounting and eviction. Local ownership also protects
+    // results whose entry was removed from the cache.
+    entry->promise.set_value(std::move(value));
+    return entry->future;
   }
 
  private:
   const std::size_t max_size_;
   const Computer computer_;
   const SizeEstimator size_estimator_;
-  details::LRUCacheImpl<Key, std::shared_future<SizedValue>> cache_;
+  details::LRUCacheImpl<Key, std::shared_ptr<Entry>> cache_;
   std::atomic_size_t current_size_{0};
+  // Lock order: lifecycle_mutex_, map_mutex_, then lru_mutex_.
+  std::shared_mutex lifecycle_mutex_;
   std::shared_mutex map_mutex_;
   std::mutex lru_mutex_;
 };
