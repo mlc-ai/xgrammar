@@ -4832,9 +4832,17 @@ std::string NumberGenerator::FormatFloat(double value, int precision) {
     return std::to_string(static_cast<int64_t>(value));
   }
 
-  std::ostringstream oss;
-  oss << std::fixed << std::setprecision(precision) << value;
-  std::string result = oss.str();
+  // Use the fewest fraction digits that parse back to the same double, so a bound written as
+  // 99999999999.99 stays 99999999999.99 and is not rounded to a nearby grid point.
+  std::string result;
+  for (int digits = 0; digits <= precision; ++digits) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(digits) << value;
+    result = oss.str();
+    if (std::stod(result) == value) {
+      break;
+    }
+  }
 
   size_t decimalPos = result.find('.');
   if (decimalPos != std::string::npos) {
