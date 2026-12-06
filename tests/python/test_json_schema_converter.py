@@ -285,6 +285,77 @@ def test_enum_const():
     check_schema_with_instance(schema, instance, any_whitespace=False)
 
 
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        ({"type": "object", "enum": [{}, "MODIFIABLE"]}, ["{}"], ['"MODIFIABLE"']),
+        ({"type": "array", "enum": [[], {}, None]}, ["[]"], ["{}", "null"]),
+        ({"type": "string", "enum": ["x", 1, True, None]}, ['"x"'], ["1", "true", "null"]),
+        ({"type": "boolean", "enum": [True, False, 1]}, ["true", "false"], ["1"]),
+        ({"type": "null", "enum": [None, 0]}, ["null"], ["0"]),
+        ({"type": "integer", "enum": [True, 1, 1.5, 2.0]}, ["1", "2"], ["true", "1.5"]),
+        ({"type": "number", "enum": [False, 1, 1.5]}, ["1", "1.5"], ["false"]),
+        (
+            {"type": ["integer", "string"], "enum": [1, "x", 1.5, True, None]},
+            ["1", '"x"'],
+            ["1.5", "true", "null"],
+        ),
+        ({"enum": [True, 1.5, None, "x", {}]}, ["true", "1.5", "null", '"x"', "{}"], ["0"]),
+    ],
+)
+def test_enum_sibling_type(schema, accepted, rejected, strict_mode):
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+    for text in accepted:
+        assert _is_grammar_accept_string(grammar, text)
+    for text in rejected:
+        assert not _is_grammar_accept_string(grammar, text)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,text",
+    [
+        ({"type": "object", "const": {}}, "{}"),
+        ({"type": "integer", "const": 2.0}, "2"),
+        ({"type": "number", "const": 1}, "1"),
+        ({"type": "boolean", "const": True}, "true"),
+        ({"type": ["string", "null"], "const": None}, "null"),
+        ({"const": "x"}, '"x"'),
+    ],
+)
+def test_const_sibling_type(schema, text, strict_mode):
+    check_schema_with_instance(schema, text, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "string", "const": 7},
+        {"type": "integer", "const": True},
+        {"type": "number", "const": False},
+        {"type": "array", "const": {}},
+        {"type": "null", "const": 0},
+        {"type": ["string", "null"], "const": 3},
+        {"type": "object", "enum": ["x", 1]},
+        {"type": "integer", "enum": [True, 1.5]},
+        {"type": ["integer", "string"], "enum": [False, None, 1.5]},
+    ],
+)
+def test_literal_sibling_type_unsatisfiable(schema, strict_mode):
+    with pytest.raises(RuntimeError, match="satisf.*type"):
+        xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("invalid_type", [42, None, [], ["integer", 42], "unknown"])
+def test_literal_sibling_type_invalid(keyword, invalid_type):
+    schema = {"type": invalid_type, keyword: 1 if keyword == "const" else [1]}
+    with pytest.raises(RuntimeError, match="type"):
+        xgr.Grammar.from_json_schema(schema)
+
+
 @pytest.mark.parametrize(
     "keyword, literal_key, use_ref",
     [
@@ -2215,6 +2286,100 @@ def test_object_error_handle():
     )
 
 
+def test_closed_object_required_not_in_properties():
+    """Regression test for #1029: a closed object whose required key is not a declared
+    property is unsatisfiable. Do not raise when the object is only closed by strict_mode
+    (no additionalProperties keyword), or when patternProperties might match the key.
+    """
+
+    def compile_from_schema(schema, strict_mode=True):
+        xgr.Grammar.from_json_schema(
+            json.dumps(schema),
+            any_whitespace=True,
+            indent=None,
+            separators=None,
+            strict_mode=strict_mode,
+        )
+
+    issue_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "boolean"}},
+        "required": ["missing"],
+        "additionalProperties": False,
+    }
+    with pytest.raises(Exception) as e:
+        compile_from_schema(issue_schema, strict_mode=False)
+    assert (
+        "required property 'missing' is not in properties, but additional properties aren't allowed"
+        in str(e.value)
+    )
+
+    unevaluated_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "boolean"}},
+        "required": ["missing"],
+        "unevaluatedProperties": False,
+    }
+    with pytest.raises(Exception) as e:
+        compile_from_schema(unevaluated_schema, strict_mode=False)
+    assert (
+        "required property 'missing' is not in properties, but additional properties aren't allowed"
+        in str(e.value)
+    )
+
+    # First missing key in the schema's required array order, not hash order.
+    with pytest.raises(Exception) as e:
+        compile_from_schema(
+            {
+                "type": "object",
+                "properties": {"a": {"type": "boolean"}},
+                "required": ["z_missing", "a_missing"],
+                "additionalProperties": False,
+            },
+            strict_mode=False,
+        )
+    assert (
+        "required property 'z_missing' is not in properties, but additional properties aren't allowed"
+        in str(e.value)
+    )
+
+    # strict_mode=True closes the object by default, but without an explicit
+    # additionalProperties/unevaluatedProperties keyword this must still compile.
+    compile_from_schema(
+        {"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["missing"]},
+        strict_mode=True,
+    )
+
+    # patternProperties might match the required key; do not reject.
+    compile_from_schema(
+        {
+            "type": "object",
+            "properties": {"a": {"type": "boolean"}},
+            "required": ["missing"],
+            "patternProperties": {"^missing$": {"type": "boolean"}},
+            "additionalProperties": False,
+        },
+        strict_mode=False,
+    )
+
+    # Satisfiable: the required key is a declared property.
+    satisfiable = {
+        "type": "object",
+        "properties": {"a": {"type": "boolean"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+    check_schema_with_instance(
+        satisfiable, {"a": False}, is_accepted=True, any_whitespace=False, strict_mode=False
+    )
+    check_schema_with_instance(
+        satisfiable, {}, is_accepted=False, any_whitespace=False, strict_mode=False
+    )
+    check_schema_with_instance(
+        satisfiable, {"b": False}, is_accepted=False, any_whitespace=False, strict_mode=False
+    )
+
+
 def test_additional_properties_type_enforcement():
     """Regression test for #208: additionalProperties: true must still
     enforce declared types for defined (non-required) properties."""
@@ -2911,6 +3076,59 @@ def test_string_pattern_with_length_still_ignores_the_bound(capfd):
     assert _is_grammar_accept_string(grammar, '"abcd"')
 
 
+# --- unrecognized string formats (issue #967) -----------------------------------------------------
+#
+# Only the built-in formats compile to a regex. Any other format is an annotation the converter
+# cannot enforce, so the string is generated as if the keyword were absent; the converter warns so
+# that is observable instead of silent.
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "string", "format": "non_existing_format"},
+        # A format real schema generators emit that is not built in (pydantic's SecretStr).
+        {"type": "string", "format": "password"},
+        # A pattern still constrains the string; only the format is dropped.
+        {"type": "string", "format": "non_existing_format", "pattern": "^[a-z]+$"},
+        {"type": "string", "format": "non_existing_format", "maxLength": 5},
+    ],
+)
+def test_string_unknown_format_warns(capfd, schema):
+    output = _compile_and_capture(capfd, schema)
+    assert f'format "{schema["format"]}" is not supported' in output, output
+
+
+@pytest.mark.parametrize("fmt", ["email", "date", "date-time", "uuid", "uri"])
+def test_string_builtin_format_does_not_warn(capfd, fmt):
+    output = _compile_and_capture(capfd, {"type": "string", "format": fmt})
+    assert "is not supported" not in output, output
+
+
+def test_string_unknown_format_warns_for_xml_tool_calls(capfd):
+    schema = {
+        "type": "object",
+        "properties": {"k": {"type": "string", "format": "non_existing_format"}},
+        "required": ["k"],
+    }
+    output = _compile_and_capture(capfd, schema, json_format="qwen_xml")
+    assert 'format "non_existing_format" is not supported' in output, output
+
+
+def test_string_unknown_format_still_ignores_the_format(capfd):
+    # The warning does not change the grammar: an unknown format accepts what a plain string does,
+    # so the day such a format is enforced this test fails and is updated deliberately.
+    annotated = {"type": "string", "format": "non_existing_format"}
+    grammar = xgr.Grammar.from_json_schema(json.dumps(annotated))
+    plain = xgr.Grammar.from_json_schema(json.dumps({"type": "string"}))
+    capfd.readouterr()
+    for instance in ['"hello"', '""', '"a \\"quoted\\" word"', '"\\u00e9"', "1", "null"]:
+        assert _is_grammar_accept_string(grammar, instance) == _is_grammar_accept_string(
+            plain, instance
+        ), instance
+    assert _is_grammar_accept_string(grammar, '"hello"')
+
+
 def test_type_array():
     schema = {
         "type": ["integer", "string"],
@@ -3526,7 +3744,7 @@ def test_control_char_in_property_key():
 
 def test_utf8_object_array_in_enum():
     schema = {
-        "type": "object",
+        "type": ["object", "array"],
         "enum": [
             {"key": "こんにちは"},
             {"key": "😊"},
