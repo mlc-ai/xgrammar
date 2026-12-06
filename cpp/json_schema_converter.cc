@@ -4234,6 +4234,9 @@ int32_t XMLToolCallingConverter::GenerateString(
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
     const bool bounded = spec.min_length != 0 || spec.max_length != -1;
+    if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
+      return GenerateGLMBoundedString(spec, rule_name);
+    }
     // Without exclusions, a length bound or an unrecognized format keeps the plain repetition.
     if (excludes_.empty() && (bounded || spec.format.has_value())) {
       return Repeat(
@@ -4379,7 +4382,9 @@ int32_t XMLToolCallingConverter::FormatProperty(
     }
     // xml_string already accepts whitespace. Adding whitespace repetitions around it preserves the
     // language but creates one Earley state for every possible split with the string body.
-    if (value_rule_id == builder_.GetRuleId(kXMLString)) {
+    if (json_format_ == JSONFormat::kGlmXML) {
+      elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
       elements.push_back(WhitespaceExpression());
@@ -4426,6 +4431,8 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
           {RuleRef(kXMLString),
            Sequence({WhitespaceExpression(), containers, WhitespaceExpression()})}
       ));
+    } else if (json_format_ == JSONFormat::kGlmXML) {
+      elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
     } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
