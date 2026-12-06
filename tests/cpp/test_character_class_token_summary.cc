@@ -30,7 +30,8 @@ SummaryByTokenId Summarize(
       character_class,
       sorted_vocab,
       info->GetSortedVocabLCPWithPrevious(),
-      info->GetAsciiStringSafeBitset()
+      info->GetAsciiStringSafeBitset(),
+      &info->GetFirstByteTokenCounts()
   );
   SummaryByTokenId result;
   int32_t previous_index = -1;
@@ -124,7 +125,8 @@ TEST(CharacterClassTokenSummary, EmptyAndSpecialOnlyVocabulariesHaveNoDerivedEnt
                     std::vector<int32_t>{0, 'a', 'z'},
                     info.GetSortedDecodedVocab(),
                     info->GetSortedVocabLCPWithPrevious(),
-                    info->GetAsciiStringSafeBitset()
+                    info->GetAsciiStringSafeBitset(),
+                    &info->GetFirstByteTokenCounts()
     )
                     .empty());
   }

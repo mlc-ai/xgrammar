@@ -3,6 +3,7 @@
 
 #include <picojson.h>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -43,6 +44,9 @@ class TokenizerInfo::Impl {
   }
   const std::vector<int32_t>& GetSortedVocabLCPWithPrevious() const {
     return sorted_vocab_lcp_with_previous_;
+  }
+  const std::array<int32_t, 257>& GetFirstByteTokenCounts() const {
+    return first_byte_token_counts_;
   }
   const DynamicBitset& GetAsciiStringSafeBitset() const { return ascii_string_safe_bitset_; }
   const std::vector<int32_t>& GetTokenCharCounts() const;
@@ -104,6 +108,8 @@ class TokenizerInfo::Impl {
   /*! \brief Unicode codepoint counts for the sorted decoded vocabulary. */
   int32_t max_token_chars_ = 0;
   std::vector<int32_t> token_char_counts_;
+  // Byte buckets in sorted vocabulary; bucket 256 counts empty tokens.
+  std::array<int32_t, 257> first_byte_token_counts_{};
 
   /*!
    * \brief The tokens used to detect stop tokens from the vocabulary.
