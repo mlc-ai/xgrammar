@@ -527,6 +527,28 @@ def test_get_masked_tokens_from_bitmask_ignores_padding_bits(vocab_size: int):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("indices", [None, [1]])
+def test_apply_token_bitmask_inplace_cpu_word_patterns(
+    dtype: torch.dtype, indices: Optional[List[int]]
+):
+    """Cover fully rejected, fully allowed, mixed, and partial words deterministically."""
+    vocab_size = 97
+    logits = torch.arange(2 * 128, dtype=dtype).reshape(2, 128)
+    # -1 represents 0xFFFFFFFF in int32. The mixed word rejects bits 0 and 31.
+    bitmask = torch.tensor([[0x00000000, -1, 0x7FFFFFFE, 0x00000000]] * 2, dtype=torch.int32)
+    expected = logits.clone()
+    for row in range(2) if indices is None else indices:
+        expected[row, :32] = float("-inf")
+        expected[row, [64, 95, 96]] = float("-inf")
+
+    xgr.apply_token_bitmask_inplace(logits, bitmask, vocab_size=vocab_size, indices=indices)
+
+    # Also check that allowed logits, padding [97:128], and unselected rows stay unchanged.
+    int_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    assert torch.equal(logits.view(int_dtype), expected.view(int_dtype))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("vocab_size", [1, 31, 32, 33, 65, 257])
 def test_apply_token_bitmask_inplace_cpu_changes_only_rejected_logits(
     dtype: torch.dtype, vocab_size: int
