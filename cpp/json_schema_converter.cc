@@ -342,6 +342,28 @@ bool ValueMatchesType(const picojson::value& value, const std::string& type) {
   return false;
 }
 
+Result<std::unordered_set<std::string>, SchemaError> ParseLiteralTypes(
+    const picojson::object& schema
+) {
+  std::unordered_set<std::string> types;
+  if (schema.count("type") && !NormalizeTypeSet(schema.at("type"), &types)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kInvalidSchema,
+        "type must be a supported JSON type or a nonempty array of supported JSON types"
+    );
+  }
+  return ResultOk(std::move(types));
+}
+
+bool ValueMatchesLiteralTypes(
+    const picojson::value& value, const std::unordered_set<std::string>& types
+) {
+  // An empty set here means no explicit type constraint was provided.
+  return types.empty() || std::any_of(types.begin(), types.end(), [&](const auto& type) {
+           return ValueMatchesType(value, type);
+         });
+}
+
 bool IsRangeWidthOverCap(int64_t start, int64_t end, int64_t cap) {
   uint64_t cap_u = static_cast<uint64_t>(cap);
   if (start <= 0 && end >= 0) {
@@ -1487,6 +1509,14 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
 }
 
 Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& schema) {
+  auto types_result = ParseLiteralTypes(schema);
+  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+  const auto types = std::move(types_result).Unwrap();
+  if (!ValueMatchesLiteralTypes(schema.at("const"), types)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
+    );
+  }
   ConstSpec spec;
   spec.json_value = schema.at("const").serialize();
   return ResultOk(std::move(spec));
@@ -1501,8 +1531,18 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   if (enum_array.empty()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "enum array must not be empty");
   }
+  auto types_result = ParseLiteralTypes(schema);
+  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+  const auto types = std::move(types_result).Unwrap();
   for (const auto& value : enum_array) {
-    spec.json_values.push_back(value.serialize());
+    if (ValueMatchesLiteralTypes(value, types)) {
+      spec.json_values.push_back(value.serialize());
+    }
+  }
+  if (spec.json_values.empty()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+    );
   }
   return ResultOk(std::move(spec));
 }

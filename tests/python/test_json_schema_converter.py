@@ -285,6 +285,77 @@ def test_enum_const():
     check_schema_with_instance(schema, instance, any_whitespace=False)
 
 
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        ({"type": "object", "enum": [{}, "MODIFIABLE"]}, ["{}"], ['"MODIFIABLE"']),
+        ({"type": "array", "enum": [[], {}, None]}, ["[]"], ["{}", "null"]),
+        ({"type": "string", "enum": ["x", 1, True, None]}, ['"x"'], ["1", "true", "null"]),
+        ({"type": "boolean", "enum": [True, False, 1]}, ["true", "false"], ["1"]),
+        ({"type": "null", "enum": [None, 0]}, ["null"], ["0"]),
+        ({"type": "integer", "enum": [True, 1, 1.5, 2.0]}, ["1", "2"], ["true", "1.5"]),
+        ({"type": "number", "enum": [False, 1, 1.5]}, ["1", "1.5"], ["false"]),
+        (
+            {"type": ["integer", "string"], "enum": [1, "x", 1.5, True, None]},
+            ["1", '"x"'],
+            ["1.5", "true", "null"],
+        ),
+        ({"enum": [True, 1.5, None, "x", {}]}, ["true", "1.5", "null", '"x"', "{}"], ["0"]),
+    ],
+)
+def test_enum_sibling_type(schema, accepted, rejected, strict_mode):
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+    for text in accepted:
+        assert _is_grammar_accept_string(grammar, text)
+    for text in rejected:
+        assert not _is_grammar_accept_string(grammar, text)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,text",
+    [
+        ({"type": "object", "const": {}}, "{}"),
+        ({"type": "integer", "const": 2.0}, "2"),
+        ({"type": "number", "const": 1}, "1"),
+        ({"type": "boolean", "const": True}, "true"),
+        ({"type": ["string", "null"], "const": None}, "null"),
+        ({"const": "x"}, '"x"'),
+    ],
+)
+def test_const_sibling_type(schema, text, strict_mode):
+    check_schema_with_instance(schema, text, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "string", "const": 7},
+        {"type": "integer", "const": True},
+        {"type": "number", "const": False},
+        {"type": "array", "const": {}},
+        {"type": "null", "const": 0},
+        {"type": ["string", "null"], "const": 3},
+        {"type": "object", "enum": ["x", 1]},
+        {"type": "integer", "enum": [True, 1.5]},
+        {"type": ["integer", "string"], "enum": [False, None, 1.5]},
+    ],
+)
+def test_literal_sibling_type_unsatisfiable(schema, strict_mode):
+    with pytest.raises(RuntimeError, match="satisf.*type"):
+        xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("invalid_type", [42, None, [], ["integer", 42], "unknown"])
+def test_literal_sibling_type_invalid(keyword, invalid_type):
+    schema = {"type": invalid_type, keyword: 1 if keyword == "const" else [1]}
+    with pytest.raises(RuntimeError, match="type"):
+        xgr.Grammar.from_json_schema(schema)
+
+
 @pytest.mark.parametrize(
     "keyword, literal_key, use_ref",
     [
@@ -3579,7 +3650,7 @@ def test_control_char_in_property_key():
 
 def test_utf8_object_array_in_enum():
     schema = {
-        "type": "object",
+        "type": ["object", "array"],
         "enum": [
             {"key": "こんにちは"},
             {"key": "😊"},
