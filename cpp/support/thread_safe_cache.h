@@ -328,8 +328,7 @@ class ThreadSafeLRUCache {
     auto map_lock = std::unique_lock{map_mutex_};
     auto [it, inserted] = map.try_emplace(key);
     if (!inserted) {
-      return max_size_ == kUnlimitedSize ? it->second.value->future
-                                        : cache_.LRUVisit(*it)->future;
+      return max_size_ == kUnlimitedSize ? it->second.value->future : cache_.LRUVisit(*it)->future;
     }
     if (max_size_ == kUnlimitedSize) {
       it->second.value = entry;

@@ -253,15 +253,20 @@ namespace {
 //   }
 // }
 
-
 using CacheComputer = std::function<std::size_t(const int&)>;
 using CacheEstimator = std::function<std::size_t(const std::size_t&)>;
 using SizedCache = ThreadSafeLRUCache<int, std::size_t, CacheComputer, CacheEstimator>;
 
 TEST(ThreadSafeLRUCacheTest, CompletionEnforcesBudgetAndHitUpdatesLRU) {
   std::unordered_map<int, int> calls;
-  SizedCache cache(100, [&](int key) { ++calls[key]; return 40; },
-                   [](std::size_t value) { return value; });
+  SizedCache cache(
+      100,
+      [&](int key) {
+        ++calls[key];
+        return 40;
+      },
+      [](std::size_t value) { return value; }
+  );
   cache.Get(1);
   cache.Get(2);
   cache.Get(1);  // Make key 2 the least recently used.
@@ -279,8 +284,14 @@ TEST(ThreadSafeLRUCacheTest, CompletionEnforcesBudgetAndHitUpdatesLRU) {
 TEST(ThreadSafeLRUCacheTest, OversizedZeroAndExactFit) {
   for (std::size_t budget : {0, 100}) {
     std::unordered_map<int, int> calls;
-    SizedCache cache(budget, [&](int key) { ++calls[key]; return key; },
-                     [](std::size_t value) { return value; });
+    SizedCache cache(
+        budget,
+        [&](int key) {
+          ++calls[key];
+          return key;
+        },
+        [](std::size_t value) { return value; }
+    );
     cache.Get(static_cast<int>(budget));
     EXPECT_EQ(cache.MemorySize(), budget);
     EXPECT_EQ(cache.Get(101), 101);
@@ -301,11 +312,15 @@ TEST(ThreadSafeLRUCacheTest, ConcurrentMissesSkipPendingEntries) {
   std::promise<void> release[3];
   std::shared_future<void> gates[3];
   for (int i = 0; i < 3; ++i) gates[i] = release[i].get_future().share();
-  SizedCache cache(100, [&](int key) {
-    started[key].set_value();
-    gates[key].wait();
-    return 60;
-  }, [](std::size_t value) { return value; });
+  SizedCache cache(
+      100,
+      [&](int key) {
+        started[key].set_value();
+        gates[key].wait();
+        return 60;
+      },
+      [](std::size_t value) { return value; }
+  );
   std::future<std::size_t> results[3];
   for (int i = 0; i < 3; ++i) {
     results[i] = std::async(std::launch::async, [&, i] { return cache.Get(i); });
@@ -325,11 +340,15 @@ TEST(ThreadSafeLRUCacheTest, SimultaneousCompletionsEnforceBudget) {
   std::promise<void> started[kThreads];
   std::promise<void> release;
   auto gate = release.get_future().share();
-  SizedCache cache(100, [&](int key) {
-    started[key].set_value();
-    gate.wait();
-    return 60;
-  }, [](std::size_t value) { return value; });
+  SizedCache cache(
+      100,
+      [&](int key) {
+        started[key].set_value();
+        gate.wait();
+        return 60;
+      },
+      [](std::size_t value) { return value; }
+  );
   std::vector<std::future<std::size_t>> results;
   for (int i = 0; i < kThreads; ++i) {
     results.push_back(std::async(std::launch::async, [&, i] { return cache.Get(i); }));
@@ -345,12 +364,16 @@ TEST(ThreadSafeLRUCacheTest, SameKeyComputesOnce) {
   std::promise<void> started;
   std::promise<void> release;
   auto gate = release.get_future().share();
-  SizedCache cache(100, [&](int) {
-    ++calls;
-    started.set_value();
-    gate.wait();
-    return 60;
-  }, [](std::size_t value) { return value; });
+  SizedCache cache(
+      100,
+      [&](int) {
+        ++calls;
+        started.set_value();
+        gate.wait();
+        return 60;
+      },
+      [](std::size_t value) { return value; }
+  );
   auto first = std::async(std::launch::async, [&] { return cache.Get(1); });
   started.get_future().wait();
   std::vector<std::future<std::size_t>> waiters;
@@ -370,13 +393,17 @@ TEST(ThreadSafeLRUCacheTest, ClearDuringComputationAndUnlimitedAccounting) {
     std::promise<void> release;
     auto gate = release.get_future().share();
     std::atomic<int> calls{0};
-    SizedCache cache(budget, [&](int) {
-      if (++calls == 1) {
-        started.set_value();
-        gate.wait();
-      }
-      return 60;
-    }, [](std::size_t value) { return value; });
+    SizedCache cache(
+        budget,
+        [&](int) {
+          if (++calls == 1) {
+            started.set_value();
+            gate.wait();
+          }
+          return 60;
+        },
+        [](std::size_t value) { return value; }
+    );
     auto result = std::async(std::launch::async, [&] { return cache.Get(1); });
     started.get_future().wait();
     std::promise<void> clearing;
@@ -399,11 +426,15 @@ TEST(ThreadSafeLRUCacheTest, ClearDuringComputationAndUnlimitedAccounting) {
 TEST(ThreadSafeLRUCacheTest, ExceptionsAreSharedAndNotAccounted) {
   for (bool fail_estimator : {false, true}) {
     std::atomic<int> calls{0};
-    SizedCache cache(100, [&](int) -> std::size_t {
-      ++calls;
-      if (!fail_estimator) throw std::runtime_error("compute failed");
-      return 60;
-    }, [](std::size_t) -> std::size_t { throw std::runtime_error("estimate failed"); });
+    SizedCache cache(
+        100,
+        [&](int) -> std::size_t {
+          ++calls;
+          if (!fail_estimator) throw std::runtime_error("compute failed");
+          return 60;
+        },
+        [](std::size_t) -> std::size_t { throw std::runtime_error("estimate failed"); }
+    );
     std::vector<std::future<void>> waiters;
     for (int i = 0; i < 8; ++i) {
       waiters.push_back(std::async(std::launch::async, [&] {
