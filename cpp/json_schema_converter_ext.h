@@ -306,6 +306,10 @@ class CohereXMLToolCallingConverter : public XMLToolCallingConverter {
  * - Strings are delimited by the <|"|> token instead of double quotes and have no escape
  *   sequences: <|"|>any text<|"|>
  * - Numbers, booleans, null, arrays and objects otherwise follow JSON syntax.
+ * - Object keys appear in the order of Jinja's `dictsort`, which the Gemma 4 chat template
+ *   applies to the arguments at every nesting level: sorted case-insensitively, with ties kept
+ *   in schema order. Keys allowed only by additionalProperties or patternProperties follow the
+ *   declared ones; set any_order to accept them in sorted position too.
  */
 class GemmaToolCallingConverter : public JSONSchemaConverter {
  public:
@@ -326,6 +330,9 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
   int32_t GenerateString(const StringSpec& spec, const std::string& rule_name) override;
   int32_t GenerateConst(const ConstSpec& spec, const std::string& rule_name) override;
   int32_t GenerateEnum(const EnumSpec& spec, const std::string& rule_name) override;
+  int32_t GenerateObject(
+      const ObjectSpec& spec, const std::string& rule_name, bool need_brace = true
+  ) override;
 
   int32_t FormatPropertyKey(const std::string& key, const SchemaSpecPtr& schema) override;
   std::string GetKeyPattern() const override;
@@ -354,6 +361,8 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
   int32_t GemmaKeyLiterals(const std::vector<std::string>& json_values);
   /*! \brief Whether no raw string or key inside the value contains an exclusion. */
   bool IsAllowedGemmaValue(const picojson::value& value) const;
+  /*! \brief Whether `lhs` sorts before `rhs` under Jinja's case-insensitive `dictsort`. */
+  static bool DictsortLess(const std::string& lhs, const std::string& rhs);
   /*! \brief Serialize a JSON value into Gemma's argument spelling. */
   static std::string SerializeGemma(const picojson::value& value);
   /*! \brief The Gemma spelling of a JSON literal as a byte string, or Unsatisfiable. */
@@ -372,6 +381,19 @@ XMLWrapper GetDeepSeekV41XMLWrapper();
 XMLWrapper GetGLMXMLWrapper();
 XMLWrapper GetCohereXMLWrapper();
 XMLWrapper GetKimiK3XMLWrapper();
+XMLWrapper GetMuseXMLWrapper();
+
+/*!
+ * \brief Model-specific attribute escaping for parameter names, as each chat template renders
+ * them. XMLToolCallingConverter::EscapeAttrValue dispatches to these by format.
+ */
+/*! \brief Kimi-K3: & -> &amp; and " -> &quot;. */
+std::string EscapeKimiK3AttrValue(const std::string& value);
+/*!
+ * \brief Muse: the chat template's esc_attr. Break "<|" and media placeholders, turn line breaks
+ * into spaces, then XML-escape & " ' < >.
+ */
+std::string EscapeMuseAttrValue(const std::string& value);
 
 struct XMLKeySuffix {
   const char* prefix;
