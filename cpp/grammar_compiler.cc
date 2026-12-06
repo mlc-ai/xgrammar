@@ -84,7 +84,8 @@ class CharacterClassTokenSummaryCache {
         character_class,
         vocab,
         tokenizer_info.ImplPtr()->GetSortedVocabLCPWithPrevious(),
-        tokenizer_info.ImplPtr()->GetAsciiStringSafeBitset()
+        tokenizer_info.ImplPtr()->GetAsciiStringSafeBitset(),
+        &tokenizer_info.ImplPtr()->GetFirstByteTokenCounts()
     );
     DynamicBitset accepted(tokenizer_info.GetVocabSize());
     std::vector<int32_t> small_accepted;

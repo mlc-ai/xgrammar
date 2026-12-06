@@ -34,7 +34,8 @@ std::vector<CharacterClassTokenSummary> BuildCharacterClassTokenSummaries(
     const CharacterClass& character_class,
     const std::vector<std::pair<int32_t, std::string>>& sorted_vocab,
     const std::vector<int32_t>& lcp_with_previous,
-    const DynamicBitset& ascii_string_safe_bitset
+    const DynamicBitset& ascii_string_safe_bitset,
+    const std::array<int32_t, 257>* first_byte_counts = nullptr
 ) {
   const bool is_negative = static_cast<bool>(character_class[0]);
   const int32_t class_size = static_cast<int32_t>(character_class.size());
@@ -99,39 +100,134 @@ std::vector<CharacterClassTokenSummary> BuildCharacterClassTokenSummaries(
     }
   }
   if (is_positive_ascii_only) {
-    std::vector<CharacterClassTokenSummary> summaries;
-    summaries.reserve(sorted_vocab.size());
-    int32_t previous_mismatch_offset = -1;
-    for (int32_t sorted_vocab_index = 0;
-         sorted_vocab_index < static_cast<int32_t>(sorted_vocab.size());
-         ++sorted_vocab_index) {
-      const auto& token = sorted_vocab[sorted_vocab_index].second;
-      const int32_t common_prefix = lcp_with_previous[sorted_vocab_index];
-      int32_t completed_characters = common_prefix;
-      // the index of next byte to examine
-      int32_t byte_offset = common_prefix;
-      bool mismatch = false;
-      if (previous_mismatch_offset >= 0 && byte_offset > previous_mismatch_offset) {
-        completed_characters = previous_mismatch_offset;
-        byte_offset = previous_mismatch_offset;
-        mismatch = true;
-      } else {
-        for (; byte_offset < static_cast<int32_t>(token.size()); ++byte_offset) {
-          const uint8_t byte = static_cast<uint8_t>(token[byte_offset]);
-          if (byte >= accepted_ascii_bytes.size() || !accepted_ascii_bytes[byte]) {
-            mismatch = true;
-            break;
+    // Decide before searching the vocabulary. The tokenizer computes these counts
+    // once, so dense classes retain the original scan without interval setup.
+    size_t estimated_candidates = first_byte_counts ? (*first_byte_counts)[256] : 0;
+    size_t interval_count = 0;
+    for (int byte = 0; first_byte_counts && byte < 128; ++byte) {
+      if (accepted_ascii_bytes[byte]) {
+        estimated_candidates += (*first_byte_counts)[byte];
+        interval_count += byte == 0 || !accepted_ascii_bytes[byte - 1];
+      }
+    }
+    size_t search_depth = 0;
+    for (size_t size = sorted_vocab.size(); size != 0; size >>= 1) ++search_depth;
+    // Conservative work estimate: two binary searches per interval. This is a
+    // routing heuristic, not a promise about wall-clock performance.
+    const bool should_filter =
+        first_byte_counts &&
+        estimated_candidates + 2 * interval_count * search_depth < sorted_vocab.size() / 2;
+    if (!should_filter) {
+      std::vector<CharacterClassTokenSummary> summaries;
+      summaries.reserve(sorted_vocab.size());
+      int32_t previous_mismatch_offset = -1;
+      for (int32_t sorted_vocab_index = 0;
+           sorted_vocab_index < static_cast<int32_t>(sorted_vocab.size());
+           ++sorted_vocab_index) {
+        const auto& token = sorted_vocab[sorted_vocab_index].second;
+        const int32_t common_prefix = lcp_with_previous[sorted_vocab_index];
+        int32_t completed_characters = common_prefix;
+        // the index of next byte to examine
+        int32_t byte_offset = common_prefix;
+        bool mismatch = false;
+        if (previous_mismatch_offset >= 0 && byte_offset > previous_mismatch_offset) {
+          completed_characters = previous_mismatch_offset;
+          byte_offset = previous_mismatch_offset;
+          mismatch = true;
+        } else {
+          for (; byte_offset < static_cast<int32_t>(token.size()); ++byte_offset) {
+            const uint8_t byte = static_cast<uint8_t>(token[byte_offset]);
+            if (byte >= accepted_ascii_bytes.size() || !accepted_ascii_bytes[byte]) {
+              mismatch = true;
+              break;
+            }
+            ++completed_characters;
           }
-          ++completed_characters;
+        }
+        previous_mismatch_offset = mismatch ? byte_offset : -1;
+        const bool consumed_whole_token =
+            byte_offset == static_cast<int32_t>(token.size()) && !mismatch;
+        if (consumed_whole_token || completed_characters > 0) {
+          summaries.push_back(CharacterClassTokenSummary{
+              sorted_vocab_index, completed_characters, consumed_whole_token
+          });
         }
       }
-      previous_mismatch_offset = mismatch ? byte_offset : -1;
-      const bool consumed_whole_token =
-          byte_offset == static_cast<int32_t>(token.size()) && !mismatch;
-      if (consumed_whole_token || completed_characters > 0) {
-        summaries.push_back(CharacterClassTokenSummary{
-            sorted_vocab_index, completed_characters, consumed_whole_token
-        });
+      return summaries;
+    }
+
+    // Tokens with an impossible first byte cannot have a matching prefix. Locate
+    // candidate intervals in the sorted vocabulary instead of visiting every token.
+    std::vector<std::pair<int32_t, int32_t>> intervals;
+    size_t candidate_count = 0;
+    const auto lower_bound_byte = [&](int byte) {
+      const std::string prefix(1, static_cast<char>(byte));
+      return static_cast<int32_t>(
+          std::lower_bound(
+              sorted_vocab.begin(),
+              sorted_vocab.end(),
+              prefix,
+              [](const auto& token, const std::string& value) { return token.second < value; }
+          ) -
+          sorted_vocab.begin()
+      );
+    };
+    // Preserve the helper's behavior for empty tokens (normally removed by TokenizerInfo).
+    const int32_t empty_end = (*first_byte_counts)[256];
+    if (empty_end != 0) {
+      intervals.emplace_back(0, empty_end);
+      candidate_count += empty_end;
+    }
+    for (int byte = 0; byte < 128;) {
+      if (!accepted_ascii_bytes[byte]) {
+        ++byte;
+        continue;
+      }
+      const int lo = byte;
+      while (byte < 128 && accepted_ascii_bytes[byte]) ++byte;
+      const int32_t begin = lower_bound_byte(lo);
+      const int32_t end = lower_bound_byte(byte);
+      if (begin != end) {
+        intervals.emplace_back(begin, end);
+        candidate_count += end - begin;
+      }
+    }
+    std::vector<CharacterClassTokenSummary> summaries;
+    summaries.reserve(candidate_count);
+    for (const auto& interval : intervals) {
+      // A first-byte interval starts at the first token with that byte. Its
+      // predecessor has a different first byte, so its stored LCP is already zero.
+      int32_t previous_mismatch_offset = -1;
+      for (int32_t sorted_vocab_index = interval.first; sorted_vocab_index < interval.second;
+           ++sorted_vocab_index) {
+        const auto& token = sorted_vocab[sorted_vocab_index].second;
+        const int32_t common_prefix = lcp_with_previous[sorted_vocab_index];
+        int32_t completed_characters = common_prefix;
+        // the index of next byte to examine
+        int32_t byte_offset = common_prefix;
+        bool mismatch = false;
+        if (previous_mismatch_offset >= 0 && byte_offset > previous_mismatch_offset) {
+          completed_characters = previous_mismatch_offset;
+          byte_offset = previous_mismatch_offset;
+          mismatch = true;
+        } else {
+          for (; byte_offset < static_cast<int32_t>(token.size()); ++byte_offset) {
+            const uint8_t byte = static_cast<uint8_t>(token[byte_offset]);
+            if (byte >= accepted_ascii_bytes.size() || !accepted_ascii_bytes[byte]) {
+              mismatch = true;
+              break;
+            }
+            ++completed_characters;
+          }
+        }
+        previous_mismatch_offset = mismatch ? byte_offset : -1;
+        const bool consumed_whole_token =
+            byte_offset == static_cast<int32_t>(token.size()) && !mismatch;
+        if (consumed_whole_token || completed_characters > 0) {
+          summaries.push_back(CharacterClassTokenSummary{
+              sorted_vocab_index, completed_characters, consumed_whole_token
+          });
+        }
       }
     }
     return summaries;

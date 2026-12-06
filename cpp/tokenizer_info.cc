@@ -357,12 +357,14 @@ void TokenizerInfo::Impl::BuildTokenIdToSortedVocabIndex() {
 }
 
 void TokenizerInfo::Impl::BuildTokenCharData() {
+  first_byte_token_counts_.fill(0);
   token_char_counts_.assign(sorted_decoded_vocab_.size(), 0);
   sorted_vocab_lcp_with_previous_.assign(sorted_decoded_vocab_.size(), 0);
   ascii_string_safe_bitset_ = DynamicBitset(static_cast<int>(sorted_decoded_vocab_.size()));
   int32_t max_chars = 0;
   for (int32_t index = 0; index < static_cast<int32_t>(sorted_decoded_vocab_.size()); ++index) {
     const auto& token = sorted_decoded_vocab_[index].second;
+    ++first_byte_token_counts_[token.empty() ? 256 : static_cast<uint8_t>(token[0])];
     if (index > 0) {
       const auto& previous = sorted_decoded_vocab_[index - 1].second;
       int32_t lcp = 0;
