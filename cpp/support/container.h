@@ -22,34 +22,42 @@ class NodePool {
 
   [[nodiscard]]
   int Allocate() {
-    if (free_list_.empty()) {
+    if (free_head_ == -1) {
       int node = Size();
       node_pool_.emplace_back();
       return node;
     } else {
-      int node = free_list_.back();
-      free_list_.pop_back();
+      int node = free_head_;
+      free_head_ = node_pool_[node].next_free;
       return node;
     }
   }
 
-  void Deallocate(int node) { free_list_.push_back(node); }
+  // Recycle a slot without allocating, including during exception unwinding.
+  void Deallocate(int node) noexcept {
+    node_pool_[node].next_free = free_head_;
+    free_head_ = node;
+  }
 
   void Clear() {
     node_pool_.clear();
-    free_list_.clear();
+    free_head_ = -1;
   }
 
   Node& operator[](int node) {
     XGRAMMAR_DCHECK(0 <= node && node < Size());
-    return node_pool_[node];
+    return node_pool_[node].value;
   }
 
   int Size() const { return static_cast<int>(node_pool_.size()); }
 
  private:
-  std::vector<Node> node_pool_;
-  std::vector<int> free_list_;
+  struct Slot {
+    Node value;
+    int next_free = -1;
+  };
+  std::vector<Slot> node_pool_;
+  int free_head_ = -1;
 };
 
 }  // namespace details
@@ -107,7 +115,12 @@ class List {
   iterator PushBack(const Value& value) {
     int node = node_pool_.Allocate();
     XGRAMMAR_DCHECK(0 < node && node < node_pool_.Size());
-    node_pool_[node].value = value;
+    try {
+      node_pool_[node].value = value;
+    } catch (...) {
+      node_pool_.Deallocate(node);
+      throw;
+    }
     LinkBefore(node, 0);
     return iterator(node, *this);
   }

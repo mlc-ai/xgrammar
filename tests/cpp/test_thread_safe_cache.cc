@@ -20,6 +20,30 @@
 
 using namespace xgrammar;
 
+struct CompletionFailureKey {
+  int value;
+  inline static thread_local int hashes_until_failure = -1;
+  inline static thread_local std::promise<void>* lookup_started = nullptr;
+  bool operator==(const CompletionFailureKey& other) const { return value == other.value; }
+};
+
+namespace std {
+template <>
+struct hash<CompletionFailureKey> {
+  size_t operator()(const CompletionFailureKey& key) const {
+    if (CompletionFailureKey::lookup_started != nullptr) {
+      CompletionFailureKey::lookup_started->set_value();
+      CompletionFailureKey::lookup_started = nullptr;
+    }
+    if (CompletionFailureKey::hashes_until_failure == 0) throw std::bad_alloc();
+    if (CompletionFailureKey::hashes_until_failure > 0) {
+      --CompletionFailureKey::hashes_until_failure;
+    }
+    return std::hash<int>{}(key.value);
+  }
+};
+}  // namespace std
+
 namespace {
 
 // static_assert(
@@ -448,6 +472,84 @@ TEST(ThreadSafeLRUCacheTest, ExceptionsAreSharedAndNotAccounted) {
     EXPECT_THROW(cache.Get(1), std::runtime_error);
     EXPECT_EQ(calls, 2);
   }
+}
+
+TEST(ThreadSafeLRUCacheTest, FinalizationFailureRollsBackAndCacheRemainsUsable) {
+  using Computer = std::function<std::size_t(const CompletionFailureKey&)>;
+  using Cache = ThreadSafeLRUCache<CompletionFailureKey, std::size_t, Computer, CacheEstimator>;
+  // Fail either before the first eviction or after one successful eviction.
+  for (int successful_hashes : {0, 1}) {
+    bool inject_failure = true;
+    Cache cache(
+        100,
+        [&](const CompletionFailureKey& key) { return key.value == 3 ? 90 : 40; },
+        [&](std::size_t size) {
+          if (size == 90 && inject_failure) {
+            CompletionFailureKey::hashes_until_failure = successful_hashes;
+          }
+          return size;
+        }
+    );
+    cache.Get({1});
+    cache.Get({2});
+    EXPECT_THROW(cache.Get({3}), std::bad_alloc);
+    CompletionFailureKey::hashes_until_failure = -1;
+    EXPECT_LE(cache.MemorySize(), 80);
+    inject_failure = false;
+    EXPECT_EQ(cache.Get({3}), 90);
+    EXPECT_EQ(cache.MemorySize(), 90);
+    cache.Clear();
+    EXPECT_EQ(cache.MemorySize(), 0);
+    EXPECT_EQ(cache.Get({1}), 40);
+  }
+}
+
+TEST(ThreadSafeLRUCacheTest, FinalizationFailureNotifiesExistingWaiter) {
+  using Computer = std::function<std::size_t(const CompletionFailureKey&)>;
+  using Cache = ThreadSafeLRUCache<CompletionFailureKey, std::size_t, Computer, CacheEstimator>;
+  std::promise<void> started;
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  Cache failing_cache(
+      100,
+      [&](const CompletionFailureKey& key) {
+        if (key.value == 2) {
+          started.set_value();
+          gate.wait();
+          CompletionFailureKey::hashes_until_failure = 0;
+        }
+        return 60;
+      },
+      [](std::size_t size) { return size; }
+  );
+  failing_cache.Get({1});
+  auto producer = std::async(std::launch::async, [&] { return failing_cache.Get({2}); });
+  started.get_future().wait();
+  std::promise<void> lookup;
+  auto waiter = std::async(std::launch::async, [&] {
+    CompletionFailureKey::lookup_started = &lookup;
+    return failing_cache.Get({2});
+  });
+  lookup.get_future().wait();
+  release.set_value();
+  EXPECT_THROW(producer.get(), std::bad_alloc);
+  EXPECT_THROW(waiter.get(), std::bad_alloc);
+  failing_cache.Clear();
+  EXPECT_EQ(failing_cache.MemorySize(), 0);
+}
+
+TEST(ThreadSafeLRUCacheTest, AccountingOverflowNotifiesCallerAndRollsBack) {
+  SizedCache cache(
+      SizedCache::kUnlimitedSize,
+      [](int key) { return key == 1 ? std::size_t(-2) : std::size_t(2); },
+      [](std::size_t value) { return value; }
+  );
+  cache.Get(1);
+  EXPECT_THROW(cache.Get(2), std::overflow_error);
+  EXPECT_EQ(cache.MemorySize(), std::size_t(-2));
+  cache.Clear();
+  EXPECT_EQ(cache.Get(2), 2);
+  EXPECT_EQ(cache.MemorySize(), 2);
 }
 
 }  // namespace

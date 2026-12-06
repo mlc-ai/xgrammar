@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -229,9 +231,12 @@ class LRUCacheImpl {
 
     do {
       auto& [key, entry] = **iter;
+      // Hashing may throw. Resolve the map iterator before changing either
+      // accounting or the list, then use the non-throwing iterator erase.
+      auto map_it = map_.find(key);
       if (evict(entry.value)) {
         iter = lru_list_.Erase(iter);
-        map_.erase(key);
+        map_.erase(map_it);
       } else {
         ++iter;  // simply skip those waiting for computation
       }
@@ -243,8 +248,7 @@ class LRUCacheImpl {
     map_.clear();
   }
 
-  void LRUErase(const Key& key) {
-    auto it = map_.find(key);
+  void LRUErase(typename std::unordered_map<Key, Entry>::iterator it) {
     lru_list_.Erase(
         typename List<std::pair<const Key, Entry>*>::iterator(it->second.index, lru_list_)
     );
@@ -272,14 +276,17 @@ class LRUCacheImpl {
  *   Pending computations and values retained by callers are outside the cache memory budget.
  * - Thread safety: Uses reader-writer locks for concurrent reads. Clear waits for active Get calls.
  * \attention Computer must accept a key and return a value; SizeEstimator must accept a value
- * and return its estimated size in bytes.
+ * and return its estimated size in bytes. Callbacks must not re-enter this cache.
+ * The cache must outlive all calls; callback termination and external lock ordering
+ * remain the caller's responsibility.
  */
 template <typename Key, typename Value, typename Computer, typename SizeEstimator>
 class ThreadSafeLRUCache {
  private:
   struct Entry {
-    std::promise<std::shared_ptr<const Value>> promise;
-    std::shared_future<std::shared_ptr<const Value>> future = promise.get_future().share();
+    explicit Entry(std::shared_future<std::shared_ptr<const Value>> result)
+        : future(std::move(result)) {}
+    std::shared_future<std::shared_ptr<const Value>> future;
     // Protected by map_mutex_. Pending entries are never evicted.
     bool completed = false;
     std::size_t size = 0;
@@ -324,7 +331,10 @@ class ThreadSafeLRUCache {
       }
     }
 
-    auto entry = std::make_shared<Entry>();
+    // The producer is local: unwinding can never leave a live, unfulfilled
+    // promise owned by the cache. Waiters receive broken_promise as a fallback.
+    std::promise<std::shared_ptr<const Value>> promise;
+    auto entry = std::make_shared<Entry>(promise.get_future().share());
     auto map_lock = std::unique_lock{map_mutex_};
     auto [it, inserted] = map.try_emplace(key);
     if (!inserted) {
@@ -333,7 +343,12 @@ class ThreadSafeLRUCache {
     if (max_size_ == kUnlimitedSize) {
       it->second.value = entry;
     } else {
-      cache_.LRUInit(*it, entry);
+      try {
+        cache_.LRUInit(*it, entry);
+      } catch (...) {
+        map.erase(it);
+        throw;
+      }
     }
     map_lock.unlock();
 
@@ -345,33 +360,53 @@ class ThreadSafeLRUCache {
     } catch (...) {
       map_lock.lock();
       entry->completed = true;
-      entry->promise.set_exception(std::current_exception());
+      promise.set_exception(std::current_exception());
       return entry->future;
     }
 
     map_lock.lock();
-    if (max_size_ != kUnlimitedSize && size > max_size_) {
-      // Return oversized values without discarding useful cached entries.
-      cache_.LRUErase(key);
-    } else {
-      entry->size = size;
-      entry->completed = true;
-      current_size_ += size;
-      if (max_size_ != kUnlimitedSize) {
-        cache_.LRUEvict(
-            [&] { return current_size_ > max_size_; },
-            [&](const std::shared_ptr<Entry>& candidate) {
-              if (!candidate->completed) return false;
-              current_size_ -= candidate->size;
-              return true;
-            }
-        );
+    try {
+      if (max_size_ != kUnlimitedSize && size > max_size_) {
+        // Return oversized values without discarding useful cached entries.
+        cache_.LRUErase(map.find(key));
+      } else {
+        if (size > std::numeric_limits<std::size_t>::max() - current_size_) {
+          throw std::overflow_error("Cache size accounting overflow");
+        }
+        entry->size = size;
+        entry->completed = true;
+        current_size_ += size;
+        if (max_size_ != kUnlimitedSize) {
+          cache_.LRUEvict(
+              [&] { return current_size_ > max_size_; },
+              [&](const std::shared_ptr<Entry>& candidate) {
+                if (!candidate->completed) return false;
+                current_size_ -= candidate->size;
+                return true;
+              }
+          );
+        }
       }
+      entry->completed = true;
+      // Publish only after accounting and eviction. Local ownership protects
+      // results whose entry was removed from the cache.
+      promise.set_value(std::move(value));
+    } catch (...) {
+      // Roll back this insertion without hashing: the failure may itself have
+      // come from a user-provided hash function. Earlier evictions remain valid.
+      for (auto pending = map.begin(); pending != map.end(); ++pending) {
+        if (pending->second.value == entry) {
+          current_size_ -= entry->size;
+          if (max_size_ == kUnlimitedSize) {
+            map.erase(pending);
+          } else {
+            cache_.LRUErase(pending);
+          }
+          break;
+        }
+      }
+      promise.set_exception(std::current_exception());
     }
-    entry->completed = true;
-    // Publish only after accounting and eviction. Local ownership also protects
-    // results whose entry was removed from the cache.
-    entry->promise.set_value(std::move(value));
     return entry->future;
   }
 
