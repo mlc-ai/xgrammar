@@ -75,13 +75,17 @@ class RegexFSMBuilder {
    * \param forbidden_chars The forbidden characters.
    * \param builder See Build().
    * \param rule_hint See Build().
+   * \param add_json_escapes If true, the forbidden characters of a transition (and '/') can
+   * still be matched in their JSON escaped form (\" \\ \/ \b \f \n \r \t or \u00XX), so the
+   * regex constrains the decoded JSON string.
    * \return The FSM with start and end states.
    */
   static Result<FSMWithStartEnd> BuildWithForbiddenChars(
       const std::string& regex,
       const std::bitset<256>& forbidden_chars,
       GrammarBuilder* builder = nullptr,
-      const std::string& rule_hint = ""
+      const std::string& rule_hint = "",
+      bool add_json_escapes = false
   );
 
   /*!

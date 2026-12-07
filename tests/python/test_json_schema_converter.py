@@ -3003,6 +3003,52 @@ def test_min_max_length():
 
 
 # --- pattern/format combined with minLength/maxLength (issue #749) ----------------------------
+
+JSON_STRING_PATTERN_ACCEPTED = [
+    ('^[\\s\\S]+$', '"a\\nb"'),
+    ('^[\\s\\S]+$', '"C:\\\\temp"'),
+    ('^[\\s\\S]+$', '"say \\"hi\\""'),
+    ('^[\\s\\S]+$', '"a\\u000ab"'),
+    ('^[\\s\\S]+$', '"a\\u000Ab"'),
+    ('^.+$', '"C:\\\\temp"'),
+    ('^.+$', '"a\\/b"'),
+    ('^say "[a-z]+"$', '"say \\"hi\\""'),
+    ('^a\\nb$', '"a\\nb"'),
+    ('^[a\\t]+$', '"a\\ta"'),
+]
+
+
+@pytest.mark.parametrize("pattern, instance", JSON_STRING_PATTERN_ACCEPTED)
+def test_pattern_matches_the_decoded_string(pattern, instance):
+    # A pattern constrains the decoded string: a character that must be escaped in JSON
+    # (quote, backslash, control characters) is allowed in its escaped form when the pattern
+    # matches it, and '/' may also be written escaped.
+    schema = {"type": "string", "pattern": pattern}
+    assert re.search(pattern, json.loads(instance))
+    check_schema_with_instance(schema, instance, any_whitespace=False)
+
+
+JSON_STRING_PATTERN_REJECTED = [
+    ('^[^\\n]+$', '"a\\nb"'),
+    ('^[^\\n]+$', '"a\\u000ab"'),
+    ('^[\\s\\S]+$', '"a\nb"'),
+    ('^[\\s\\S]+$', '"a\tb"'),
+    ('^[\\s\\S]+$', '"a"b"'),
+    ('^[\\s\\S]+$', '"a\\qb"'),
+    ('^[\\s\\S]+$', '"a\\u00b"'),
+    ('^[0-9]+$', '"1\\n2"'),
+]
+
+
+@pytest.mark.parametrize("pattern, instance", JSON_STRING_PATTERN_REJECTED)
+def test_pattern_rejects_invalid_or_unmatched_strings(pattern, instance):
+    # Raw control characters and quotes are not valid JSON; escapes of characters the pattern
+    # excludes, unknown escapes and truncated unicode escapes are rejected.
+    schema = {"type": "string", "pattern": pattern}
+    check_schema_with_instance(schema, instance, is_accepted=False, any_whitespace=False)
+
+
+# --- pattern/format combined with minLength/maxLength (issue #749)----------------------------
 #
 # GenerateString takes exactly one branch, so a pattern or a built-in format shadows the
 # minLength/maxLength branch and the bounds are dropped. Composing them is not supported yet; the
