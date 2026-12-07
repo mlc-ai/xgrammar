@@ -87,58 +87,50 @@ int32_t XMLToolCallingConverter::FormatDeepSeekParamSuffix(
         schema->spec
     );
   }
+  auto build_any_choices = [&](const AnySpec& any_spec) -> int32_t {
+    std::vector<int32_t> any_choices;
+    if (any_spec.allow_string) {
+      int32_t str_expr =
+          any_spec.string_schema
+              ? RuleRef(CreateRule(any_spec.string_schema, value_rule_name + "_string"))
+              : RuleRef(kXMLString);
+      any_choices.push_back(wrap(str_expr, true));
+    }
+    std::vector<int32_t> json_choices;
+    if (!any_spec.constrain_number) {
+      json_choices.push_back(RuleRef(kBasicNumber));
+    } else if (any_spec.numeric_schema) {
+      json_choices.push_back(
+          RuleRef(CreateRule(any_spec.numeric_schema, value_rule_name + "_number"))
+      );
+    }
+    if (any_spec.allow_boolean) {
+      json_choices.push_back(
+          any_spec.boolean_schema
+              ? RuleRef(CreateRule(any_spec.boolean_schema, value_rule_name + "_boolean"))
+              : RuleRef(kBasicBoolean)
+      );
+    }
+    if (any_spec.allow_null) json_choices.push_back(RuleRef(kBasicNull));
+    if (any_spec.allow_array) json_choices.push_back(RuleRef(kBasicArray));
+    if (any_spec.allow_object) json_choices.push_back(RuleRef(kBasicObject));
+    if (!json_choices.empty()) {
+      any_choices.push_back(wrap(Choice(json_choices), false));
+    }
+    if (any_choices.empty()) {
+      return Unsatisfiable();
+    }
+    return Choice(any_choices);
+  };
+
   if (options.empty()) {
     if (schema != nullptr) {
       if (const auto* any_spec = std::get_if<AnySpec>(&schema->spec); any_spec != nullptr) {
-        std::vector<int32_t> any_choices;
-        if (any_spec->allow_string) {
-          int32_t str_expr =
-              any_spec->string_schema
-                  ? RuleRef(CreateRule(any_spec->string_schema, value_rule_name + "_string"))
-                  : RuleRef(kXMLString);
-          any_choices.push_back(wrap(str_expr, true));
-        }
-        std::vector<int32_t> json_choices;
-        if (!any_spec->constrain_number) {
-          json_choices.push_back(RuleRef(kBasicNumber));
-        } else if (any_spec->numeric_schema) {
-          json_choices.push_back(
-              RuleRef(CreateRule(any_spec->numeric_schema, value_rule_name + "_number"))
-          );
-        }
-        if (any_spec->allow_boolean) {
-          json_choices.push_back(
-              any_spec->boolean_schema
-                  ? RuleRef(CreateRule(any_spec->boolean_schema, value_rule_name + "_boolean"))
-                  : RuleRef(kBasicBoolean)
-          );
-        }
-        if (any_spec->allow_null) json_choices.push_back(RuleRef(kBasicNull));
-        if (any_spec->allow_array) json_choices.push_back(RuleRef(kBasicArray));
-        if (any_spec->allow_object) json_choices.push_back(RuleRef(kBasicObject));
-        if (!json_choices.empty()) {
-          any_choices.push_back(wrap(Choice(json_choices), false));
-        }
-        if (!any_choices.empty()) {
-          return Choice(any_choices);
-        }
-        return Unsatisfiable();
+        return build_any_choices(*any_spec);
       }
     }
     // No schema, {} and allOf with several schemas all render any value.
-    return Choice(
-        {wrap(RuleRef(kXMLString), true),
-         wrap(
-             Choice(
-                 {RuleRef(kBasicNumber),
-                  RuleRef(kBasicBoolean),
-                  RuleRef(kBasicNull),
-                  RuleRef(kBasicArray),
-                  RuleRef(kBasicObject)}
-             ),
-             false
-         )}
-    );
+    return build_any_choices(AnySpec{});
   }
   std::vector<int32_t> choices;
   for (size_t index = 0; index < options.size(); ++index) {
