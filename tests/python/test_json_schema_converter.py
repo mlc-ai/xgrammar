@@ -4271,5 +4271,220 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+def _accepts_via_byte_matcher(grammar: xgr.Grammar, text: str) -> bool:
+    eos_id = 256
+    vocab = [bytes([i]) for i in range(256)] + ["[EOS]"]
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[eos_id])
+    compiled = xgr.GrammarCompiler(info, cache_enabled=False).compile_grammar(grammar)
+    matcher = xgr.GrammarMatcher(compiled)
+    for byte in text.encode("utf-8"):
+        if not matcher.accept_token(byte):
+            return False
+    return matcher.accept_token(eos_id) and matcher.is_terminated()
+
+
+@pytest.mark.parametrize("strict_mode", [True, False])
+@pytest.mark.parametrize("any_order", [False, True])
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        (
+            {"type": "string", "not": {"const": "admin"}},
+            ['"user"', '""', '"Admin"', '"admin1"', '"admi"', '"\\"admin\\""'],
+            ['"admin"', r'"\u0061dmin"', r'"\u0061\u0064\u006d\u0069\u006e"', "42", "true", "null"],
+        ),
+        ({"type": "string", "not": {"const": ""}}, ['"a"', '" "', r'"\n"'], ['""', "42"]),
+        (
+            {"type": "string", "not": {"const": 'a"b\\c\nd/e'}},
+            [json.dumps('a"b\\c\nd/f'), '"safe"'],
+            [json.dumps('a"b\\c\nd/e'), r'"a\"b\\c\nd\/e"', r'"a\u0022b\u005cc\u000ad/e"'],
+        ),
+        (
+            {"type": "string", "not": {"const": "你好"}},
+            ['"你"', '"好"', '"你好呀"'],
+            ['"你好"', r'"\u4f60\u597d"', r'"\u4F60\u597D"'],
+        ),
+        (
+            {"type": "string", "not": {"const": "🦋"}},
+            ['"🐛"', '"🦋x"'],
+            ['"🦋"', r'"\ud83e\udd8b"', r'"\uD83E\uDD8B"'],
+        ),
+        ({"type": "string", "not": {"const": "\x00"}}, [r'"\u0001"', '""', '"a"'], [r'"\u0000"']),
+        ({"type": "string", "not": {"const": 42}}, ['"42"', '"admin"'], ["42"]),
+        (
+            {"type": "string", "not": {"const": "admin", "type": "integer"}},
+            ['"admin"', '"user"'],
+            ["42"],
+        ),
+        (
+            {"type": "string", "not": {"enum": ["admin", "root", 42]}},
+            ['"user"', '"42"'],
+            ['"admin"', '"root"', r'"\u0072oot"', "42"],
+        ),
+        (
+            {"type": "string", "not": {"anyOf": [{"const": "admin"}, {"enum": ["root", "sys"]}]}},
+            ['"user"'],
+            ['"admin"', '"root"', '"sys"'],
+        ),
+        (
+            {"type": "string", "minLength": 2, "maxLength": 5, "not": {"const": "admin"}},
+            ['"ab"', '"user"', '"你好"', '"🦋a"'],
+            ['"a"', '"admin"', '"abcdef"'],
+        ),
+        (
+            {"type": "string", "minLength": 6, "not": {"const": "admin"}},
+            ['"admins"', '"abcdef"'],
+            ['"admin"'],
+        ),
+        (
+            {"type": "string", "pattern": "^[a-z]+$", "not": {"const": "admin"}},
+            ['"user"'],
+            ['"admin"', '"Admin"', '"a1"'],
+        ),
+        (
+            {"type": "string", "format": "date", "not": {"const": "2020-01-01"}},
+            ['"2020-01-02"'],
+            ['"2020-01-01"', '"not-a-date"'],
+        ),
+        ({"const": "admin", "not": {"const": "user"}}, ['"admin"'], ['"user"']),
+        (
+            {"enum": ["admin", "user", "guest"], "not": {"const": "admin"}},
+            ['"user"', '"guest"'],
+            ['"admin"'],
+        ),
+        ({"enum": [1, 2], "not": {"const": 1.0}}, ["2"], ["1"]),
+        ({"type": "boolean", "not": {"const": True}}, ["false"], ["true", '"true"', "0"]),
+        (
+            {"type": ["string", "integer"], "not": {"const": "admin"}},
+            ['"user"', "42"],
+            ['"admin"', "true"],
+        ),
+        (
+            {"type": ["string", "null"], "not": {"const": None}},
+            ['"user"', '"admin"'],
+            ["null", "42"],
+        ),
+        (
+            {"not": {"const": "admin"}},
+            ['"user"', "42", "true", "null", "{}", "[]"],
+            ['"admin"', r'"\u0061dmin"'],
+        ),
+        ({"not": {"const": True}}, ["false", '"true"', "42", "null"], ["true"]),
+        ({"not": {"type": "string"}}, ["42", "true", "null", "{}", "[]"], ['"user"', '""']),
+        (
+            {"type": "string", "not": {"const": "admin", "minLength": 10}},
+            ['"admin"', '"user"'],
+            ["42"],
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"role": {"type": "string", "not": {"const": "admin"}}},
+                "required": ["role"],
+                "additionalProperties": False,
+            },
+            ['{"role":"user"}'],
+            ['{"role":"admin"}', '{"role":42}'],
+        ),
+        (
+            {
+                "type": "object",
+                "propertyNames": {"not": {"const": "admin"}},
+                "additionalProperties": {"type": "integer"},
+            },
+            ['{"user":1}'],
+            ['{"admin":1}', '{"user":"x"}'],
+        ),
+        (
+            {"type": "array", "items": {"type": "string", "not": {"const": "admin"}}},
+            ['["user","guest"]'],
+            ['["user","admin"]', '["user",42]'],
+        ),
+        (
+            {"anyOf": [{"type": "string", "not": {"const": "admin"}}, {"type": "integer"}]},
+            ['"user"', "42"],
+            ['"admin"', "true"],
+        ),
+    ],
+)
+def test_not_excluding_const_and_enum(
+    schema: Dict[str, Any],
+    accepted: List[str],
+    rejected: List[str],
+    strict_mode: bool,
+    any_order: bool,
+):
+    # Regression test for #1148: `not` excluding constants must reject excluded values.
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode, any_order=any_order)
+    for instance in accepted:
+        assert _accepts_via_byte_matcher(grammar, instance), f"expected accept: {instance}"
+    for instance in rejected:
+        assert not _accepts_via_byte_matcher(grammar, instance), f"expected reject: {instance}"
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"const": "admin", "not": {"const": "admin"}},
+        {"enum": ["admin", "user"], "not": {"enum": ["admin", "user"]}},
+        {"type": "string", "minLength": 0, "maxLength": 0, "not": {"const": ""}},
+        {"type": "boolean", "not": {"enum": [True, False]}},
+        {"type": "null", "not": {"const": None}},
+        {"type": "string", "not": {"type": "string"}},
+        {"not": True},
+        {"not": {}},
+    ],
+)
+def test_not_unsatisfiable_raises(schema: Dict[str, Any]):
+    with pytest.raises(RuntimeError):
+        xgr.Grammar.from_json_schema(schema)
+
+
+def test_not_const_token_mask_and_roundtrip():
+    schema = {"type": "string", "not": {"const": "admin"}}
+    grammar = xgr.Grammar.from_json_schema(schema)
+    for restored in (
+        grammar,
+        xgr.Grammar.deserialize_json(grammar.serialize_json()),
+        xgr.Grammar.from_ebnf(str(grammar)),
+    ):
+        assert _accepts_via_byte_matcher(restored, '"user"')
+        assert not _accepts_via_byte_matcher(restored, '"admin"')
+
+    vocab = ['"user"', '"admin"', '"admi', 'n"', "[EOS]"]
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[4])
+    compiled = xgr.GrammarCompiler(info, cache_enabled=False).compile_grammar(grammar)
+    matcher = xgr.GrammarMatcher(compiled)
+    mask = xgr.allocate_token_bitmask(1, len(vocab))
+    matcher.fill_next_token_bitmask(mask)
+    assert (int(mask[0, 0]) >> 0) & 1 == 1
+    assert (int(mask[0, 0]) >> 1) & 1 == 0
+    assert (int(mask[0, 0]) >> 2) & 1 == 1
+    assert matcher.accept_token(2)
+    matcher.fill_next_token_bitmask(mask)
+    assert (int(mask[0, 0]) >> 3) & 1 == 0
+
+
+@pytest.mark.parametrize(
+    "style,good,bad",
+    [
+        ("qwen_xml", "<parameter=role>user</parameter>", "<parameter=role>admin</parameter>"),
+        ("gemma", '{role:<|"|>user<|"|>}', '{role:<|"|>admin<|"|>}'),
+    ],
+)
+def test_not_const_in_tool_calling_styles(style: str, good: str, bad: str):
+    schema = {
+        "type": "object",
+        "properties": {"role": {"type": "string", "not": {"const": "admin"}}},
+        "required": ["role"],
+        "additionalProperties": False,
+    }
+    grammar = xgr.Grammar.from_structural_tag(
+        StructuralTag(format=JSONSchemaFormat(json_schema=schema, style=style))
+    )
+    assert _accepts_via_byte_matcher(grammar, good)
+    assert not _accepts_via_byte_matcher(grammar, bad)
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
