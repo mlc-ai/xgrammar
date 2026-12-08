@@ -62,6 +62,15 @@ picojson::value TagVectorToJSONArray(const std::vector<xgrammar::TagFormat>& vec
   return picojson::value(std::move(array));
 }
 
+picojson::value IntVectorToJSONArray(const std::vector<int32_t>& vec) {
+  picojson::array array;
+  array.reserve(vec.size());
+  for (auto item : vec) {
+    array.push_back(picojson::value(static_cast<int64_t>(item)));
+  }
+  return picojson::value(std::move(array));
+}
+
 picojson::value IntOrStringVectorToJSONArray(
     const std::vector<std::variant<int32_t, std::string>>& vec
 ) {
@@ -203,6 +212,9 @@ picojson::value ExcludeTokenFormat::ToJSON() const {
   picojson::object obj;
   obj["type"] = picojson::value(type);
   obj["exclude_tokens"] = IntOrStringVectorToJSONArray(exclude_tokens);
+  // The detected end tokens are part of the generated rule, so they must be part of the
+  // fingerprint the grammar converter uses to reuse rules.
+  obj["detected_end_token_ids"] = IntVectorToJSONArray(detected_end_token_ids_);
   return picojson::value(std::move(obj));
 }
 
@@ -210,6 +222,7 @@ picojson::value AnyTokensFormat::ToJSON() const {
   picojson::object obj;
   obj["type"] = picojson::value(type);
   obj["exclude_tokens"] = IntOrStringVectorToJSONArray(exclude_tokens);
+  obj["detected_end_token_ids"] = IntVectorToJSONArray(detected_end_token_ids_);
   if (max_tokens >= 0) {
     obj["max_tokens"] = picojson::value(static_cast<int64_t>(max_tokens));
   }
@@ -224,6 +237,7 @@ picojson::value TokenTriggeredTagsFormat::ToJSON() const {
   obj["exclude_tokens"] = IntOrStringVectorToJSONArray(exclude_tokens);
   obj["at_least_one"] = picojson::value(at_least_one);
   obj["stop_after_first"] = picojson::value(stop_after_first);
+  obj["detected_end_token_ids"] = IntVectorToJSONArray(detected_end_token_ids_);
   return picojson::value(std::move(obj));
 }
 

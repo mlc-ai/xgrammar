@@ -880,6 +880,65 @@ def test_stag_any_tokens_empty():
     _accept_and_stop(m, [2, 4])  # <tool> <end> (zero content tokens)
 
 
+_TOKEN_TRIGGERED_CONTENT = {
+    "type": "token_triggered_tags",
+    "trigger_tokens": ["<code>"],
+    "tags": [
+        {
+            "type": "tag",
+            "begin": {"type": "token", "token": "<code>"},
+            "content": {"type": "const_string", "value": "x"},
+            "end": {"type": "token", "token": ")"},
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "content, free_tokens",
+    [
+        ({"type": "any_tokens"}, [7]),
+        ({"type": "exclude_token", "exclude_tokens": []}, []),
+        (_TOKEN_TRIGGERED_CONTENT, [7]),
+    ],
+    ids=["any_tokens", "exclude_token", "token_triggered_tags"],
+)
+def test_stag_identical_token_content_under_different_end_tokens(content, free_tokens):
+    """Identical token-level contents under tags with different end tokens each stop at their own
+    end token. The detected end token is part of the generated rule, so the two contents must not
+    share one rule."""
+    stag = {
+        "type": "structural_tag",
+        "format": {
+            "type": "or",
+            "elements": [
+                {
+                    "type": "tag",
+                    "begin": {"type": "token", "token": "<think>"},
+                    "content": content,
+                    "end": {"type": "token", "token": "<think_end>"},
+                },
+                {
+                    "type": "tag",
+                    "begin": {"type": "token", "token": "<tool>"},
+                    "content": content,
+                    "end": {"type": "token", "token": "<end>"},
+                },
+            ],
+        },
+    }
+    for begin, own_end, other_end in [(5, 6, 4), (2, 4, 6)]:
+        m, b, ti = _stag_matcher(stag)
+        _accept_tokens(m, [begin, *free_tokens])
+        # The other tag's end token is ordinary content here.
+        _accept_tokens(m, [other_end])
+        # The own end token closes the tag: nothing may follow it except the stop token.
+        _accept_tokens(m, [own_end])
+        assert m.is_completed()
+        assert not m.accept_token(7)
+        _accept_and_stop(m, [])
+
+
 def test_stag_token_triggered_tags_basic():
     """TokenTriggeredTagsFormat dispatches to different tags based on trigger tokens."""
     stag = {
