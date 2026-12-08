@@ -8,8 +8,15 @@
 
 #include <xgrammar/grammar.h>
 
+#include <condition_variable>
+#include <exception>
+#if XGRAMMAR_BUILD_CXX_TESTS
+#include <functional>
+#endif
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -22,6 +29,8 @@
 #include "xgrammar/exception.h"
 
 namespace xgrammar {
+
+class RuleLevelCache;
 
 /******************* CompiledGrammar Datastructures *******************/
 
@@ -148,6 +157,51 @@ class CompiledGrammar::Impl {
   /*! \brief Mapping from the parser state to the adaptive token mask. */
   std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>
       adaptive_token_mask_cache;
+
+  /*! \brief Protects on-demand token mask cache insertion and cache serialization. */
+  mutable std::mutex adaptive_token_mask_cache_mutex;
+
+  // Transient coordination, excluded from serialization and persistent mask memory accounting.
+  // All fields and both maps are protected by adaptive_token_mask_cache_mutex.
+  struct PendingMask {
+    std::condition_variable ready;
+    bool done{false};
+    const AdaptiveTokenMask* result{nullptr};
+    std::exception_ptr error;
+  };
+  std::unordered_map<
+      ParserState,
+      std::shared_ptr<PendingMask>,
+      StateHashForCache,
+      StateEqualForCache>
+      pending_masks;
+
+#if XGRAMMAR_BUILD_CXX_TESTS
+  // Set before starting workers. Builder callbacks run outside the cache mutex; waiter callbacks
+  // run under it and must not block or throw. Absent from production builds.
+  std::function<void(const ParserState&, bool is_builder)> mask_build_test_hook;
+#endif
+
+  /*! \brief Whether missing token mask cache entries should be generated on demand. */
+  bool enable_dynamic_compilation{false};
+
+  /*! \brief Reusable cache shared by grammars created from the same compiler. */
+  std::shared_ptr<RuleLevelCache> rule_level_cache;
+
+  /*! \brief Tag dispatch data needed to generate token masks on demand. */
+  std::unordered_map<int32_t, DynamicBitset> tag_dispatch_rule_id_to_second_slicing_bitset;
+
+  /*! \brief Get an existing token mask or generate and cache it on demand. */
+  const AdaptiveTokenMask& GetAdaptiveTokenMask(const ParserState& state);
+
+  // Called only after a dynamic cache miss, with the cache mutex still held. Keep cold-build
+  // state and exception cleanup out of the frequently executed completed-cache lookup.
+  const AdaptiveTokenMask& GetAdaptiveTokenMaskOnCacheMiss(
+      const ParserState& state, std::unique_lock<std::mutex> lock
+  );
+
+  /*! \brief Generate every token mask before serialization. */
+  void MaterializeAdaptiveTokenMaskCache();
 
   Grammar GetGrammar() const { return grammar; }
 

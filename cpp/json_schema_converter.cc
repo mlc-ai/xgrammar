@@ -342,6 +342,28 @@ bool ValueMatchesType(const picojson::value& value, const std::string& type) {
   return false;
 }
 
+Result<std::unordered_set<std::string>, SchemaError> ParseLiteralTypes(
+    const picojson::object& schema
+) {
+  std::unordered_set<std::string> types;
+  if (schema.count("type") && !NormalizeTypeSet(schema.at("type"), &types)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kInvalidSchema,
+        "type must be a supported JSON type or a nonempty array of supported JSON types"
+    );
+  }
+  return ResultOk(std::move(types));
+}
+
+bool ValueMatchesLiteralTypes(
+    const picojson::value& value, const std::unordered_set<std::string>& types
+) {
+  // An empty set here means no explicit type constraint was provided.
+  return types.empty() || std::any_of(types.begin(), types.end(), [&](const auto& type) {
+           return ValueMatchesType(value, type);
+         });
+}
+
 bool IsRangeWidthOverCap(int64_t start, int64_t end, int64_t cap) {
   uint64_t cap_u = static_cast<uint64_t>(cap);
   if (start <= 0 && end >= 0) {
@@ -723,25 +745,43 @@ std::string SchemaParser::ComputeCacheKey(const picojson::value& schema) {
       "$comment",
       "$schema",
   };
+  static const std::unordered_set<std::string> kSchemaMapKeys = {
+      "properties",
+      "patternProperties",
+      "$defs",
+      "definitions",
+      "dependentSchemas",
+      "dependencies",
+  };
 
   if (schema.is<picojson::object>()) {
     std::string result = "{";
-    std::vector<std::pair<std::string, picojson::value>> sorted_kv;
-    for (const auto& kv : schema.get<picojson::object>()) {
-      if (kSkippedKeys.count(kv.first) == 0) {
-        sorted_kv.push_back(kv);
+    const auto& object = schema.get<picojson::object>();
+    auto keys = object.ordered_keys();
+    std::sort(keys.begin(), keys.end());
+    for (const auto& key : keys) {
+      if (kSkippedKeys.count(key)) continue;
+      const auto& value = object.at(key);
+      if (result.size() > 1) result += ",";
+      result += picojson::value(key).serialize(false) + ":";
+      if (kSchemaMapKeys.count(key) && value.is<picojson::object>()) {
+        // Map keys are names, not schema keywords. Keep their order: property
+        // order affects the generated grammar when any_order is false.
+        result += "{";
+        const auto& schemas = value.get<picojson::object>();
+        std::string separator;
+        for (const auto& name : schemas.ordered_keys()) {
+          result += separator + picojson::value(name).serialize(false) + ":" +
+                    ComputeCacheKey(schemas.at(name));
+          separator = ",";
+        }
+        result += "}";
+      } else if (key == "const" || key == "enum") {
+        // Literal data must retain annotation-like names and member order.
+        result += value.serialize(false);
+      } else {
+        result += ComputeCacheKey(value);
       }
-    }
-    std::sort(sorted_kv.begin(), sorted_kv.end(), [](const auto& lhs, const auto& rhs) {
-      return lhs.first < rhs.first;
-    });
-    int64_t idx = 0;
-    for (const auto& [key, value] : sorted_kv) {
-      if (idx != 0) {
-        result += ",";
-      }
-      ++idx;
-      result += "\"" + key + "\":" + ComputeCacheKey(value);
     }
     return result + "}";
   } else if (schema.is<picojson::array>()) {
@@ -778,6 +818,17 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     std::optional<std::string> default_type
 ) {
   std::string cache_key = ComputeCacheKey(schema);
+  if (default_type.has_value() && schema.is<picojson::object>()) {
+    const auto& schema_obj = schema.get<picojson::object>();
+    // These branches determine interpretation without using default_type.
+    const bool has_explicit_interpretation =
+        schema_obj.count("$ref") || schema_obj.count("const") || schema_obj.count("enum") ||
+        schema_obj.count("anyOf") || schema_obj.count("oneOf") || schema_obj.count("allOf") ||
+        schema_obj.count("type");
+    if (!has_explicit_interpretation) {
+      cache_key = default_type.value() + ":" + cache_key;
+    }
+  }
   if (schema_cache_.count(cache_key)) {
     return ResultOk(schema_cache_[cache_key]);
   }
@@ -897,7 +948,20 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     if (array_result.IsErr()) return ResultErr(std::move(array_result).UnwrapErr());
     result = SchemaSpec::Make(std::move(array_result).Unwrap(), cache_key, rule_name_hint);
   } else {
-    result = SchemaSpec::Make(AnySpec{}, cache_key, rule_name_hint);
+    AnySpec spec;
+    if (schema_obj.count("minimum") || schema_obj.count("maximum") ||
+        schema_obj.count("exclusiveMinimum") || schema_obj.count("exclusiveMaximum")) {
+      spec.constrain_number = true;
+      auto number_result = ParseNumber(schema_obj);
+      if (number_result.IsOk()) {
+        spec.numeric_schema =
+            SchemaSpec::Make(std::move(number_result).Unwrap(), "", rule_name_hint + "_number");
+      } else if (number_result.ErrRef().Type() != SchemaErrorType::kUnsatisfiableSchema) {
+        return ResultErr(std::move(number_result).UnwrapErr());
+      }
+      // An empty numeric range still permits strings, objects and other non-numbers.
+    }
+    result = SchemaSpec::Make(std::move(spec), cache_key, rule_name_hint);
   }
 
   schema_cache_[cache_key] = result;
@@ -1148,6 +1212,12 @@ Result<StringSpec, SchemaError> SchemaParser::ParseString(const picojson::object
             std::to_string(spec.max_length)
     );
   }
+  // Only the built-in formats compile to a regex; any other format is an annotation that
+  // GenerateString skips, so the string is unconstrained by it (issue #967). Warn so the dropped
+  // keyword is observable, as for the bounds below.
+  if (spec.format.has_value() && !JSONSchemaConverter::IsBuiltinFormat(*spec.format)) {
+    XGRAMMAR_LOG(WARNING) << "format \"" << *spec.format << "\" is not supported; ignoring format";
+  }
   // A pattern or built-in format takes the whole GenerateString branch, so minLength/maxLength
   // would be dropped silently (issue #749). Warn here rather than in GenerateString: the XML
   // tool-calling converter overrides that method, but every converter goes through ParseString.
@@ -1317,7 +1387,7 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
           SchemaErrorType::kInvalidSchema, "properties must be an object"
       );
     }
-    auto properties_obj = schema.at("properties").get<picojson::object>();
+    const auto& properties_obj = schema.at("properties").get<picojson::object>();
     for (const auto& key : properties_obj.ordered_keys()) {
       auto prop_result = Parse(properties_obj.at(key), key);
       if (prop_result.IsErr()) return ResultErr(std::move(prop_result).UnwrapErr());
@@ -1448,15 +1518,44 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
             std::to_string(spec.min_properties) + " > " + std::to_string(spec.properties.size())
     );
   }
+
+  // Reject closed objects whose required keys are not declared properties (issue #1029).
+  // Trigger only when the schema *explicitly* closes the object: additionalProperties: false, or
+  // unevaluatedProperties: false with no additionalProperties keyword. Do not use the strict_mode
+  // default (allow_additional_properties=false) — that would break sloppy tool schemas. Skip when
+  // patternProperties is present (a pattern might match the required key). allOf is not merged, so
+  // this check applies to each object schema independently, like the other unsatisfiability checks.
+  const bool additional_properties_explicitly_false =
+      schema.count("additionalProperties") && schema.at("additionalProperties").is<bool>() &&
+      !schema.at("additionalProperties").get<bool>();
+  const bool unevaluated_properties_closes_object = !schema.count("additionalProperties") &&
+                                                    schema.count("unevaluatedProperties") &&
+                                                    schema.at("unevaluatedProperties").is<bool>() &&
+                                                    !schema.at("unevaluatedProperties").get<bool>();
+  if ((additional_properties_explicitly_false || unevaluated_properties_closes_object) &&
+      !schema.count("patternProperties") && schema.count("required")) {
+    std::unordered_set<std::string> property_names;
+    property_names.reserve(spec.properties.size());
+    for (const auto& prop : spec.properties) {
+      property_names.insert(prop.name);
+    }
+    // spec.required is an unordered_set; iterate the original JSON array for a stable message.
+    for (const auto& req : schema.at("required").get<picojson::array>()) {
+      const std::string& key = req.get<std::string>();
+      if (!property_names.count(key)) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsatisfiableSchema,
+            "required property '" + key +
+                "' is not in properties, but additional properties aren't allowed"
+        );
+      }
+    }
+  }
   // propertyNames only constrains names and evaluates no property. Without properties or
   // patternProperties, an explicit additionalProperties/unevaluatedProperties false therefore
   // rejects every property, so only the empty object is valid (issue #961).
-  bool explicitly_closed =
-      schema.count("additionalProperties")
-          ? !spec.allow_additional_properties
-          : schema.count("unevaluatedProperties") && !spec.allow_unevaluated_properties;
   if (spec.property_names && spec.properties.empty() && spec.pattern_properties.empty() &&
-      explicitly_closed) {
+      (additional_properties_explicitly_false || unevaluated_properties_closes_object)) {
     if (spec.min_properties > 0) {
       return ResultErr<SchemaError>(
           SchemaErrorType::kUnsatisfiableSchema,
@@ -1471,6 +1570,14 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
 }
 
 Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& schema) {
+  auto types_result = ParseLiteralTypes(schema);
+  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+  const auto types = std::move(types_result).Unwrap();
+  if (!ValueMatchesLiteralTypes(schema.at("const"), types)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
+    );
+  }
   ConstSpec spec;
   spec.json_value = schema.at("const").serialize();
   return ResultOk(std::move(spec));
@@ -1485,8 +1592,18 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   if (enum_array.empty()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "enum array must not be empty");
   }
+  auto types_result = ParseLiteralTypes(schema);
+  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+  const auto types = std::move(types_result).Unwrap();
   for (const auto& value : enum_array) {
-    spec.json_values.push_back(value.serialize());
+    if (ValueMatchesLiteralTypes(value, types)) {
+      spec.json_values.push_back(value.serialize());
+    }
+  }
+  if (spec.json_values.empty()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+    );
   }
   return ResultOk(std::move(spec));
 }
@@ -1602,6 +1719,54 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
   return ResultOk(resolved);
 }
 
+static bool IsPartialObjectArm(const picojson::value& arm, const picojson::object& fields) {
+  static const std::unordered_set<std::string> keys = {"type", "properties", "required", "not"};
+  if (!arm.is<picojson::object>() || !HasOnlyKeys(arm.get<picojson::object>(), keys) ||
+      (arm.contains("type") && arm.get("type") != picojson::value("object"))) {
+    return false;
+  }
+  if (!arm.contains("properties")) return arm.contains("required") && !fields.empty();
+  const auto& props = arm.get("properties");
+  return props.is<picojson::object>() &&
+         std::any_of(fields.begin(), fields.end(), [&](const auto& f) {
+           return !props.contains(f.first);
+         });
+}
+
+// Keep declared field shapes on the additional path. The original choice still handles
+// references, string predicates, and the other branch-specific constraints.
+static picojson::value QwenChoiceField(const picojson::value& schema) {
+  picojson::object shape;
+  if (!schema.is<picojson::object>()) return picojson::value(std::move(shape));
+  for (const char* key : {"enum", "const"}) {
+    if (schema.contains(key)) shape[key] = schema.get(key);
+  }
+  const auto& type = schema.get("type");
+  if (type.is<std::string>()) shape["type"] = type;
+  if (type == picojson::value("object")) {
+    if (schema.get("properties").is<picojson::object>()) {
+      picojson::object properties;
+      const auto& fields = schema.get("properties").get<picojson::object>();
+      for (const auto& key : fields.ordered_keys())
+        properties[key] = QwenChoiceField(fields.at(key));
+      shape["properties"] = picojson::value(std::move(properties));
+    }
+    const auto& additional = schema.get("additionalProperties");
+    shape["additionalProperties"] = additional.is<bool>() ? additional : picojson::value(true);
+    const auto& required = schema.get("required");
+    if (required.is<picojson::array>() &&
+        std::all_of(
+            required.get<picojson::array>().begin(),
+            required.get<picojson::array>().end(),
+            [](const auto& key) { return key.template is<std::string>(); }
+        ))
+      shape["required"] = required;
+  } else if (type == picojson::value("array")) {
+    shape["items"] = QwenChoiceField(schema.get("items"));
+  }
+  return picojson::value(std::move(shape));
+}
+
 Result<AnyOfSpec, SchemaError> SchemaParser::ParseAnyOf(
     const picojson::object& schema, const std::string& keyword
 ) {
@@ -1616,33 +1781,62 @@ Result<AnyOfSpec, SchemaError> SchemaParser::ParseAnyOf(
     spec.options.push_back(std::move(option_result).Unwrap());
     ++idx;
   }
+  if (config_.json_format != JSONFormat::kQwenXML || !schema.count("type") ||
+      schema.at("type") != picojson::value("object") || !schema.count("properties") ||
+      !schema.at("properties").is<picojson::object>())
+    return ResultOk(std::move(spec));
+
+  const auto& arms = schema.at(keyword).get<picojson::array>();
+  const auto& fields = schema.at("properties").get<picojson::object>();
+  std::vector<size_t> partial;
+  for (size_t i = 0; i < arms.size(); ++i) {
+    if (std::holds_alternative<AnySpec>(spec.options[i]->spec)) return ResultOk(std::move(spec));
+    if (IsPartialObjectArm(arms[i], fields)) partial.push_back(i);
+  }
+  if (partial.empty()) return ResultOk(std::move(spec));
+  // TODO: Remove this widening once Qwen XML applies parent object constraints to each arm.
+  auto shape = QwenChoiceField(picojson::value(schema));
+  auto parsed = ParseObject(shape.get<picojson::object>());
+  if (parsed.IsErr()) {
+    XGRAMMAR_LOG(WARNING) << "Qwen XML " << keyword
+                          << " adds an open object fallback: " << parsed.ErrRef().what();
+    ObjectSpec open;
+    open.allow_additional_properties = true;
+    spec.options.push_back(SchemaSpec::Make(std::move(open)));
+  } else if (partial.size() == arms.size()) {
+    spec.options.push_back(SchemaSpec::Make(std::move(parsed).Unwrap()));
+  } else {
+    for (size_t i : partial) {
+      auto branch = parsed.ValueRef();
+      const auto& arm = std::get<ObjectSpec>(spec.options[i]->spec);
+      branch.required.insert(arm.required.begin(), arm.required.end());
+      for (const auto& field : arm.properties) {
+        auto it =
+            std::find_if(branch.properties.begin(), branch.properties.end(), [&](const auto& f) {
+              return f.name == field.name;
+            });
+        if (it != branch.properties.end())
+          *it = field;
+        else if (branch.allow_additional_properties)
+          branch.properties.push_back(field);
+      }
+      spec.options.push_back(SchemaSpec::Make(std::move(branch)));
+    }
+  }
   return ResultOk(std::move(spec));
 }
 
 Result<OneOfSpec, SchemaError> SchemaParser::ParseOneOf(const picojson::object& schema) {
-  OneOfSpec spec;
   if (!schema.at("oneOf").is<picojson::array>()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "oneOf must be an array");
   }
-
   const auto& options = schema.at("oneOf").get<picojson::array>();
-  if (options.empty()) {
+  if (options.empty() || !TryProvePairwiseDisjointOneOf(options)) {
     return ResultErr<SchemaError>(SchemaErrorType::kUnsupportedSchema, kUnsupportedOneOfMessage);
   }
-
-  int idx = 0;
-  for (const auto& option : options) {
-    auto option_result = Parse(option, "case_" + std::to_string(idx));
-    if (option_result.IsErr()) return ResultErr(std::move(option_result).UnwrapErr());
-    spec.options.push_back(std::move(option_result).Unwrap());
-    ++idx;
-  }
-
-  if (!TryProvePairwiseDisjointOneOf(options)) {
-    return ResultErr<SchemaError>(SchemaErrorType::kUnsupportedSchema, kUnsupportedOneOfMessage);
-  }
-
-  return ResultOk(std::move(spec));
+  auto parsed = ParseAnyOf(schema, "oneOf");
+  if (parsed.IsErr()) return ResultErr(std::move(parsed).UnwrapErr());
+  return ResultOk(OneOfSpec{std::move(parsed).Unwrap().options});
 }
 
 Result<AllOfSpec, SchemaError> SchemaParser::ParseAllOf(const picojson::object& schema) {
@@ -2972,6 +3166,23 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
     }
   }
 
+  // Track the required keys when there are few enough of them and the object has no bound on its
+  // number of entries. Otherwise only the number of entries is held.
+  std::vector<int32_t> required_items;
+  std::vector<int32_t> other_items;
+  for (size_t index = 0; index < items.size(); ++index) {
+    bool is_required = index < properties.size() && required.count(properties[index].name) != 0;
+    (is_required ? required_items : other_items).push_back(items[index]);
+  }
+  int num_required = static_cast<int>(required_items.size());
+  if (num_required > 0 && num_required <= kMaxTrackedRequiredKeys &&
+      required_items.size() == required.size() && max_properties == -1 &&
+      min_properties <= num_required) {
+    return GetAnyOrderRuleTrackingRequired(
+        required_items, other_items, rule_name, first_separator, middle_separator, last_separator
+    );
+  }
+
   int32_t item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(items));
 
   // Repeat `item` between n = max(minProperties, #required) and m = maxProperties times; only the
@@ -2985,6 +3196,66 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
       rule_name
   );
   return Sequence({first_separator, RuleRef(item_rule_id), repeated_items, last_separator});
+}
+
+int32_t JSONSchemaConverter::GetAnyOrderRuleTrackingRequired(
+    const std::vector<int32_t>& required_items,
+    const std::vector<int32_t>& other_items,
+    const std::string& rule_name,
+    int32_t first_separator,
+    int32_t middle_separator,
+    int32_t last_separator
+) {
+  // The other entries may come anywhere and any number of times.
+  std::optional<int32_t> other_ref;
+  int32_t trailing_others = Empty();
+  if (!other_items.empty()) {
+    other_ref = RuleRef(builder_.AddRuleWithHint(rule_name + "_item", Choice(other_items)));
+    trailing_others =
+        Repeat(rule_name + "_properties", Sequence({middle_separator, *other_ref}), 0, -1);
+  }
+  // A required entry is a rule of its own, shared by every rule below that refers to it. Inlined
+  // into each of those rules it would be compiled once per rule.
+  std::vector<int32_t> required_refs;
+  for (size_t position = 0; position < required_items.size(); ++position) {
+    required_refs.push_back(RuleRef(builder_.AddRuleWithHint(
+        rule_name + "_required_" + std::to_string(position), required_items[position]
+    )));
+  }
+
+  // Two rules for each non-empty set of required keys still to come (a bit mask): missing[mask]
+  // is the next entry followed by the rest of the object, and next[mask] is the separator
+  // followed by missing[mask]. The separator has a rule of its own rather than starting every
+  // alternative of missing[mask], because alternatives only share their leading characters when
+  // those are plain text: with whitespace in the separator, every alternative would keep its own
+  // copy of the separator's states and token masks.
+  const uint32_t all = (1u << required_refs.size()) - 1;
+  std::vector<int32_t> missing(all + 1, -1);
+  std::vector<int32_t> next(all + 1, -1);
+  for (uint32_t mask = 1; mask <= all; ++mask) {
+    missing[mask] = builder_.AddEmptyRuleWithHint(rule_name + "_missing_" + std::to_string(mask));
+    next[mask] = builder_.AddRuleWithHint(
+        rule_name + "_next_" + std::to_string(mask),
+        Sequence({middle_separator, RuleRef(missing[mask])})
+    );
+  }
+  for (uint32_t mask = 1; mask <= all; ++mask) {
+    std::vector<int32_t> choices;
+    for (size_t position = 0; position < required_refs.size(); ++position) {
+      if (mask & (1u << position)) {
+        uint32_t still_missing = mask & ~(1u << position);
+        choices.push_back(Sequence(
+            {required_refs[position],
+             still_missing == 0 ? trailing_others : RuleRef(next[still_missing])}
+        ));
+      }
+    }
+    if (other_ref.has_value()) {
+      choices.push_back(Sequence({*other_ref, RuleRef(next[mask])}));
+    }
+    builder_.UpdateRuleBody(missing[mask], Choice(choices));
+  }
+  return Sequence({first_separator, RuleRef(missing[all]), last_separator});
 }
 
 int32_t JSONSchemaConverter::GetPartialRuleForProperties(
@@ -3482,14 +3753,21 @@ int32_t JSONSchemaConverter::GenerateObject(
 }
 
 int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string& rule_name) {
-  return Choice(
-      {RuleRef(kBasicNumber),
-       RuleRef(kBasicString),
-       RuleRef(kBasicBoolean),
-       RuleRef(kBasicNull),
-       RuleRef(kBasicArray),
-       RuleRef(kBasicObject)}
-  );
+  std::vector<int32_t> choices = {
+      RuleRef(kBasicString),
+      RuleRef(kBasicBoolean),
+      RuleRef(kBasicNull),
+      RuleRef(kBasicArray),
+      RuleRef(kBasicObject)
+  };
+  if (!spec.constrain_number) {
+    choices.insert(choices.begin(), RuleRef(kBasicNumber));
+  } else if (spec.numeric_schema) {
+    choices.insert(
+        choices.begin(), RuleRef(CreateRule(spec.numeric_schema, rule_name + "_number"))
+    );
+  }
+  return Choice(choices);
 }
 
 int32_t JSONSchemaConverter::GenerateConst(const ConstSpec& spec, const std::string& rule_name) {
@@ -3534,9 +3812,12 @@ SchemaSpecPtr JSONSchemaConverter::ResolveRefRejectingCycles(
   // rules (R ::= R), i.e. a grammar that accepts nothing, so reject it as a schema error instead.
   SchemaSpecPtr resolved = ResolveRefSchema(spec, rule_name);
   std::vector<std::string> chain{spec.uri};
+  std::unordered_set<std::string> on_chain{spec.uri};
   SchemaSpecPtr target = resolved;
   while (const auto* next_ref = std::get_if<RefSpec>(&target->spec)) {
-    bool seen = std::find(chain.begin(), chain.end(), next_ref->uri) != chain.end();
+    // The rest of the chain was walked before and ends in schema content.
+    if (acyclic_ref_uris_.count(next_ref->uri)) break;
+    bool seen = !on_chain.insert(next_ref->uri).second;
     chain.push_back(next_ref->uri);
     if (seen) {
       std::string chain_str;
@@ -3545,6 +3826,7 @@ SchemaSpecPtr JSONSchemaConverter::ResolveRefRejectingCycles(
     }
     target = ResolveRefSchema(*next_ref, rule_name);
   }
+  acyclic_ref_uris_.insert(chain.begin(), chain.end());
   return resolved;
 }
 
@@ -3771,6 +4053,7 @@ const std::unordered_map<JSONFormat, XMLToolCallingConverter::XMLWrapper>
         {JSONFormat::kGlmXML, converter_ext::GetGLMXMLWrapper()},
         {JSONFormat::kCohereXML, converter_ext::GetCohereXMLWrapper()},
         {JSONFormat::kKimiK3XML, converter_ext::GetKimiK3XMLWrapper()},
+        {JSONFormat::kMuseXML, converter_ext::GetMuseXMLWrapper()},
 };
 
 XMLToolCallingConverter::XMLToolCallingConverter(
@@ -3986,6 +4269,9 @@ int32_t XMLToolCallingConverter::GenerateString(
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
     const bool bounded = spec.min_length != 0 || spec.max_length != -1;
+    if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
+      return GenerateGLMBoundedString(spec, rule_name);
+    }
     // Without exclusions, a length bound or an unrecognized format keeps the plain repetition.
     if (excludes_.empty() && (bounded || spec.format.has_value())) {
       return Repeat(
@@ -4074,6 +4360,18 @@ int32_t XMLToolCallingConverter::GenerateEnum(const EnumSpec& spec, const std::s
   return JSONSchemaConverter::GenerateEnum(spec, rule_name);
 }
 
+std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) const {
+  // Escape a parameter name the way the model's chat template renders it inside the key wrapper.
+  switch (json_format_) {
+    case JSONFormat::kKimiK3XML:
+      return converter_ext::EscapeKimiK3AttrValue(value);
+    case JSONFormat::kMuseXML:
+      return converter_ext::EscapeMuseAttrValue(value);
+    default:
+      return value;
+  }
+}
+
 int32_t XMLToolCallingConverter::FormatPropertyKey(
     const std::string& key, const SchemaSpecPtr& schema
 ) {
@@ -4084,12 +4382,12 @@ int32_t XMLToolCallingConverter::FormatPropertyKey(
     if (json_format_ == JSONFormat::kKimiK3XML) {
       pinned_type = GetRenderedJSONType(schema);
     }
-    if (!IsAllowedString(EscapeAttrValue(key))) {
+    const std::string rendered_key = EscapeAttrValue(key);
+    if (!IsAllowedString(rendered_key)) {
       return Unsatisfiable();
     }
     return Sequence(
-        {ByteString(xml_wrapper_.key_wrapper_prefix + EscapeAttrValue(key)),
-         XMLKeySuffix(pinned_type)}
+        {ByteString(xml_wrapper_.key_wrapper_prefix + rendered_key), XMLKeySuffix(pinned_type)}
     );
   }
   return JSONSchemaConverter::FormatPropertyKey(key, schema);
@@ -4119,7 +4417,9 @@ int32_t XMLToolCallingConverter::FormatProperty(
     }
     // xml_string already accepts whitespace. Adding whitespace repetitions around it preserves the
     // language but creates one Earley state for every possible split with the string body.
-    if (value_rule_id == builder_.GetRuleId(kXMLString)) {
+    if (json_format_ == JSONFormat::kGlmXML) {
+      elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
       elements.push_back(WhitespaceExpression());
@@ -4158,7 +4458,17 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
       elements.push_back(WhitespaceExpression());
       elements.push_back(ByteString(xml_wrapper_.value_wrapper_prefix));
     }
-    if (value_rule_id == builder_.GetRuleId(kXMLString)) {
+    if (json_format_ == JSONFormat::kQwenXML && nested_object_level_ == 1 && excludes_.empty() &&
+        schema && std::holds_alternative<AnySpec>(schema->spec)) {
+      // A raw XML string already consumes its surrounding whitespace.
+      const int32_t containers = Choice({RuleRef(kBasicArray), RuleRef(kBasicObject)});
+      elements.push_back(Choice(
+          {RuleRef(kXMLString),
+           Sequence({WhitespaceExpression(), containers, WhitespaceExpression()})}
+      ));
+    } else if (json_format_ == JSONFormat::kGlmXML) {
+      elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
       elements.push_back(WhitespaceExpression());
@@ -4195,7 +4505,7 @@ std::optional<int32_t> XMLToolCallingConverter::GetCache(const std::string& key)
     return std::nullopt;
   }
   if ((json_format_ == JSONFormat::kQwenXML || json_format_ == JSONFormat::kDeepSeekXML ||
-       json_format_ == JSONFormat::kDeepSeekV41XML) &&
+       json_format_ == JSONFormat::kDeepSeekV41XML || json_format_ == JSONFormat::kMuseXML) &&
       nested_object_level_ == 0 && key == "{}") {
     // Unconstrained tool arguments are an XML parameter list, not one parameter's raw value.
     return rule_cache_manager_.GetCache(kObjectCacheKey, 0);
@@ -5035,6 +5345,7 @@ std::optional<JSONFormat> JSONFormatFromString(const std::string& format) {
       {"cohere_xml", JSONFormat::kCohereXML},
       {"kimi_k3_xml", JSONFormat::kKimiK3XML},
       {"gemma", JSONFormat::kGemma},
+      {"muse_xml", JSONFormat::kMuseXML},
   };
   auto it = kNameToFormat.find(format);
   if (it == kNameToFormat.end()) {
@@ -5090,7 +5401,8 @@ Grammar JSONSchemaToGrammar(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
-    case JSONFormat::kKimiK3XML: {
+    case JSONFormat::kKimiK3XML:
+    case JSONFormat::kMuseXML: {
       XMLToolCallingConverter converter(
           indent,
           std::move(separators),
@@ -5212,7 +5524,8 @@ std::string JSONSchemaToEBNF(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
-    case JSONFormat::kKimiK3XML: {
+    case JSONFormat::kKimiK3XML:
+    case JSONFormat::kMuseXML: {
       XMLToolCallingConverter converter(
           indent,
           separators,

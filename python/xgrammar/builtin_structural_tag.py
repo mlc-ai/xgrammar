@@ -1,4 +1,6 @@
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
+import json
+from typing import Any, Callable, Dict, FrozenSet, List, Literal, Optional, Tuple, Union
+from urllib.parse import unquote
 
 from pydantic import TypeAdapter
 
@@ -214,7 +216,7 @@ def get_model_structural_tag(
         free-text spans constrained to exclude those tokens. Set to ``False``
         to allow them to appear as plain text. For models that have no special
         tokens to exclude (such as ``"harmony"``), this has no effect.
-        For Kimi-K3, this also applies to tool-argument string values without
+        For Kimi-K3, Gemma 4, Muse and Inkling 2, this also applies to tool-argument string values without
         ``pattern``/``format`` and to property names, nested JSON strings included;
         ``minLength``/``maxLength`` on such strings are dropped with a warning.
     max_whitespace_cnt : Optional[int]
@@ -235,7 +237,7 @@ def get_model_structural_tag(
     token_markers : bool
         Whether to match the control markers (``<tool_call>``, ``</think>``, ...) as their
         dedicated tokens instead of as strings, for output parsers that recognise the markers by
-        token ID. Supported for ``"glm_4_7"``, ``"qwen_3"``,
+        token ID. Supported for ``"glm_4_7"``, ``"inkling_2"``, ``"muse"``, ``"qwen_3"``,
         ``"qwen_3_5"`` and ``"qwen_3_coder"``. Default: ``False``.
 
     Notes
@@ -2042,35 +2044,34 @@ def get_harmony_structural_tag(
 
     call_tags = [tag for tag in tags if tag.end == CALL_END]
     message_tags = [tag for tag in tags if tag.end != CALL_END]
-    if parallel_tool_calls or not call_tags:
+    if tool_choice == "auto" and (parallel_tool_calls or not call_tags):
         tags_with_separator = TagsWithSeparatorFormat(tags=tags, separator=TAG_SEPARATOR)
         return StructuralTag(format=tags_with_separator)
 
     # Harmony carries tool calls, analysis and final messages in one message stream, so
     # capping the stream at a single message would also forbid an ordinary reasoning or
-    # final message. Cap the tool-call messages alone: any number of other messages, then
-    # at most one tool call, which ends the turn.
-    one_call = TagsWithSeparatorFormat(
-        tags=call_tags, separator=TAG_SEPARATOR, at_least_one=True, stop_after_first=True
+    # final message. Cap the tool-call messages alone: other messages first, then the
+    # calls, which end the turn. "required" and forced need a call; a forced tool, or
+    # parallel_tool_calls=False, allows exactly one.
+    calls = TagsWithSeparatorFormat(
+        tags=call_tags,
+        separator=TAG_SEPARATOR,
+        at_least_one=True,
+        stop_after_first=not parallel_tool_calls or tool_choice == "forced",
     )
     if not message_tags:
-        return StructuralTag(format=OptionalFormat(content=one_call))
-    messages_then_call = SequenceFormat(
+        return StructuralTag(format=calls)
+    messages_then_calls = SequenceFormat(
         elements=[
             TagsWithSeparatorFormat(tags=message_tags, separator=TAG_SEPARATOR, at_least_one=True),
             ConstStringFormat(value=TAG_SEPARATOR),
-            one_call,
+            calls,
         ]
     )
-    return StructuralTag(
-        format=OrFormat(
-            elements=[
-                TagsWithSeparatorFormat(tags=message_tags, separator=TAG_SEPARATOR),
-                one_call,
-                messages_then_call,
-            ]
-        )
-    )
+    elements = [calls, messages_then_calls]
+    if tool_choice == "auto":
+        elements.insert(0, TagsWithSeparatorFormat(tags=message_tags, separator=TAG_SEPARATOR))
+    return StructuralTag(format=OrFormat(elements=elements))
 
 
 @register_model_structural_tag("deepseek_v3_2")
@@ -2693,7 +2694,12 @@ def get_gemma_4_structural_tag(
       resolved tool.
 
     Tool-call arguments use :class:`JSONSchemaFormat` with ``style="gemma"``:
-    keys are unquoted and strings are delimited by the ``<|"|>`` token. With
+    keys are unquoted and strings are delimited by the ``<|"|>`` token. As in
+    the chat template, which renders arguments with ``dictsort``, keys at every
+    nesting level are sorted case-insensitively instead of following the schema
+    order. Extra keys that ``additionalProperties`` or ``patternProperties``
+    allow must follow the declared keys; set ``any_order`` to accept them in
+    sorted order too. With
     ``exclude_special_tokens=True``, argument strings and property names exclude
     ``<|tool_call>``, ``<tool_call|>``, ``<|channel>`` and ``<channel|>`` (see
     :class:`JSONSchemaFormat` for the exact rules).
@@ -3262,6 +3268,588 @@ def get_exaone_structural_tag(
         reasoning_exclude_tokens=[] if reasoning == "enabled" else THINK_EXCLUDE_TOKENS,
         reasoning_suffix=THINK_SUFFIX,
     )
+    return _assemble_structural_tag(prefix_tag, suffix_tag)
+
+
+_MUSE_MARKER_TOKENS = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+
+
+def _muse_escape_header(text: str) -> str:
+    """The Muse chat template's ``esc_header``, used for the ``to=`` recipient."""
+    for old, new in (
+        ("<|", "< |"),
+        ("<image>", "< image>"),
+        ("<video>", "< video>"),
+        ("<audio>", "< audio>"),
+        ("\r", " "),
+        ("\n", " "),
+    ):
+        text = text.replace(old, new)
+    return text
+
+
+def _muse_escape_attr(text: str) -> str:
+    """The Muse chat template's ``esc_attr``, used for the ``<atem:invoke name="...">`` value.
+
+    Parameter names are escaped the same way by the ``muse_xml`` JSON-schema style.
+    """
+    text = _muse_escape_header(text)
+    for old, new in (("&", "&amp;"), ('"', "&quot;"), ("'", "&#39;"), ("<", "&lt;"), (">", "&gt;")):
+        text = text.replace(old, new)
+    return text
+
+
+@register_model_structural_tag("muse", marker_tokens=_MUSE_MARKER_TOKENS)
+def get_muse_structural_tag(
+    tools: Optional[List[FunctionToolParam]] = None,
+    builtin_tools: Optional[List[BuiltinToolParam]] = None,
+    tool_choice: Literal["auto", "required", "forced"] = "auto",
+    reasoning: Literal["enabled", "disabled", "auto"] = "enabled",
+    any_order: bool = False,
+    exclude_special_tokens: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
+    parallel_tool_calls: bool = True,
+    **kwargs: Any,
+) -> StructuralTag:
+    """Get Muse (ATEM) style structural tag format.
+
+    Corresponding model key: ``"muse"``.
+
+    Reference: https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B/blob/main/chat_template.jinja
+
+    A Muse turn is a sequence of messages, each addressed to a recipient. The
+    generation prompt ends at ``<|start|>assistant``, so the first message
+    starts at its recipient::
+
+         to=self<|message|>REASONING<|eom|>
+        <|start|>assistant to=NAME<|message|><atem:function_calls>
+        <atem:invoke name="NAME">
+        <atem:parameter name="KEY">VALUE</atem:parameter>
+        </atem:invoke>
+        </atem:function_calls><|eom|>
+        <|start|>assistant to=user<|message|>FINAL ANSWER
+
+    (shown one message per line; there is no newline between messages). A
+    message addressed to ``self`` is reasoning, one addressed to ``commentary``
+    is a user-visible update, one addressed to ``user`` is the final answer, and
+    one addressed to a tool name calls that tool. Each tool call is its own
+    message; reasoning and commentary messages may come before and between
+    tool calls. ``<|eom|>`` closes a message that is followed by another one. The
+    last message of the turn is closed by ``<|eot|>``, which is a stop token and
+    therefore not part of the structural tag.
+
+    String arguments are raw text; other values are JSON. Arguments are
+    constrained by :class:`JSONSchemaFormat` with ``style="muse_xml"``. As in
+    the template, the invoked function name and the parameter names are
+    XML-attribute escaped (``&`` becomes ``&amp;`` and so on) while the
+    recipient after ``to=`` is not, and the control markers cannot appear in
+    argument values when ``exclude_special_tokens`` is set.
+
+    ``reasoning="enabled"`` requires the turn to start with a ``to=self``
+    message, ``"auto"`` makes reasoning messages optional, and ``"disabled"``
+    forbids them.
+
+    Parameters are normalized by :func:`get_model_structural_tag` before this
+    function is called:
+
+    - ``tools``: a list of function tools. Each tool should have a ``function``
+      object containing ``name`` and ``parameters`` fields.
+    - ``reasoning``: selects ``"enabled"``, ``"disabled"``, or adaptive
+      ``"auto"`` reasoning.
+
+    Supported models:
+
+    - Muse Spark Open
+
+    Returns
+    -------
+    StructuralTag
+        A structural tag for Muse function calling format.
+    """
+    if builtin_tools:
+        raise ValueError("Muse does not support builtin tools.")
+
+    MESSAGE = "<|message|>"
+    END_OF_MESSAGE = "<|eom|>"
+    NEXT_MESSAGE = "<|start|>assistant"
+    text_excludes = _text_excludes(exclude_special_tokens, _MUSE_MARKER_TOKENS)
+
+    def _text_message(recipient: str) -> Format:
+        """A free-text message that is followed by another message."""
+        return SequenceFormat(
+            elements=[
+                ConstStringFormat(value=f" to={recipient}"),
+                TagFormat(
+                    begin=MESSAGE, content=AnyTextFormat(excludes=text_excludes), end=END_OF_MESSAGE
+                ),
+                ConstStringFormat(value=NEXT_MESSAGE),
+            ]
+        )
+
+    def _call_message(tool: FunctionToolParam) -> Format:
+        name = tool.function.name
+        return SequenceFormat(
+            elements=[
+                ConstStringFormat(
+                    value=(
+                        f" to={_muse_escape_header(name)}{MESSAGE}<atem:function_calls>\n"
+                        f'<atem:invoke name="{_muse_escape_attr(name)}">\n'
+                    )
+                ),
+                JSONSchemaFormat(
+                    json_schema=_get_function_parameters(tool.function),
+                    style="muse_xml",
+                    any_order=any_order,
+                    # The template escapes "<|" in argument values, so no marker appears in them.
+                    excludes=text_excludes,
+                    max_whitespace_cnt=max_whitespace_cnt,
+                ),
+                ConstStringFormat(value="</atem:invoke>\n</atem:function_calls>"),
+            ]
+        )
+
+    def _one_of(formats: List[Format]) -> Format:
+        return formats[0] if len(formats) == 1 else OrFormat(elements=formats)
+
+    # Messages that may come before the tool calls or the final answer.
+    leading: List[Format] = [_text_message("commentary")]
+    if reasoning != "disabled":
+        leading.insert(0, _text_message("self"))
+    interleaved = StarFormat(content=_one_of(leading))
+
+    tools = tools or []
+    if tool_choice == "forced":
+        if not tools:
+            raise ValueError("Forced tool choice must resolve to exactly one tool.")
+        calls: Optional[Format] = _call_message(tools[0])
+    elif tool_choice in ("auto", "required"):
+        if tool_choice == "required" and not tools:
+            raise ValueError("Required tool choice needs at least one function tool.")
+        calls = None
+        if tools:
+            calls = _one_of([_call_message(tool) for tool in tools])
+            if parallel_tool_calls:
+                # Reasoning and commentary messages may also come between two calls.
+                calls = SequenceFormat(
+                    elements=[
+                        calls,
+                        StarFormat(
+                            content=SequenceFormat(
+                                elements=[
+                                    ConstStringFormat(value=END_OF_MESSAGE + NEXT_MESSAGE),
+                                    interleaved,
+                                    calls,
+                                ]
+                            )
+                        ),
+                    ]
+                )
+    else:
+        raise ValueError(f"Unsupported tool choice: {tool_choice}")
+
+    final_answer = SequenceFormat(
+        elements=[
+            ConstStringFormat(value=f" to=user{MESSAGE}"),
+            AnyTextFormat(excludes=text_excludes),
+        ]
+    )
+    if tool_choice == "auto":
+        last_messages = final_answer if calls is None else OrFormat(elements=[calls, final_answer])
+    else:
+        assert calls is not None
+        last_messages = calls
+
+    elements: List[Format] = [interleaved, last_messages]
+    if reasoning == "enabled":
+        elements.insert(0, _text_message("self"))
+    return StructuralTag(format=SequenceFormat(elements=elements))
+
+
+_INKLING_2_MARKER_TOKENS = [
+    "<|message_model|>",
+    "<|message_user|>",
+    "<|message_system|>",
+    "<|message_tool|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|content_image|>",
+    "<|content_xml|>",
+    "<|content_tool_error|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_invoke_tool_text|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+    "<|begin_of_text|>",
+    "<|endoftext|>",
+]
+
+
+_SCHEMA_ANNOTATIONS = {"$defs", "definitions", "$schema", "$id", "$comment", "title", "description"}
+
+_INKLING_2_SCHEMA_ANNOTATIONS = _SCHEMA_ANNOTATIONS | {
+    "default",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+}
+
+
+def _inkling_2_arguments_schema(
+    parameters: Union[Dict[str, Any], bool]
+) -> Union[Dict[str, Any], bool]:
+    """Match the chat template, which renders ``args`` as an object with sorted top-level keys.
+
+    Only the top-level object is changed: follow ``$ref`` and recursively traverse
+    ``anyOf``/``oneOf``/``allOf`` to sort their object ``properties``, ``const`` and ``enum``
+    values. Nested property schemas, including the ``$defs`` they refer to, keep their order.
+    """
+    if parameters is True or parameters == {}:
+        return {"type": "object"}
+    if not isinstance(parameters, dict):
+        return parameters
+    if not (parameters.keys() - _INKLING_2_SCHEMA_ANNOTATIONS):
+        return {**parameters, "type": "object", "additionalProperties": True}
+    # Keep normalized root targets separate from the original definitions used
+    # by nested values. Shared references must stay shared after serialization.
+    name = "__inkling_sorted"
+    while name in parameters.get("$defs", {}):
+        name += "_"
+    sorted_prefix = "#/$defs/" + name + "/$defs/"
+    definitions: Dict[str, Any] = {}
+    normalized = _inkling_2_normalize_arguments_schema(
+        parameters, parameters, frozenset(), {}, definitions, sorted_prefix
+    )
+    if definitions:
+        normalized = {
+            **normalized,
+            "$defs": {**normalized.get("$defs", {}), name: {"$defs": definitions}},
+        }
+    sorted_refs = {sorted_prefix + key for key in definitions}
+    if normalized is parameters:
+        return normalized
+
+    needs_original = False
+
+    def check_target(ref: str) -> str:
+        nonlocal needs_original
+        target = _resolve_json_pointer(parameters, ref)
+        if target is not None and target is not _resolve_json_pointer(normalized, ref):
+            needs_original = True
+        return ref
+
+    _inkling_2_map_schema_refs(normalized, check_target)
+    if not needs_original:
+        return normalized
+
+    # A nested reference to the root (or a changed combinator) must still see
+    # the original property order. Keep its entire reference graph together.
+    definitions = normalized.get("$defs", {})
+    name = "__inkling_original"
+    while name in definitions:
+        name += "_"
+    prefix = "#/$defs/" + name
+
+    def rebase(ref: str) -> str:
+        # Match the converter's supported document-local JSON Pointers. Leave
+        # external references and anchors unchanged rather than reinterpret them.
+        if ref not in sorted_refs and (ref == "#" or ref.startswith("#/")):
+            return prefix + ref[1:]
+        return ref
+
+    result = _inkling_2_map_schema_refs(normalized, rebase)
+    result["$defs"] = {
+        **result.get("$defs", {}),
+        name: _inkling_2_map_schema_refs(parameters, rebase),
+    }
+    return result
+
+
+def _inkling_2_map_schema_refs(schema: Any, transform: Callable[[str], str]) -> Any:
+    """Copy schema positions while leaving annotation and instance data untouched."""
+    if not isinstance(schema, dict):
+        return schema
+    result = dict(schema)
+    if isinstance(schema.get("$ref"), str):
+        result["$ref"] = transform(schema["$ref"])
+    for key in (
+        "$defs",
+        "definitions",
+        "properties",
+        "patternProperties",
+        "dependentSchemas",
+        "dependencies",
+    ):
+        if isinstance(schema.get(key), dict):
+            result[key] = {
+                name: _inkling_2_map_schema_refs(child, transform)
+                for name, child in schema[key].items()
+            }
+    for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        if isinstance(schema.get(key), list):
+            result[key] = [_inkling_2_map_schema_refs(child, transform) for child in schema[key]]
+    for key in (
+        "items",
+        "additionalItems",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+    ):
+        if key in schema:
+            child = schema[key]
+            result[key] = (
+                [_inkling_2_map_schema_refs(item, transform) for item in child]
+                if isinstance(child, list)
+                else _inkling_2_map_schema_refs(child, transform)
+            )
+    return result
+
+
+def _inkling_2_normalize_arguments_schema(
+    schema: Any,
+    root: Dict[str, Any],
+    active_refs: FrozenSet[int],
+    normalized_refs: Dict[int, Optional[str]],
+    definitions: Dict[str, Any],
+    prefix: str,
+) -> Any:
+    # References and combinators describe the same argument object. Property schemas
+    # describe nested values and deliberately are not traversed.
+    if not isinstance(schema, dict):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        # Redirect to a sorted copy instead of inlining the target, so sibling
+        # validation keywords remain intact and need not block normalization.
+        target = _resolve_json_pointer(root, ref)
+        if not isinstance(target, dict) or id(target) in active_refs:
+            return schema
+        # Different JSON Pointer spellings can resolve to the same definition.
+        target_id = id(target)
+        if target_id not in normalized_refs:
+            normalized = _inkling_2_normalize_arguments_schema(
+                target, root, active_refs | {target_id}, normalized_refs, definitions, prefix
+            )
+            if normalized is target:
+                normalized_refs[target_id] = None
+            else:
+                name = str(len(definitions))
+                definitions[name] = {
+                    key: value
+                    for key, value in normalized.items()
+                    if key not in ("$defs", "definitions")
+                }
+                normalized_refs[target_id] = prefix + name
+        normalized_ref = normalized_refs[target_id]
+        return {**schema, "$ref": normalized_ref} if normalized_ref is not None else schema
+
+    result = dict(schema)
+    changed = False
+    # Sort only this object's keys; nested values and property schemas stay intact.
+    for key in ("properties", "const"):
+        if isinstance(schema.get(key), dict):
+            result[key] = dict(sorted(schema[key].items()))
+            changed = True
+    if isinstance(schema.get("enum"), list) and any(
+        isinstance(value, dict) for value in schema["enum"]
+    ):
+        result["enum"] = [
+            dict(sorted(value.items())) if isinstance(value, dict) else value
+            for value in schema["enum"]
+        ]
+        changed = True
+    for key in ("anyOf", "oneOf", "allOf"):
+        members = schema.get(key)
+        if isinstance(members, list):
+            normalized = [
+                _inkling_2_normalize_arguments_schema(
+                    member, root, active_refs, normalized_refs, definitions, prefix
+                )
+                for member in members
+            ]
+            if any(new is not old for new, old in zip(normalized, members)):
+                result[key] = normalized
+                changed = True
+    return result if changed else schema
+
+
+def _resolve_json_pointer(root: Dict[str, Any], ref: str) -> Any:
+    """Resolve a local ``$ref`` the way the JSON schema converter does."""
+    if not ref.startswith("#"):
+        return None
+    pointer = unquote(ref[1:])
+    if not pointer:
+        return root
+    if not pointer.startswith("/"):
+        return None
+    node: Any = root
+    for part in pointer[1:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+@register_model_structural_tag("inkling_2", marker_tokens=_INKLING_2_MARKER_TOKENS)
+def get_inkling_2_structural_tag(
+    tools: Optional[List[FunctionToolParam]] = None,
+    builtin_tools: Optional[List[BuiltinToolParam]] = None,
+    tool_choice: Literal["auto", "required", "forced"] = "auto",
+    reasoning: Literal["enabled", "disabled", "auto"] = "enabled",
+    any_order: bool = False,
+    exclude_special_tokens: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
+    parallel_tool_calls: bool = True,
+    **kwargs: Any,
+) -> StructuralTag:
+    """Get Inkling 2 style structural tag format.
+
+    Corresponding model key: ``"inkling_2"``.
+
+    Reference: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja
+
+    An Inkling 2 turn is a sequence of blocks. The chat template renders no
+    generation prompt, so the model opens every block itself::
+
+        <|message_model|><|content_thinking|>REASONING<|end_message|>
+        <|message_model|><|content_text|>ANSWER<|end_message|>
+        <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+
+    (shown one block per line; there is no newline between blocks). The
+    thinking block comes first, then zero or more text blocks, then one block per
+    tool call. With automatic tool choice, a thinking block alone can complete
+    the turn. An entirely empty turn is not accepted.
+    ``<|content_model_end_sampling|>`` ends the turn; it is the stop token and
+    therefore not part of the structural tag.
+
+    Arguments are a JSON object. As in the template, its top-level keys are
+    sorted by code point, also through a root ``$ref`` or ``anyOf``/``oneOf``/
+    ``allOf``, while nested keys keep the schema's order. Extra keys that
+    ``additionalProperties`` or ``patternProperties`` allow must follow the
+    declared keys; set ``any_order`` to accept them in sorted order too. With
+    ``exclude_special_tokens``, the Inkling 2 special tokens cannot appear in
+    the thinking text, the answer text or argument strings.
+
+    ``reasoning="enabled"`` requires the thinking block, ``"auto"`` makes it
+    optional, and ``"disabled"`` forbids it. The model may open the thinking
+    block even with ``reasoning_effort="none"``, so ``"disabled"`` can force it
+    away from its usual output.
+
+    Parameters are normalized by :func:`get_model_structural_tag` before this
+    function is called:
+
+    - ``tools``: a list of function tools. Each tool should have a ``function``
+      object containing ``name`` and ``parameters`` fields.
+    - ``reasoning``: selects ``"enabled"``, ``"disabled"``, or optional
+      ``"auto"`` reasoning.
+
+    Supported models:
+
+    - Inkling-2-Mini
+    - Inkling-2-Small
+
+    Returns
+    -------
+    StructuralTag
+        A structural tag for Inkling 2 reasoning and function calling.
+    """
+    if builtin_tools:
+        raise ValueError("Inkling 2 does not support builtin tools.")
+
+    MESSAGE = "<|message_model|>"
+    END_OF_MESSAGE = "<|end_message|>"
+    text_excludes = _text_excludes(exclude_special_tokens, _INKLING_2_MARKER_TOKENS)
+
+    def _call_block(tool: FunctionToolParam) -> TagFormat:
+        name = tool.function.name
+        return TagFormat(
+            begin=(
+                f"{MESSAGE}{name}<|content_invoke_tool_json|>"
+                f'{{"name":{json.dumps(name, ensure_ascii=False)},"args":'
+            ),
+            content=JSONSchemaFormat(
+                json_schema=_inkling_2_arguments_schema(_get_function_parameters(tool.function)),
+                any_order=any_order,
+                excludes=text_excludes,
+                max_whitespace_cnt=max_whitespace_cnt,
+            ),
+            end="}" + END_OF_MESSAGE,
+        )
+
+    tools = tools or []
+    call_blocks: Optional[List[TagFormat]] = None
+
+    def _calls(at_least_one: bool) -> TagsWithSeparatorFormat:
+        nonlocal call_blocks
+        if call_blocks is None:
+            call_blocks = [_call_block(tool) for tool in tools]
+        return TagsWithSeparatorFormat(
+            tags=call_blocks,
+            separator="",
+            at_least_one=at_least_one,
+            stop_after_first=not parallel_tool_calls,
+        )
+
+    text_block = TagFormat(
+        begin=MESSAGE + "<|content_text|>",
+        content=AnyTextFormat(excludes=text_excludes),
+        end=END_OF_MESSAGE,
+    )
+    suffix_tag: Format
+    if tool_choice == "forced":
+        if not tools:
+            raise ValueError("Forced tool choice must resolve to exactly one tool.")
+        suffix_tag = SequenceFormat(
+            elements=[StarFormat(content=text_block), _call_block(tools[0])]
+        )
+    elif tool_choice == "required":
+        if not tools:
+            raise ValueError("Required tool choice needs at least one function tool.")
+        suffix_tag = SequenceFormat(
+            elements=[StarFormat(content=text_block), _calls(at_least_one=True)]
+        )
+    elif tool_choice == "auto":
+        if tools:
+            # The answer, optionally followed by tool calls, or tool calls alone.
+            suffix_tag = OrFormat(
+                elements=[
+                    SequenceFormat(
+                        elements=[PlusFormat(content=text_block), _calls(at_least_one=False)]
+                    ),
+                    _calls(at_least_one=True),
+                ]
+            )
+        else:
+            suffix_tag = PlusFormat(content=text_block)
+    else:
+        raise ValueError(f"Unsupported tool choice: {tool_choice}")
+
+    prefix_tag = _build_reasoning_prefix(
+        reasoning_mode=reasoning,
+        think_tag_begin=MESSAGE + "<|content_thinking|>",
+        think_tag_end=END_OF_MESSAGE,
+        exclude_special_tokens=exclude_special_tokens,
+        reasoning_exclude_tokens=_INKLING_2_MARKER_TOKENS,
+        prompt_end_with_think=False,
+    )
+    if tool_choice == "auto" and prefix_tag is not None:
+        # A completed thinking block can end an automatic turn, but an absent
+        # optional thinking block must still be followed by text or a tool call.
+        thinking = prefix_tag.content if isinstance(prefix_tag, OptionalFormat) else prefix_tag
+        thinking_turn = SequenceFormat(elements=[thinking, OptionalFormat(content=suffix_tag)])
+        if reasoning == "auto":
+            return StructuralTag(format=OrFormat(elements=[thinking_turn, suffix_tag]))
+        return StructuralTag(format=thinking_turn)
     return _assemble_structural_tag(prefix_tag, suffix_tag)
 
 

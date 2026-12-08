@@ -10,6 +10,8 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -1028,6 +1030,127 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
   }
 }
 
+const AdaptiveTokenMask& CompiledGrammar::Impl::GetAdaptiveTokenMask(const ParserState& state) {
+  if (!enable_dynamic_compilation) {
+    auto iterator = adaptive_token_mask_cache.find(state);
+    XGRAMMAR_CHECK(iterator != adaptive_token_mask_cache.end())
+        << "The token mask cache is incomplete while dynamic compilation is disabled: " << state;
+    return iterator->second;
+  }
+  std::unique_lock<std::mutex> lock(adaptive_token_mask_cache_mutex);
+  auto iterator = adaptive_token_mask_cache.find(state);
+  if (iterator != adaptive_token_mask_cache.end()) {
+    return iterator->second;
+  }
+  return GetAdaptiveTokenMaskOnCacheMiss(state, std::move(lock));
+}
+
+// LTO otherwise inlines the construction and wait paths into the lookup, making every warm
+// hit pay their register-save and stack-frame costs even though it returns before construction.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+const AdaptiveTokenMask&
+CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
+    const ParserState& state, std::unique_lock<std::mutex> lock
+) {
+  std::shared_ptr<PendingMask> pending;
+  {
+    auto active = pending_masks.find(state);
+    if (active != pending_masks.end()) {
+      pending = active->second;
+#if XGRAMMAR_BUILD_CXX_TESTS
+      if (mask_build_test_hook) {
+        mask_build_test_hook(state, false);
+      }
+#endif
+      pending->ready.wait(lock, [&] { return pending->done; });
+      if (pending->error) {
+        std::rethrow_exception(pending->error);
+      }
+      return *pending->result;
+    }
+    pending = std::make_shared<PendingMask>();
+    pending_masks.emplace(state, pending);
+  }
+  lock.unlock();
+  // Everything after publishing the pending record can fail, including cache insertion.
+  try {
+#if XGRAMMAR_BUILD_CXX_TESTS
+    if (mask_build_test_hook) {
+      mask_build_test_hook(state, true);
+    }
+#endif
+    std::optional<RuleLevelCache> retained_rule_level_cache;
+    if (rule_level_cache != nullptr) {
+      retained_rule_level_cache = *rule_level_cache;
+    }
+    auto cache_state = ParserState(
+        state.rule_id,
+        state.sequence_id,
+        state.element_id,
+        ParserState::kNoPrevInputPos,
+        -1,
+        state.sub_element_id
+    );
+    auto generated_mask = GrammarMatcherForTokenMaskCache(
+                              grammar,
+                              cache_state,
+                              tag_dispatch_rule_id_to_second_slicing_bitset,
+                              tokenizer_info,
+                              retained_rule_level_cache
+    )
+                              .GetAdaptiveTokenMask(state.rule_id == grammar->GetRootRuleId());
+    // Apply the same repetition classification as eager compilation before publishing the mask.
+    // Work on a private entry: masks already used by other matchers must remain immutable.
+    decltype(adaptive_token_mask_cache) generated_cache;
+    generated_cache.try_emplace(cache_state, std::move(generated_mask));
+    PopulateRepeatInteriorBitsets(grammar, tokenizer_info, &generated_cache);
+    {
+      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex);
+      pending->result = &adaptive_token_mask_cache
+                             .try_emplace(cache_state, std::move(generated_cache.begin()->second))
+                             .first->second;
+      pending->done = true;
+      pending_masks.erase(state);
+    }
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex);
+      pending->error = std::current_exception();
+      pending->done = true;
+      pending_masks.erase(state);
+    }
+    pending->ready.notify_all();
+    throw;
+  }
+  pending->ready.notify_all();
+  return *pending->result;
+}
+
+void CompiledGrammar::Impl::MaterializeAdaptiveTokenMaskCache() {
+  if (tokenizer_info.GetVocabSize() == 0) {
+    return;
+  }
+  for (int32_t rule_id = 0; rule_id < static_cast<int32_t>(grammar->NumRules()); ++rule_id) {
+    auto rule = grammar->GetRule(rule_id);
+    const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
+    XGRAMMAR_DCHECK(rule_fsm.has_value());
+    auto state = ParserState(rule_id, rule.body_expr_id, 0, ParserState::kNoPrevInputPos);
+    std::unordered_set<int> reachable_states;
+    rule_fsm->GetFsm().GetReachableStates(&reachable_states);
+    for (int element_id : reachable_states) {
+      if (!rule_fsm->GetFsm().IsScanableState(element_id)) {
+        continue;
+      }
+      state.element_id = element_id;
+      GetAdaptiveTokenMask(state);
+    }
+  }
+}
+
 /******************* GrammarCompilerNoCache *******************/
 
 /*!
@@ -1038,11 +1161,13 @@ class GrammarCompilerSub {
   GrammarCompilerSub(
       const TokenizerInfo& tokenizer_info,
       int max_threads,
-      std::optional<RuleLevelCache> rule_level_cache
+      std::optional<RuleLevelCache> rule_level_cache,
+      bool enable_dynamic_compilation
   )
       : tokenizer_info_(tokenizer_info),
         max_threads_(max_threads),
-        rule_level_cache_(rule_level_cache) {}
+        rule_level_cache_(rule_level_cache),
+        enable_dynamic_compilation_(enable_dynamic_compilation) {}
 
   CompiledGrammar CompileBuiltinJSONGrammar();
 
@@ -1088,6 +1213,9 @@ class GrammarCompilerSub {
 
   /*! \brief The manager of the rule level cache.*/
   std::optional<RuleLevelCache> rule_level_cache_;
+
+  /*! \brief Whether masks are generated on first use. */
+  const bool enable_dynamic_compilation_;
 };
 
 /*!
@@ -1117,6 +1245,11 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   auto compiled_grammar_impl = std::make_shared<CompiledGrammar::Impl>();
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
   compiled_grammar_impl->tokenizer_info = tokenizer_info_;
+  compiled_grammar_impl->enable_dynamic_compilation = enable_dynamic_compilation_;
+  if (enable_dynamic_compilation_ && rule_level_cache_.has_value()) {
+    compiled_grammar_impl->rule_level_cache =
+        std::make_shared<RuleLevelCache>(rule_level_cache_.value());
+  }
   CheckTokenIdsInVocab(compiled_grammar_impl->grammar, tokenizer_info_.GetVocabSize());
   if (tokenizer_info_.GetVocabSize() == 0) {
     return CompiledGrammar(compiled_grammar_impl);
@@ -1128,6 +1261,12 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   if (rule_level_cache_.has_value()) {
     GrammarFSMHasher().Apply(&compiled_grammar_impl->grammar);
   }
+  if (enable_dynamic_compilation_) {
+    compiled_grammar_impl->tag_dispatch_rule_id_to_second_slicing_bitset =
+        std::move(tag_dispatch_rule_id_to_second_slicing_bitset);
+    return CompiledGrammar(compiled_grammar_impl);
+  }
+
   // Step 3. Compute the adaptive token mask cache
   // The token mask cache is computed for these positions in the grammar:
   // 1. All character class or character class star (with last_utf8_bytes=0, 1, 2, 3)
@@ -1263,6 +1402,7 @@ void GrammarCompilerSub::TagDispatchOptimization(
 ) {
   using GrammarExprType = Grammar::Impl::GrammarExprType;
   tag_dispatch_rule_id_to_second_slicing_bitset->clear();
+  std::map<std::vector<std::string>, int32_t> first_rule_by_excludes;
 
   // Optimization for TagDispatch: Precompute the definitely accepted tokens.
   for (int i = 0; i < compiled_grammar_impl->grammar->NumRules(); i++) {
@@ -1274,6 +1414,16 @@ void GrammarCompilerSub::TagDispatchOptimization(
     XGRAMMAR_DCHECK(rule_body.type == GrammarExprType::kTagDispatch);
     Grammar::Impl::TagDispatch tag_dispatch =
         compiled_grammar_impl->GetGrammar()->GetTagDispatch(rule.body_expr_id);
+    // Without triggers this slice depends only on the excluded strings and the fixed vocabulary.
+    if (tag_dispatch.tag_rule_pairs.empty()) {
+      auto [first, inserted] = first_rule_by_excludes.try_emplace(tag_dispatch.excludes, i);
+      if (!inserted) {
+        tag_dispatch_rule_id_to_second_slicing_bitset->emplace(
+            i, tag_dispatch_rule_id_to_second_slicing_bitset->at(first->second)
+        );
+        continue;
+      }
+    }
     const auto& sorted_decoded_vocab = tokenizer_info_.GetSortedDecodedVocab();
     DynamicBitset definite_accepted_tokens_since_second_char(sorted_decoded_vocab.size());
     for (int j = 0; j < static_cast<int32_t>(sorted_decoded_vocab.size()); j++) {
@@ -1451,9 +1601,10 @@ class GrammarCompiler::Impl {
       const TokenizerInfo& tokenizer_info,
       int max_threads,
       bool cache_enabled,
-      int64_t max_memory_bytes
+      int64_t max_memory_bytes,
+      bool enable_dynamic_compilation
   )
-      : cache_enabled_(cache_enabled),
+      : cache_enabled_(cache_enabled && (!enable_dynamic_compilation || max_memory_bytes == -1)),
         rule_level_cache_(
             cache_enabled
                 ? std::optional<RuleLevelCache>(
@@ -1463,7 +1614,9 @@ class GrammarCompiler::Impl {
                   )
                 : std::nullopt
         ),
-        no_cache_compiler_(tokenizer_info, max_threads, rule_level_cache_),
+        no_cache_compiler_(
+            tokenizer_info, max_threads, rule_level_cache_, enable_dynamic_compilation
+        ),
         grammar_level_cache_(
             max_memory_bytes == -1 ? static_cast<std::size_t>(-1)
                                    : static_cast<std::size_t>(max_memory_bytes / 3 * 2),
@@ -1697,10 +1850,12 @@ GrammarCompiler::GrammarCompiler(
     const TokenizerInfo& tokenizer_info,
     int max_threads,
     bool cache_enabled,
-    int64_t max_memory_bytes
+    int64_t max_memory_bytes,
+    bool enable_dynamic_compilation
 )
-    : pimpl_(std::make_shared<Impl>(tokenizer_info, max_threads, cache_enabled, max_memory_bytes)) {
-}
+    : pimpl_(std::make_shared<Impl>(
+          tokenizer_info, max_threads, cache_enabled, max_memory_bytes, enable_dynamic_compilation
+      )) {}
 
 CompiledGrammar GrammarCompiler::CompileJSONSchema(
     const std::string& schema,

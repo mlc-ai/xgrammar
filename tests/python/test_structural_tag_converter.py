@@ -195,12 +195,12 @@ xml_string ::= TagDispatch(
   excludes=("</parameter>")
 )
 xml_any ::= ((xml_string) | (basic_array) | (basic_object))
-xml_object ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" [ \n\r\t]* xml_any [ \n\r\t]* "</parameter>" xml_object_properties{0, -1} [ \n\r\t]*) | ([ \n\r\t]*))
+xml_object ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" xml_object_2 "</parameter>" xml_object_properties{0, -1} [ \n\r\t]*) | ([ \n\r\t]*))
 xml_variable_name ::= (([a-zA-Z_] [a-zA-Z0-9_]*))
 basic_number_digits ::= (([0-9]))
 basic_array_items ::= (([ \n\r\t]* "," [ \n\r\t]* basic_any))
 basic_object_properties ::= (([ \n\r\t]* "," [ \n\r\t]* basic_string [ \n\r\t]* ":" [ \n\r\t]* basic_any))
-xml_object_properties ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" [ \n\r\t]* xml_any [ \n\r\t]* "</parameter>"))
+xml_object_properties ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" xml_object_properties_2 "</parameter>"))
 root_0 ::= (([ \n\r\t]* "<parameter=name" ">" xml_string "</parameter>" root_part_0 [ \n\r\t]*))
 root_prop_1 ::= (("0") | (root_prop_1_1 [1-9] [0-9]*))
 root_part_0 ::= (([ \n\r\t]* "<parameter=age" ">" [ \n\r\t]* root_prop_1 [ \n\r\t]* "</parameter>"))
@@ -210,6 +210,10 @@ basic_number_2 ::= (("0") | ([1-9] [0-9]*))
 basic_number_3 ::= ("" | ("." basic_number_digits{1, -1}))
 basic_number_4 ::= ("" | ([+\-]))
 basic_number_5 ::= ("" | ([eE] basic_number_4 basic_number_digits{1, -1}))
+xml_object_1 ::= ((basic_array) | (basic_object))
+xml_object_2 ::= ((xml_string) | ([ \n\r\t]* xml_object_1 [ \n\r\t]*))
+xml_object_properties_1 ::= ((basic_array) | (basic_object))
+xml_object_properties_2 ::= ((xml_string) | ([ \n\r\t]* xml_object_properties_1 [ \n\r\t]*))
 root_prop_1_1 ::= ("" | ("-"))
 root ::= ((root_0))
 """,
@@ -1160,6 +1164,45 @@ def test_ebnf_grammar_format(
 ):
     check_stag_with_grammar(stag_format, expected_grammar)
     check_stag_with_instance(stag_format, instance, is_accepted)
+
+
+lark_grammar_stag_grammar = [
+    (
+        {
+            "type": "grammar",
+            "grammar": 'start: "Hello!" number\nnumber: /[0-9]+/',
+            "syntax": "lark",
+        },
+        r"""root_3 ::= (("Hello!" number))
+number ::= ((root_0))
+root_0 ::= ((root_1))
+root_1 ::= (([0-9] root_1) | ([0-9]))
+root ::= ((root_3))
+""",
+    )
+]
+
+
+@pytest.mark.parametrize("stag_format, expected_grammar", lark_grammar_stag_grammar)
+@pytest.mark.parametrize("instance, is_accepted", ebnf_grammar_instance_is_accepted)
+def test_lark_grammar_format(
+    stag_format: Dict[str, Any], expected_grammar: str, instance: str, is_accepted: bool
+):
+    check_stag_with_grammar(stag_format, expected_grammar)
+    check_stag_with_instance(stag_format, instance, is_accepted)
+
+
+def test_lark_grammar_format_resolves_special_tokens_with_compiler_tokenizer():
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(["a", "<|tool|>", "b"]))
+    structural_tag = {
+        "type": "structural_tag",
+        "format": {"type": "grammar", "grammar": 'start: <|tool|> "a"', "syntax": "lark"},
+    }
+    compiled = compiler.compile_structural_tag(json.dumps(structural_tag))
+
+    matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+    assert matcher.accept_token(1) and matcher.accept_token(0) and matcher.is_terminated()
+    assert not xgr.GrammarMatcher(compiled).accept_token(0)
 
 
 regex_stag_grammar = [
@@ -3286,7 +3329,11 @@ json_format_error_test_data = [
     ),
     (
         '{"type": "structural_tag", "format": {"type": "json_schema", "json_schema": {"type": "string"}, "style": "not_string"}}',
-        'style must be "json", "qwen_xml", "minimax_xml", "minimax_m3_xml", "deepseek_xml", "glm_xml", "cohere_xml", "kimi_k3_xml", "deepseek_v4_1_xml", or "gemma"',
+        'style must be "json", "qwen_xml", "minimax_xml", "minimax_m3_xml", "deepseek_xml", "glm_xml", "cohere_xml", "kimi_k3_xml", "deepseek_v4_1_xml", "gemma", or "muse_xml"',
+    ),
+    (
+        '{"type": "structural_tag", "format": {"type": "grammar", "grammar": "start: \\"a\\"", "syntax": "regex"}}',
+        'Grammar format\'s syntax must be "ebnf" or "lark"',
     ),
     # RepeatFormat Errors - illegal min/max
     (
