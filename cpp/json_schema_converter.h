@@ -73,6 +73,11 @@ struct NullSpec {
 };
 
 struct AnySpec {
+  // Numeric keywords apply only to numbers when no type was declared. A null
+  // numeric_schema with constrain_number set means only non-numbers are allowed.
+  bool constrain_number = false;
+  SchemaSpecPtr numeric_schema;
+
   std::string ToString() const;
 };
 
@@ -509,9 +514,16 @@ class JSONSchemaConverter {
       EarleyParser* property_name_parser = nullptr
   );
 
-  /*! \brief Generate the object rule in "any order" mode: an "item" alternation over all property
-   *  keys, repeated between max(min_properties, required.size()) and max_properties times. Only the
-   *  entry count is bounded, not which keys appear.
+  /*! \brief Generate the object rule in "any order" mode.
+   *
+   *  With up to kMaxTrackedRequiredKeys required keys and no bound on the number of entries, each
+   *  required key appears exactly once, and optional and additional keys may come anywhere and
+   *  may repeat (see GetAnyOrderRuleTrackingRequired).
+   *
+   *  Otherwise (more required keys, a required key that is not a declared property,
+   *  maxProperties, or a minProperties above the number of required keys) the rule is an "item"
+   *  alternation over all property keys, repeated between max(min_properties, required.size())
+   *  and max_properties times: only the entry count is bounded, not which keys appear.
    */
   int32_t GetAnyOrderRuleForProperties(
       const std::vector<ObjectSpec::Property>& properties,
@@ -525,7 +537,28 @@ class JSONSchemaConverter {
       const std::optional<int32_t>& additional_property_override = std::nullopt
   );
 
+  /*! \brief Generate the "any order" object rule that holds each required key exactly once.
+   *
+   *  The rule follows the set of required keys still missing, with two rules per non-empty set:
+   *  2^(n+1) - 2 rules for n required keys.
+   *  \param required_items The entries (key, colon, value) of the required keys.
+   *  \param other_items The entries of the optional and additional keys.
+   */
+  int32_t GetAnyOrderRuleTrackingRequired(
+      const std::vector<int32_t>& required_items,
+      const std::vector<int32_t>& other_items,
+      const std::string& rule_name,
+      int32_t first_separator,
+      int32_t middle_separator,
+      int32_t last_separator
+  );
+
   // ==================== Protected members ====================
+
+  // The largest number of required keys that "any order" mode tracks in one object. The number of
+  // rules doubles with each key (510 rules at 8 keys), and with it what the object adds to
+  // compile time and memory.
+  static constexpr int kMaxTrackedRequiredKeys = 8;
 
   GrammarBuilder builder_;
   IndentManager indent_manager_;

@@ -5,6 +5,7 @@
  */
 #include <picojson.h>
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -139,6 +140,39 @@ bool GemmaToolCallingConverter::IsAllowedGemmaValue(const picojson::value& value
   return true;
 }
 
+bool GemmaToolCallingConverter::DictsortLess(const std::string& lhs, const std::string& rhs) {
+  // Jinja's dictsort compares str.lower() of the keys. Keys are identifiers in practice, so
+  // ASCII case folding is enough; other bytes compare as they are, which for UTF-8 matches the
+  // code point order Python uses.
+  return std::lexicographical_compare(
+      lhs.begin(),
+      lhs.end(),
+      rhs.begin(),
+      rhs.end(),
+      [](unsigned char a, unsigned char b) {
+        auto fold = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+        return fold(a) < fold(b);
+      }
+  );
+}
+
+int32_t GemmaToolCallingConverter::GenerateObject(
+    const ObjectSpec& spec, const std::string& rule_name, bool need_brace
+) {
+  // The Gemma 4 chat template renders tool-call arguments with `dictsort` at every nesting
+  // level, so the model writes the keys in that order, not in schema order. A stable sort
+  // keeps keys that compare equal in schema order, as dictsort does.
+  auto by_dictsort = [](const ObjectSpec::Property& lhs, const ObjectSpec::Property& rhs) {
+    return DictsortLess(lhs.name, rhs.name);
+  };
+  if (std::is_sorted(spec.properties.begin(), spec.properties.end(), by_dictsort)) {
+    return JSONSchemaConverter::GenerateObject(spec, rule_name, need_brace);
+  }
+  ObjectSpec sorted_spec = spec;
+  std::stable_sort(sorted_spec.properties.begin(), sorted_spec.properties.end(), by_dictsort);
+  return JSONSchemaConverter::GenerateObject(sorted_spec, rule_name, need_brace);
+}
+
 std::string GemmaToolCallingConverter::SerializeGemma(const picojson::value& value) {
   if (value.is<std::string>()) {
     // No escape sequences: the raw content sits between the delimiters.
@@ -146,9 +180,12 @@ std::string GemmaToolCallingConverter::SerializeGemma(const picojson::value& val
   }
   if (value.is<picojson::object>()) {
     const auto& object = value.get<picojson::object>();
+    // Same key order as the template's dictsort, see GenerateObject.
+    std::vector<std::string> keys = object.ordered_keys();
+    std::stable_sort(keys.begin(), keys.end(), DictsortLess);
     std::string result = "{";
     bool first = true;
-    for (const auto& key : object.ordered_keys()) {
+    for (const auto& key : keys) {
       if (!first) result += ",";
       first = false;
       result += key + ":" + SerializeGemma(object.at(key));

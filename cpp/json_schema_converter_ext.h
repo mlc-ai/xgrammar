@@ -185,6 +185,13 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   // named and dynamic parameters. Allocate them before resolving refs to handle cycles.
   std::unordered_map<std::string, int32_t> deepseek_param_ref_rules_;
 
+  // GLM-specific string bounds and value formatting, implemented in converter_ext/glm.cc.
+  int32_t GenerateGLMBoundedString(const StringSpec& spec, const std::string& rule_name);
+  int32_t FormatGLMValue(
+      const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
+  );
+  std::unordered_map<int32_t, int32_t> glm_formatted_value_rules_;
+
   JSONFormat json_format_;
   // Root parameter lists, raw parameter values, and nested JSON have distinct grammars.
   int EncodingContext() const { return std::min(nested_object_level_, 2); }
@@ -306,6 +313,10 @@ class CohereXMLToolCallingConverter : public XMLToolCallingConverter {
  * - Strings are delimited by the <|"|> token instead of double quotes and have no escape
  *   sequences: <|"|>any text<|"|>
  * - Numbers, booleans, null, arrays and objects otherwise follow JSON syntax.
+ * - Object keys appear in the order of Jinja's `dictsort`, which the Gemma 4 chat template
+ *   applies to the arguments at every nesting level: sorted case-insensitively, with ties kept
+ *   in schema order. Keys allowed only by additionalProperties or patternProperties follow the
+ *   declared ones; set any_order to accept them in sorted position too.
  */
 class GemmaToolCallingConverter : public JSONSchemaConverter {
  public:
@@ -326,6 +337,9 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
   int32_t GenerateString(const StringSpec& spec, const std::string& rule_name) override;
   int32_t GenerateConst(const ConstSpec& spec, const std::string& rule_name) override;
   int32_t GenerateEnum(const EnumSpec& spec, const std::string& rule_name) override;
+  int32_t GenerateObject(
+      const ObjectSpec& spec, const std::string& rule_name, bool need_brace = true
+  ) override;
 
   int32_t FormatPropertyKey(const std::string& key, const SchemaSpecPtr& schema) override;
   std::string GetKeyPattern() const override;
@@ -354,6 +368,8 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
   int32_t GemmaRegexBody(const std::string& regex, const std::string& rule_name);
   /*! \brief Whether no raw string or key inside the value contains an exclusion. */
   bool IsAllowedGemmaValue(const picojson::value& value) const;
+  /*! \brief Whether `lhs` sorts before `rhs` under Jinja's case-insensitive `dictsort`. */
+  static bool DictsortLess(const std::string& lhs, const std::string& rhs);
   /*! \brief Serialize a JSON value into Gemma's argument spelling. */
   static std::string SerializeGemma(const picojson::value& value);
   /*! \brief The Gemma spelling of a JSON literal as a byte string, or Unsatisfiable. */

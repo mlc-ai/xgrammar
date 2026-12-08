@@ -36,6 +36,25 @@ def check_grammar_with_instance(grammar: Grammar, instance: str, accepted: bool)
     assert _is_grammar_accept_string(grammar, instance) == accepted
 
 
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+def test_qwen_partial_object_arms_keep_enclosing_fields(keyword):
+    value = {
+        "type": "object",
+        "properties": {"flag": {"type": "boolean"}, "note": {"type": "string"}},
+        "additionalProperties": False,
+        keyword: [
+            {"properties": {"flag": {"const": b}}, "required": ["flag"]} for b in (True, False)
+        ],
+    }
+    schema = {"type": "object", "properties": {"v": value}, "required": ["v"]}
+    grammar = Grammar.from_structural_tag(
+        StructuralTag(format=JSONSchemaFormat(json_schema=schema, style="qwen_xml", any_order=True))
+    )
+    assert _is_grammar_accept_string(grammar, '<parameter=v>{"note":"ok","flag":true}</parameter>')
+    assert not _is_grammar_accept_string(grammar, '<parameter=v>{"flag":123}</parameter>')
+    assert not _is_grammar_accept_string(grammar, '<parameter=v>{"other":true}</parameter>')
+
+
 def _check_qwen_grammar(schema: dict, expected_grammar: str, instance: str, accepted: bool):
     ebnf_grammar = _json_schema_to_ebnf(schema, json_format="qwen_xml")
     check_grammar_with_expected_grammar(ebnf_grammar, expected_grammar)
@@ -4073,19 +4092,19 @@ def _check_gemma_grammar(schema: dict, instance: str, accepted: bool):
 
 
 gemma_string_schema_input_str_accepted = (
-    ('{name:<|"|>Bob<|"|>,age:100}', True),
-    ('{name:<|"|>Bob <html lang="en"> & "quotes"<|"|>,age:100}', True),
-    ('{name:<|"|>Bob<|"|>, age: 100}', True),
-    ('{name:<|"|><|"|>,age:0}', True),
-    ('{name:<|"|>line one\nline two<|"|>,age:1}', True),
+    ('{age:100,name:<|"|>Bob<|"|>}', True),
+    ('{age:100,name:<|"|>Bob <html lang="en"> & "quotes"<|"|>}', True),
+    ('{age: 100, name:<|"|>Bob<|"|>}', True),
+    ('{age:0,name:<|"|><|"|>}', True),
+    ('{age:1,name:<|"|>line one\nline two<|"|>}', True),
     # JSON-style quoting must be rejected
-    ('{name:"Bob",age:100}', False),
-    ('{"name":<|"|>Bob<|"|>,age:100}', False),
+    ('{age:100,name:"Bob"}', False),
+    ('{age:100,"name":<|"|>Bob<|"|>}', False),
     # The delimiter cannot appear inside the string content
-    ('{name:<|"|>Bo<|"|>b<|"|>,age:100}', False),
+    ('{age:100,name:<|"|>Bo<|"|>b<|"|>}', False),
     # Missing required property / unclosed brace
     ('{name:<|"|>Bob<|"|>}', False),
-    ('{name:<|"|>Bob<|"|>,age:100', False),
+    ('{age:100,name:<|"|>Bob<|"|>', False),
 )
 
 
@@ -4100,10 +4119,10 @@ def test_gemma_string_schema(input_str: str, accepted: bool):
 
 
 gemma_value_types_input_str_accepted = (
-    ("{count:42,ratio:3.14,flag:true,nothing:null}", True),
-    ("{count:-7,ratio:1e-3,flag:false,nothing:null}", True),
-    ("{count:42,ratio:3.14,flag:True,nothing:null}", False),
-    ('{count:<|"|>42<|"|>,ratio:3.14,flag:true,nothing:null}', False),
+    ("{count:42,flag:true,nothing:null,ratio:3.14}", True),
+    ("{count:-7,flag:false,nothing:null,ratio:1e-3}", True),
+    ("{count:42,flag:True,nothing:null,ratio:3.14}", False),
+    ('{count:<|"|>42<|"|>,flag:true,nothing:null,ratio:3.14}', False),
 )
 
 
@@ -4123,11 +4142,11 @@ def test_gemma_value_types(input_str: str, accepted: bool):
 
 
 gemma_nested_schema_input_str_accepted = (
-    ('{tags:[<|"|>a<|"|>,<|"|>b<|"|>],info:{city:<|"|>Seoul<|"|>}}', True),
-    ("{tags:[],info:{}}", False),  # city is required
-    ('{tags:[],info:{city:<|"|>Seoul<|"|>}}', True),
-    ('{tags:["a"],info:{city:<|"|>Seoul<|"|>}}', False),
-    ('{tags:[<|"|>a<|"|>],info:{"city":<|"|>Seoul<|"|>}}', False),
+    ('{info:{city:<|"|>Seoul<|"|>},tags:[<|"|>a<|"|>,<|"|>b<|"|>]}', True),
+    ("{info:{},tags:[]}", False),  # city is required
+    ('{info:{city:<|"|>Seoul<|"|>},tags:[]}', True),
+    ('{info:{city:<|"|>Seoul<|"|>},tags:["a"]}', False),
+    ('{info:{"city":<|"|>Seoul<|"|>},tags:[<|"|>a<|"|>]}', False),
 )
 
 
@@ -4305,8 +4324,8 @@ def test_gemma_const_nested_value():
         "properties": {"cfg": {"const": {"tags": ["a", 3, True], "name": "x"}}},
         "required": ["cfg"],
     }
-    _check_gemma_grammar(schema, '{cfg:{tags:[<|"|>a<|"|>,3,true],name:<|"|>x<|"|>}}', True)
-    _check_gemma_grammar(schema, '{cfg:{"tags":["a",3,true],"name":"x"}}', False)
+    _check_gemma_grammar(schema, '{cfg:{name:<|"|>x<|"|>,tags:[<|"|>a<|"|>,3,true]}}', True)
+    _check_gemma_grammar(schema, '{cfg:{"name":"x","tags":["a",3,true]}}', False)
 
 
 def test_gemma_const_containing_delimiter_is_unsatisfiable():
@@ -4469,6 +4488,49 @@ def test_gemma_property_names_reference_preserves_value_encoding():
     }
     _check_gemma_grammar(schema, '{bad-key:<|"|>bad-key<|"|>}', True)
     _check_gemma_grammar(schema, "{bad-key:bad-key}", False)
+
+
+gemma_dictsort_key_order_input_str_accepted = (
+    # The Gemma 4 chat template renders arguments with dictsort: case-insensitive key order
+    # at every nesting level, whatever the schema order.
+    ('{Alpha:<|"|>a<|"|>,beta:{x:1,Y:2},zeta:3}', True),
+    ('{Alpha:<|"|>a<|"|>,beta:{x:1},zeta:3}', True),
+    ('{Alpha:<|"|>a<|"|>,zeta:3}', True),
+    ('{zeta:3,Alpha:<|"|>a<|"|>,beta:{Y:2,x:1}}', False),
+    ('{Alpha:<|"|>a<|"|>,beta:{Y:2,x:1},zeta:3}', False),
+    ('{zeta:3,Alpha:<|"|>a<|"|>}', False),
+)
+
+
+@pytest.mark.parametrize("input_str, accepted", gemma_dictsort_key_order_input_str_accepted)
+def test_gemma_keys_follow_dictsort(input_str: str, accepted: bool):
+    schema = {
+        "type": "object",
+        "properties": {
+            "zeta": {"type": "integer"},
+            "beta": {
+                "type": "object",
+                "properties": {"Y": {"type": "integer"}, "x": {"type": "integer"}},
+                "required": ["x"],
+            },
+            "Alpha": {"type": "string"},
+        },
+        "required": ["zeta", "Alpha"],
+    }
+    _check_gemma_grammar(schema, input_str, accepted)
+    # Through a $ref the order is the same.
+    ref_schema = {"$defs": {"args": schema}, "$ref": "#/$defs/args"}
+    _check_gemma_grammar(ref_schema, input_str, accepted)
+
+
+def test_gemma_const_object_keys_follow_dictsort():
+    schema = {
+        "type": "object",
+        "properties": {"cfg": {"const": {"zeta": 1, "Alpha": {"b": 2, "a": 1}}}},
+        "required": ["cfg"],
+    }
+    _check_gemma_grammar(schema, "{cfg:{Alpha:{a:1,b:2},zeta:1}}", True)
+    _check_gemma_grammar(schema, "{cfg:{zeta:1,Alpha:{b:2,a:1}}}", False)
 
 
 def test_gemma_structural_tag_excludes():
