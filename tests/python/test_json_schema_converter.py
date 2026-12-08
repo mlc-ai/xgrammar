@@ -1503,6 +1503,101 @@ def test_pattern_whitespace_class(char: str, is_accepted: bool):
     check_schema_with_instance(schema, instance, is_accepted=is_accepted, any_whitespace=False)
 
 
+# A pattern decoded from JSON can hold raw control characters: a schema written as "[^\\n]" in
+# Python, or "[^\n]" in JSON text, reaches the converter as a character class holding a raw LF.
+@pytest.mark.parametrize(
+    "pattern, instance, is_accepted",
+    [
+        # raw LF / CR in a character class
+        ("^[^\n]+$", '"abc"', True),
+        ("^[^\n]+$", '"a\\nb"', False),  # escaped LF in the value violates the pattern
+        ("^[^\n]+$", '"x"y"', False),  # raw quote: invalid JSON
+        ("^[^\n]+$", '"x\x01y"', False),  # raw control character: invalid JSON
+        ("^[^\\\n]+$", '"abc"', True),  # backslash + raw LF
+        ("^[^\r\n?]{2,20}\\?$", '"abc?"', True),
+        ("^[^\r\n?]{2,20}\\?$", '"a\\rb?"', False),
+        ("^[\t\n\x0b\x0c\r ]*[^\t\n\x0b\x0c\r ].*$", '"  x"', True),
+        ("^[\t\n\x0b\x0c\r ]*[^\t\n\x0b\x0c\r ].*$", '"   "', False),
+        # raw LF together with non-ASCII characters
+        ("^[^\n\u00e0]+$", '"abc"', True),
+        ("^[^\n\u00e0]+$", '"a\u00e0c"', False),
+        ("^[^\n\u00e0]+$", '"a\\nb"', False),
+        ("^[^\n\u00e0]+$", '"x"y"', False),
+        ("^[\u00e0-\u1ef9\n]+$", '"\u1ec7\u00e0"', True),
+        ("^[\u00e0-\u1ef9\n]+$", '"abc"', False),
+        # a raw control character followed by a hex digit must not merge into a longer escape
+        ("^[\x1fA]$", '"A"', True),
+        ("^[\x1fA]$", '"\u01fa"', False),
+        ("^[\n\x1fA]+$", '"AA"', True),
+        ("^[\n\x1fA]+$", '"\u01fa"', False),
+        # raw NUL
+        ("^[^\x00\n]+$", '"abc"', True),
+        # ordinary patterns are unchanged
+        ("^[a-z]+\\d{2}$", '"ab12"', True),
+        ("^[a-z]+\\d{2}$", '"AB12"', False),
+        ("^[^\\n]+$", '"abc"', True),
+        ("^[^\\n]+$", '"x"y"', False),
+        ("^xin ch\u00e0o$", '"xin ch\u00e0o"', True),
+        ("^xin ch\u00e0o$", '"xin chao"', False),
+    ],
+)
+def test_pattern_with_raw_control_chars(pattern: str, instance: str, is_accepted: bool):
+    schema = {"type": "object", "properties": {"v": {"type": "string", "pattern": pattern}}}
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema), any_whitespace=False)
+    assert _is_grammar_accept_string(grammar, '{"v": ' + instance + "}") == is_accepted
+
+
+def test_pattern_raw_control_char_matches_escaped_form():
+    raw_grammar, escaped_grammar = (
+        xgr.Grammar.from_json_schema(json.dumps({"type": "string", "pattern": p}))
+        for p in ("^[^\n]+$", "^[^\\n]+$")
+    )
+    for text in ['"abc"', '"a\\nb"', '"x"y"', '"\x01"', '"\\u0001"', '"\u00e0"']:
+        assert _is_grammar_accept_string(raw_grammar, text) == _is_grammar_accept_string(
+            escaped_grammar, text
+        )
+
+
+# The XML tool-calling styles emit pattern-constrained strings through the CFG expansion.
+@pytest.mark.parametrize(
+    "style, begin, end",
+    [
+        ("glm_xml", "<arg_key>v</arg_key><arg_value>", "</arg_value>"),
+        ("qwen_xml", "<parameter=v>", "</parameter>"),
+    ],
+)
+@pytest.mark.parametrize(
+    "pattern, value, is_accepted",
+    [
+        ("^[^\n]{1,20}$", "hello", True),
+        ("^[^\n]{1,20}$", "a\nb", False),
+        ("^[^\n\u00e0]+$", "abc", True),
+        ("^[^\n\u00e0]+$", "a\u00e0c", False),
+        ("^[\x1fA]$", "A", True),
+        ("^[\x1fA]$", "\u01fa", False),
+        ("^[\n\x1fA]+$", "A\nA", True),
+        ("^[\n\x1fA]+$", "\u01fa", False),
+    ],
+)
+def test_xml_style_pattern_with_raw_control_chars(
+    style: str, begin: str, end: str, pattern: str, value: str, is_accepted: bool
+):
+    structural_tag = {
+        "type": "structural_tag",
+        "format": {
+            "type": "json_schema",
+            "style": style,
+            "json_schema": {
+                "type": "object",
+                "properties": {"v": {"type": "string", "pattern": pattern}},
+                "required": ["v"],
+            },
+        },
+    }
+    grammar = xgr.Grammar.from_structural_tag(json.dumps(structural_tag))
+    assert _is_grammar_accept_string(grammar, begin + value + end) == is_accepted
+
+
 def test_complex_restrictions():
     class RestrictedModel(BaseModel):
         restricted_string: str = Field(..., pattern=r"[^\"]*")

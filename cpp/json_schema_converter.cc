@@ -13,6 +13,8 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <functional>
 #include <iomanip>
 #include <limits>
@@ -2521,6 +2523,21 @@ int32_t JSONSchemaConverter::GenerateFromSpec(
 int32_t JSONSchemaConverter::RegexExpression(
     const std::string& regex, bool json_string, bool force_cfg_expansion
 ) {
+  // Returns the Regex node when the FSM regex engine supports the pattern and its language is not
+  // empty, otherwise -1.
+  auto add_fsm_regex = [&](const std::string& pattern) -> int32_t {
+    auto fsm_result = GrammarFSMBuilder::Regex(pattern, json_string);
+    if (fsm_result.IsErr()) return -1;
+    auto fsm = std::move(fsm_result).Unwrap();
+    std::unordered_set<int> reachable_states;
+    fsm.GetReachableStates(&reachable_states);
+    bool language_is_empty =
+        std::none_of(reachable_states.begin(), reachable_states.end(), [&](int state) {
+          return fsm.IsEndState(state);
+        });
+    return language_is_empty ? -1 : builder_.AddRegex(pattern, json_string);
+  };
+
   bool can_use_fsm = !force_cfg_expansion;
   if (json_string) {
     can_use_fsm =
@@ -2529,24 +2546,49 @@ int32_t JSONSchemaConverter::RegexExpression(
         });
   }
   if (can_use_fsm) {
-    auto fsm_result = GrammarFSMBuilder::Regex(regex, json_string);
-    if (fsm_result.IsOk()) {
-      auto fsm = std::move(fsm_result).Unwrap();
-      std::unordered_set<int> reachable_states;
-      fsm.GetReachableStates(&reachable_states);
-      bool language_is_empty =
-          std::none_of(reachable_states.begin(), reachable_states.end(), [&](int state) {
-            return fsm.IsEndState(state);
-          });
-      if (!language_is_empty) {
-        return builder_.AddRegex(regex, json_string);
-      }
-    }
+    int32_t regex_id = add_fsm_regex(regex);
+    if (regex_id != -1) return regex_id;
   }
 
   // Keep regex conversion independent. Only the uncommon fallback path converts its existing
   // EBNF result to a subgrammar; the JSON Schema rule graph itself is still built directly.
-  return AddSubGrammar(Grammar::FromEBNF(RegexToEBNF(regex)));
+  try {
+    return AddSubGrammar(Grammar::FromEBNF(RegexToEBNF(regex)));
+  } catch (const std::exception&) {
+    // A pattern decoded from JSON may hold raw control characters: "[^\n]" arrives as '[', '^',
+    // LF, ']', which the EBNF lexer rejects inside a character class. Retry with the control
+    // characters that have a named escape written as \uXXXX. The other control characters stay
+    // raw: the regex parsers read them as literals, while their escaped form would reach the EBNF
+    // lexer as a variable-width \x escape ("\x1f" followed by "A" reads as U+01FA).
+    std::string escaped;
+    escaped.reserve(regex.size());
+    for (unsigned char c : regex) {
+      if (!(c == 0x00 || (c >= 0x07 && c <= 0x0d) || c == 0x1b)) {
+        escaped += static_cast<char>(c);
+        continue;
+      }
+      // "\<LF>" (an identity escape of a raw LF) also means LF: drop the unpaired backslash.
+      size_t backslashes = 0;
+      while (backslashes < escaped.size() && escaped[escaped.size() - 1 - backslashes] == '\\') {
+        ++backslashes;
+      }
+      if (backslashes % 2 == 1) escaped.pop_back();
+      char buffer[7];
+      std::snprintf(buffer, sizeof(buffer), "\\u%04X", static_cast<unsigned>(c));
+      escaped += buffer;
+    }
+    if (escaped == regex) throw;
+    if (!force_cfg_expansion) {
+      // The JSON-aware FSM path also handles non-ASCII patterns here, since the CFG expansion
+      // could not build them anyway.
+      int32_t regex_id = add_fsm_regex(escaped);
+      if (regex_id != -1) return regex_id;
+      // The CFG expansion of a JSON string body matches raw characters and would accept invalid
+      // JSON, so keep reporting the original error.
+      if (json_string) throw;
+    }
+    return AddSubGrammar(Grammar::FromEBNF(RegexToEBNF(escaped)));
+  }
 }
 
 // ==================== Generate Methods ====================
