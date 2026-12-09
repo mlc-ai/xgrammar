@@ -3852,7 +3852,12 @@ int32_t JSONSchemaConverter::GenerateRef(const RefSpec& spec, const std::string&
   std::string allocated_rule_name = builder_.GetRule(allocated_rule_id).name;
   uri_to_rule_id_[cache_key] = allocated_rule_id;
   builder_.UpdateRuleBody(allocated_rule_id, GenerateFromSpec(resolved, allocated_rule_name));
-  if (!resolved->cache_key.empty()) {
+  if (!resolved->cache_key.empty() && !GetCache(resolved->cache_key).has_value()) {
+    // Only register the referenced rule if no rule is cached under this key yet.
+    // AddBasicRules() pre-populates the cache for basic shapes (e.g. {"type":"array"}
+    // -> basic_array); overwriting such an entry with the strict-mode interpretation
+    // of the referenced schema would narrow every later inline schema with the same
+    // cache key (issue #1160).
     AddCache(resolved->cache_key, allocated_rule_id);
   }
   return RuleRef(allocated_rule_id);
