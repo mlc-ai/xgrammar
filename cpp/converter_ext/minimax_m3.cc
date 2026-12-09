@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -78,8 +79,67 @@ void MiniMaxM3XMLToolCallingConverter::AddBasicRules() {
   );
   AddCache("{\"type\":\"boolean\"}", builder_.GetRuleId(kBasicBoolean));
 
-  builder_.UpdateRuleBody(kBasicNull, JSONSchemaConverter::GenerateNull(NullSpec{}, kBasicNull));
+  builder_.UpdateRuleBody(kBasicNull, NullValue());
   AddCache("{\"type\":\"null\"}", builder_.GetRuleId(kBasicNull));
+}
+
+// The MiniMax M3 chat template never writes null. It drops a property whose value is None and
+// renders a None array item as an empty element. The JSON spelling "null" is kept as well, since
+// tool parsers read it as null for a nullable type.
+int32_t MiniMaxM3XMLToolCallingConverter::NullValue() {
+  return Choice({Empty(), ByteString("null")});
+}
+
+int32_t MiniMaxM3XMLToolCallingConverter::GenerateNull(
+    const NullSpec& spec, const std::string& rule_name
+) {
+  return NullValue();
+}
+
+bool MiniMaxM3XMLToolCallingConverter::AcceptsNull(const SchemaSpecPtr& schema) {
+  if (schema == nullptr) {
+    return false;
+  }
+  return std::visit(
+      [&](const auto& spec) -> bool {
+        using T = std::decay_t<decltype(spec)>;
+        if constexpr (std::is_same_v<T, NullSpec> || std::is_same_v<T, AnySpec>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, ConstSpec>) {
+          return spec.json_value == "null";
+        } else if constexpr (std::is_same_v<T, EnumSpec>) {
+          return std::find(spec.json_values.begin(), spec.json_values.end(), "null") !=
+                 spec.json_values.end();
+        } else if constexpr (std::is_same_v<T, AnyOfSpec> || std::is_same_v<T, OneOfSpec>) {
+          return std::any_of(spec.options.begin(), spec.options.end(), [&](const auto& option) {
+            return AcceptsNull(option);
+          });
+        } else if constexpr (std::is_same_v<T, TypeArraySpec>) {
+          return std::any_of(
+              spec.type_schemas.begin(),
+              spec.type_schemas.end(),
+              [&](const auto& option) { return AcceptsNull(option); }
+          );
+        } else if constexpr (std::is_same_v<T, AllOfSpec>) {
+          return !spec.schemas.empty() &&
+                 std::all_of(spec.schemas.begin(), spec.schemas.end(), [&](const auto& part) {
+                   return AcceptsNull(part);
+                 });
+        } else if constexpr (std::is_same_v<T, RefSpec>) {
+          // Each $ref is evaluated once. Marking it false first ends a cycle back to itself.
+          auto [it, inserted] = ref_accepts_null_.emplace(spec.uri, false);
+          if (inserted) {
+            bool accepts = AcceptsNull(ResolveRefSchema(spec, "ref"));
+            ref_accepts_null_[spec.uri] = accepts;
+            return accepts;
+          }
+          return it->second;
+        } else {
+          return false;
+        }
+      },
+      schema->spec
+  );
 }
 
 int32_t MiniMaxM3XMLToolCallingConverter::GenerateString(
@@ -206,9 +266,24 @@ int32_t MiniMaxM3XMLToolCallingConverter::GenerateObject(
     const ObjectSpec& spec, const std::string& rule_name, bool dummy_need_braces
 ) {
   ValidateObject(spec);
+  // The template omits a property whose value is null, so a required property that accepts null
+  // may be absent.
+  ObjectSpec relaxed;
+  const ObjectSpec* effective = &spec;
+  for (const auto& property : spec.properties) {
+    if (spec.required.count(property.name) == 0 || !AcceptsNull(property.schema)) {
+      continue;
+    }
+    if (effective == &spec) {
+      relaxed = spec;
+      effective = &relaxed;
+    }
+    relaxed.required.erase(property.name);
+  }
   bool saved_any_whitespace = any_whitespace_;
   any_whitespace_ = false;
-  int32_t result = JSONSchemaConverter::GenerateObject(spec, rule_name, /*need_braces=*/false);
+  int32_t result =
+      JSONSchemaConverter::GenerateObject(*effective, rule_name, /*need_braces=*/false);
   any_whitespace_ = saved_any_whitespace;
   return result;
 }
@@ -227,6 +302,9 @@ int32_t MiniMaxM3XMLToolCallingConverter::GenerateLiteral(const picojson::value&
         << "A minimax_m3_xml string literal cannot contain the namespace marker";
     return ByteString(text);
   }
+  if (value.is<picojson::null>()) {
+    return NullValue();
+  }
   if (value.is<picojson::object>()) {
     const auto& object = value.get<picojson::object>();
     std::vector<int32_t> properties;
@@ -234,7 +312,11 @@ int32_t MiniMaxM3XMLToolCallingConverter::GenerateLiteral(const picojson::value&
     for (const auto& key : object.ordered_keys()) {
       int32_t value_expr = GenerateLiteral(object.at(key));
       int32_t value_rule_id = builder_.AddRuleWithHint("literal_" + key, value_expr);
-      properties.push_back(FormatElement(key, value_rule_id));
+      int32_t element = FormatElement(key, value_rule_id);
+      // The template drops a member whose value is null.
+      properties.push_back(
+          object.at(key).is<picojson::null>() ? Choice({Empty(), element}) : element
+      );
     }
     return Sequence(properties);
   }

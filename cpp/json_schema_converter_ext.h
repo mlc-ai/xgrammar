@@ -51,6 +51,7 @@ class MiniMaxM3XMLToolCallingConverter : public JSONSchemaConverter {
 
  protected:
   int32_t GenerateString(const StringSpec& spec, const std::string& rule_name) override;
+  int32_t GenerateNull(const NullSpec& spec, const std::string& rule_name) override;
   int32_t GenerateArray(const ArraySpec& spec, const std::string& rule_name) override;
   int32_t GenerateObject(
       const ObjectSpec& spec, const std::string& rule_name, bool dummy_need_braces = false
@@ -72,8 +73,15 @@ class MiniMaxM3XMLToolCallingConverter : public JSONSchemaConverter {
  private:
   int32_t FormatElement(const std::string& name, int32_t value_rule_id);
   int32_t GenerateLiteral(const picojson::value& value);
+  /*! \brief A null value: the empty element text the chat template renders, or "null". */
+  int32_t NullValue();
+  /*! \brief Whether null is a valid instance of \p schema, following $ref. */
+  bool AcceptsNull(const SchemaSpecPtr& schema);
   void ValidateObject(const ObjectSpec& spec) const;
   static void ValidateElementName(const std::string& name);
+
+  /*! \brief AcceptsNull results by $ref URI. */
+  std::unordered_map<std::string, bool> ref_accepts_null_;
 };
 
 /*!

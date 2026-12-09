@@ -3438,6 +3438,128 @@ def test_minimax_m3_self_ref_stays_recursive_xml():
     assert not _is_grammar_accept_string(grammar, nested_json)
 
 
+# OpenAI strict-mode tool schemas list every property as required and mark optional ones
+# nullable. The MiniMax M3 chat template never writes null: it drops a property whose value
+# is None and renders a None array item as an empty element.
+M3_NULLABLE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        "lang": {"type": ["string", "null"]},
+        "unit": {"enum": ["c", "f", None]},
+        "filters": {
+            "type": "object",
+            "properties": {"tag": {"type": "string"}, "since": {"type": ["integer", "null"]}},
+            "required": ["tag", "since"],
+            "additionalProperties": False,
+        },
+        "scores": {"type": "array", "items": {"anyOf": [{"type": "number"}, {"type": "null"}]}},
+        "weights": {"type": "array", "items": {"type": "number"}},
+    },
+    "required": ["query", "limit", "lang", "unit", "filters", "scores", "weights"],
+    "additionalProperties": False,
+}
+M3_NULLABLE_FILTERS = _m3_element("filters", _m3_element("tag", "news") + _m3_element("since", "3"))
+M3_NULLABLE_INSTANCE = (
+    _m3_element("query", "q")
+    + _m3_element("limit", "5")
+    + _m3_element("lang", "en")
+    + _m3_element("unit", "c")
+    + M3_NULLABLE_FILTERS
+    + _m3_element("scores", _m3_element("item", "1.5") + _m3_element("item", "2"))
+    + _m3_element("weights", _m3_element("item", "0.5"))
+)
+
+
+@pytest.mark.parametrize(
+    "instance, accepted",
+    [
+        (M3_NULLABLE_INSTANCE, True),
+        # A null property is omitted, as the template renders it.
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("limit", "5"), ""), True),
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("lang", "en"), ""), True),
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("unit", "c"), ""), True),
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("since", "3"), ""), True),
+        # A null array item is an empty element.
+        (
+            M3_NULLABLE_INSTANCE.replace(
+                _m3_element("item", "1.5") + _m3_element("item", "2"),
+                _m3_element("item", "1.5") + _m3_element("item", ""),
+            ),
+            True,
+        ),
+        # The JSON spelling stays accepted.
+        (
+            M3_NULLABLE_INSTANCE.replace(_m3_element("limit", "5"), _m3_element("limit", "null")),
+            True,
+        ),
+        # Properties and items that do not accept null keep their constraints.
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("query", "q"), ""), False),
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("tag", "news"), ""), False),
+        (M3_NULLABLE_INSTANCE.replace(M3_NULLABLE_FILTERS, ""), False),
+        (
+            M3_NULLABLE_INSTANCE.replace(
+                _m3_element("weights", _m3_element("item", "0.5")),
+                _m3_element("weights", _m3_element("item", "")),
+            ),
+            False,
+        ),
+        (M3_NULLABLE_INSTANCE.replace(_m3_element("limit", "5"), _m3_element("limit", "x")), False),
+    ],
+)
+def test_minimax_m3_null_arguments_follow_the_template(instance: str, accepted: bool):
+    grammar = _json_schema_to_ebnf(M3_NULLABLE_SCHEMA, json_format="minimax_m3_xml")
+    assert _is_grammar_accept_string(grammar, instance) == accepted
+
+
+def test_minimax_m3_null_through_ref_and_const():
+    schema = {
+        "$defs": {"maybe_int": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+        "type": "object",
+        "properties": {
+            "n": {"$ref": "#/$defs/maybe_int"},
+            "fixed": {"const": {"a": 1, "b": None}},
+            "solo": {"type": "null"},
+        },
+        "required": ["n", "fixed", "solo"],
+        "additionalProperties": False,
+    }
+    grammar = _json_schema_to_ebnf(schema, json_format="minimax_m3_xml")
+    fixed = _m3_element("fixed", _m3_element("a", "1"))
+    assert _is_grammar_accept_string(grammar, fixed)
+    assert _is_grammar_accept_string(grammar, _m3_element("n", "7") + fixed)
+    assert _is_grammar_accept_string(
+        grammar,
+        _m3_element("n", "7") + _m3_element("fixed", _m3_element("a", "1") + _m3_element("b", "")),
+    )
+    assert not _is_grammar_accept_string(grammar, _m3_element("fixed", ""))
+
+
+@pytest.mark.parametrize(
+    "leaf_type, x_may_be_omitted", [("integer", False), (["integer", "null"], True)]
+)
+def test_minimax_m3_nullable_check_visits_each_ref_once(leaf_type, x_may_be_omitted: bool):
+    # Every level branches into two $refs to the next one. Following every path to a leaf that
+    # rejects null would take 2**40 steps.
+    depth = 40
+    defs = {
+        f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+        for i in range(depth)
+    }
+    defs[f"d{depth}"] = {"type": leaf_type}
+    schema = {
+        "$defs": defs,
+        "type": "object",
+        "properties": {"q": {"type": "string"}, "x": {"$ref": "#/$defs/d0"}},
+        "required": ["q", "x"],
+        "additionalProperties": False,
+    }
+    grammar = _json_schema_to_ebnf(schema, json_format="minimax_m3_xml")
+    assert _is_grammar_accept_string(grammar, _m3_element("q", "a")) == x_may_be_omitted
+    assert _is_grammar_accept_string(grammar, _m3_element("q", "a") + _m3_element("x", "3"))
+
+
 def test_minimax_m3_array_bounds_outside_repeat_range():
     # Schema parsing treats oversized upper bounds as unbounded but rejects lower bounds.
     grammar = _json_schema_to_ebnf(

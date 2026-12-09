@@ -687,6 +687,63 @@ def test_minimax_m3_recursive_tool_arguments_alignment():
     validate_output("minimax_m3", tools, "required", "disabled", model_output)
 
 
+@pytest.mark.hf_token_required
+def test_minimax_m3_null_tool_arguments_alignment():
+    # Strict-mode schemas mark optional properties as required and nullable. The template omits
+    # a None property, nested ones included, and renders a None array item as an empty element.
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "filters": {
+                            "type": "object",
+                            "properties": {
+                                "tag": {"type": "string"},
+                                "since": {"type": ["integer", "null"]},
+                            },
+                            "required": ["tag", "since"],
+                        },
+                        "ids": {
+                            "type": "array",
+                            "items": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        },
+                    },
+                    "required": ["query", "limit", "filters", "ids"],
+                },
+            },
+        }
+    ]
+    assistant_msg = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "arguments": {
+                        "query": "weather",
+                        "limit": None,
+                        "filters": {"tag": "news", "since": None},
+                        "ids": [1, None],
+                    },
+                },
+            }
+        ],
+    }
+    model_output = extract_model_output(
+        "minimax_m3", "MiniMaxAI/MiniMax-M3", assistant_msg, tools, {"thinking_mode": "disabled"}
+    )
+    assert "limit" not in model_output and "since" not in model_output
+    validate_output("minimax_m3", tools, "required", "disabled", model_output)
+
+
 @pytest.mark.parametrize(
     "parameters, arguments, serialized_name",
     (
