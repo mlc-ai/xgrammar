@@ -3818,6 +3818,64 @@ def test_pattern_properties_additional_false():
     )
 
 
+@pytest.mark.parametrize(
+    "extra_keywords, strict_mode",
+    [
+        ({"additionalProperties": {"type": "string"}}, True),
+        ({"additionalProperties": True}, True),
+        ({"unevaluatedProperties": {"type": "string"}}, True),
+        ({}, False),
+    ],
+)
+def test_pattern_properties_without_properties_allow_additional_keys(extra_keywords, strict_mode):
+    """patternProperties without named properties must still accept keys that no pattern
+    matches when additional properties are allowed."""
+    schema = {
+        "type": "object",
+        "patternProperties": {"^x[0-9]+$": {"type": "integer"}},
+        **extra_keywords,
+    }
+
+    check_schema_with_instance(schema, {"x1": 1}, any_whitespace=False, strict_mode=strict_mode)
+    check_schema_with_instance(schema, {"y": "s"}, any_whitespace=False, strict_mode=strict_mode)
+    check_schema_with_instance(
+        schema, {"x1": 1, "y": "s"}, any_whitespace=False, strict_mode=strict_mode
+    )
+    # Not checked here: a key matching the pattern (e.g. "x1") can also be accepted
+    # under the additionalProperties/unevaluatedProperties value schema, since the
+    # grammar offers both as alternatives. Case 1a (properties + patternProperties)
+    # has the same over-acceptance on main; see #964.
+
+
+@pytest.mark.parametrize(
+    "extra_keywords",
+    [{"additionalProperties": {"type": "string"}}, {"unevaluatedProperties": {"type": "string"}}],
+)
+def test_pattern_properties_without_properties_additional_type_enforced(extra_keywords):
+    """A key that matches no pattern is still checked against the typed
+    additionalProperties/unevaluatedProperties schema, not accepted unconditionally."""
+    schema = {
+        "type": "object",
+        "patternProperties": {"^x[0-9]+$": {"type": "integer"}},
+        **extra_keywords,
+    }
+
+    check_schema_with_instance(schema, {"y": "s"}, any_whitespace=False)
+    check_schema_with_instance(schema, {"y": 1}, is_accepted=False, any_whitespace=False)
+
+
+def test_pattern_properties_without_properties_additional_false():
+    """additionalProperties: false must still reject keys that match no pattern."""
+    schema = {
+        "type": "object",
+        "patternProperties": {"^x[0-9]+$": {"type": "integer"}},
+        "additionalProperties": False,
+    }
+
+    check_schema_with_instance(schema, {"x1": 1}, any_whitespace=False)
+    check_schema_with_instance(schema, {"y": "s"}, is_accepted=False, any_whitespace=False)
+
+
 def test_property_names_no_trailing_content():
     """Regression test for #487: propertyNames with generic pattern must not allow trailing content."""
     schema = {
