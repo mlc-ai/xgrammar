@@ -1551,6 +1551,21 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
       }
     }
   }
+  // propertyNames only constrains names and evaluates no property. Without properties or
+  // patternProperties, an explicit additionalProperties/unevaluatedProperties false therefore
+  // rejects every property, so only the empty object is valid (issue #961).
+  if (spec.property_names && spec.properties.empty() && spec.pattern_properties.empty() &&
+      (additional_properties_explicitly_false || unevaluated_properties_closes_object)) {
+    if (spec.min_properties > 0) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema,
+          "minProperties is greater than the number of properties, but additional properties "
+          "aren't allowed: " +
+              std::to_string(spec.min_properties) + " > 0"
+      );
+    }
+    spec.max_properties = 0;
+  }
   return ResultOk(std::move(spec));
 }
 
