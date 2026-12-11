@@ -761,6 +761,44 @@ class GrammarMatcher::Impl : public EarleyParser {
   DynamicBitset tmp_accepted_bitset_;
   std::vector<int32_t> tmp_rejected_indices_;
   std::vector<int32_t> tmp_rejected_indices_delta_;
+
+  /*!
+   * \brief Next-token masks that this matcher has already computed, keyed by the parser
+   * configuration (EarleyParser::SerializeConfiguration) they were computed in.
+   * \details Equal configurations accept the same continuations, so they have the same mask, and
+   * a matcher often returns to a configuration: after each array element or string character,
+   * for example. The cache belongs to one matcher, so it needs no locking and does not count
+   * towards the compiler's cache limit. Each entry takes vocab_size / 8 bytes plus its key.
+   */
+  struct ContextMaskCache {
+    /*! \brief The cache is cleared when it holds this many masks. */
+    static constexpr size_t kMaxEntries = 32;
+    /*!
+     * \brief Positions with fewer uncertain tokens than this are not cached: checking the tokens
+     * costs less than building the key.
+     */
+    static constexpr size_t kMinUncertainTokens = 64;
+
+    ContextMaskCache() = default;
+    // A copy starts empty. Fork() and the trial copies made during mask generation copy the
+    // whole matcher, and the entries are only derived data that can be computed again.
+    ContextMaskCache(const ContextMaskCache&) {}
+    ContextMaskCache& operator=(const ContextMaskCache&) {
+      entries.clear();
+      return *this;
+    }
+
+    std::unordered_map<std::string, std::vector<int32_t>> entries;
+    /*! \brief The key of the current position. A member so that its storage is reused. */
+    std::string key;
+  };
+  ContextMaskCache context_mask_cache_;
+
+  /*!
+   * \brief Build the ContextMaskCache key of the current position.
+   * \return False if the mask of this position should not be cached.
+   */
+  bool BuildContextMaskKey(std::string* key);
 };
 
 class BatchGrammarMatcher::Impl {
@@ -1736,6 +1774,23 @@ bool GrammarMatcher::Impl::IsTokenBitmaskAllTrue(int32_t* bitmask_data_ptr) {
   return next_token_bitset.All();
 }
 
+bool GrammarMatcher::Impl::BuildContextMaskKey(std::string* key) {
+  // With budgets, token edges or captures, the mask also depends on state that is not part of
+  // the configuration: the token and character counts, the token boundaries and the capture
+  // events.
+  if (has_budget_rules_ || has_char_budget_rules_ || capture_tracking_ ||
+      grammar_->has_token_edges) {
+    return false;
+  }
+  const auto latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
+  size_t num_uncertain_tokens = 0;
+  for (const auto& state : latest_states) {
+    num_uncertain_tokens += compiled_grammar_->GetAdaptiveTokenMask(state).uncertain_indices.size();
+  }
+  if (num_uncertain_tokens < ContextMaskCache::kMinUncertainTokens) return false;
+  return SerializeConfiguration(key);
+}
+
 bool GrammarMatcher::Impl::FillNextTokenBitmask(
     DLTensor* next_token_bitmask, int index, bool debug_print
 ) {
@@ -1791,7 +1846,26 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
     budget_enforce_pending_ = false;
     budget_force_close_pending_ = false;
   }
+  std::string& context_key = context_mask_cache_.key;
+  const bool cacheable = !debug_print && BuildContextMaskKey(&context_key);
+  if (cacheable) {
+    const auto it = context_mask_cache_.entries.find(context_key);
+    if (it != context_mask_cache_.entries.end()) {
+      std::copy(it->second.begin(), it->second.end(), bitmask_data_ptr);
+      return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
+    }
+  }
   FillBitmaskForStates(bitmask_data_ptr, index, /*skip_expired=*/false, debug_print);
+  if (cacheable) {
+    auto& entries = context_mask_cache_.entries;
+    if (entries.size() >= ContextMaskCache::kMaxEntries) entries.clear();
+    entries.emplace(
+        std::move(context_key),
+        std::vector<int32_t>(
+            bitmask_data_ptr, bitmask_data_ptr + GetBitmaskSize(tokenizer_info_.GetVocabSize())
+        )
+    );
+  }
   return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
 }
 
