@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -175,6 +176,9 @@ class CompiledGrammar::Impl {
       StateHashForCache,
       StateEqualForCache>
       pending_masks;
+
+  /*! \brief Lazily computed root-reference status; protected by adaptive_token_mask_cache_mutex. */
+  std::optional<bool> root_rule_is_referenced;
 
 #if XGRAMMAR_BUILD_CXX_TESTS
   // Set before starting workers. Builder callbacks run outside the cache mutex; waiter callbacks

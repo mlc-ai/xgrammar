@@ -118,6 +118,22 @@ def test_fill_next_token_bitmask(tokenizer_path: str):
     assert tokenizer.eos_token_id not in rejected_token_ids
 
 
+@pytest.mark.hf_token_required
+def test_root_ref_schema_tokenization():
+    tokenizer = load_tokenizer("Qwen/Qwen2.5-0.5B-Instruct", use_fast=True)
+    tokenizer_info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+    schema = {"type": "object", "properties": {"x": {"$ref": "#"}}}
+    compiled_grammar = xgr.GrammarCompiler(tokenizer_info).compile_json_schema(schema)
+    matcher = xgr.GrammarMatcher(compiled_grammar)
+    token_bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+
+    for token_id in tokenizer.encode('{"x":{}}', add_special_tokens=False):
+        matcher.fill_next_token_bitmask(token_bitmask)
+        in_mask = bool(int(token_bitmask[0, token_id // 32]) & (1 << (token_id % 32)))
+        assert in_mask, tokenizer.decode([token_id])
+        assert matcher.accept_token(token_id), tokenizer.decode([token_id])
+
+
 class RangeSchema(BaseModel):
     value: int = Field(ge=1, le=100)
 
