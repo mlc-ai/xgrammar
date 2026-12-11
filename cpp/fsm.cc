@@ -1062,11 +1062,18 @@ FSMWithStartEnd FSMWithStartEnd::Plus() const {
 }
 
 FSMWithStartEnd FSMWithStartEnd::Optional() const {
+  // Fresh start and end states: the original start may be re-entered by a loop (`(a+b)?`) and
+  // the original ends may loop back into the child (`a(b[0-9]+)?`), so a bypass edge from the
+  // original start, or into an original end, would accept partial matches.
   FSM fsm = fsm_.Copy();
-  if (!ends_.empty()) {
-    fsm.AddEpsilonEdge(start_, ends_.front());
+  auto new_start = fsm.AddState();
+  auto new_end = fsm.AddState();
+  fsm.AddEpsilonEdge(new_start, start_);
+  fsm.AddEpsilonEdge(new_start, new_end);
+  for (auto end : ends_) {
+    fsm.AddEpsilonEdge(end, new_end);
   }
-  return FSMWithStartEnd(fsm, start_, ends_);
+  return FSMWithStartEnd(fsm, new_start, {new_end});
 }
 
 Result<FSMWithStartEnd> FSMWithStartEnd::Not(int max_result_num_states) const {

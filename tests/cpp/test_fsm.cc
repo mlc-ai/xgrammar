@@ -665,3 +665,37 @@ TEST(XGrammarFSMTest, EpsilonSimplificationTest) {
   EXPECT_EQ(fsm_wse.ToString(), expected_fsm);
   EXPECT_EQ(fsm_wse.GetFsm().NumStates(), 3);
 }
+
+TEST(XGrammarFSMTest, OptionalDoesNotBypassRequiredPrefixIntoEndLoop) {
+  for (const auto& regex : {"^a(b[0-9]+)?$", "^a(b[0-9]*)?$", "^a(b[0-9]{0,2})?$"}) {
+    auto fsm = RegexFSMBuilder::Build(regex).Unwrap();
+    EXPECT_TRUE(fsm.AcceptString("a"));
+    EXPECT_TRUE(fsm.AcceptString("ab1"));
+    EXPECT_FALSE(fsm.AcceptString("a1"));
+    EXPECT_FALSE(fsm.AcceptString("a12"));
+  }
+  auto optional_alternatives = RegexFSMBuilder::Build("^a(b[0-9]+|c[a-z]+)?d$").Unwrap();
+  EXPECT_TRUE(optional_alternatives.AcceptString("ad"));
+  EXPECT_TRUE(optional_alternatives.AcceptString("ab12d"));
+  EXPECT_TRUE(optional_alternatives.AcceptString("acxyd"));
+  EXPECT_FALSE(optional_alternatives.AcceptString("a12d"));
+  EXPECT_FALSE(optional_alternatives.AcceptString("axyd"));
+}
+
+TEST(XGrammarFSMTest, OptionalDoesNotBypassFromALoopedStart) {
+  for (const auto& regex : {"^(a+b)?$", "^(a*b)?$", "^(a{1,3}b)?$", "^((ab)+c)?$"}) {
+    auto fsm = RegexFSMBuilder::Build(regex).Unwrap();
+    EXPECT_TRUE(fsm.AcceptString("")) << regex;
+    EXPECT_FALSE(fsm.AcceptString("a")) << regex;
+    EXPECT_FALSE(fsm.AcceptString("aa")) << regex;
+  }
+  auto loop = RegexFSMBuilder::Build("^(a+b)?$").Unwrap();
+  EXPECT_TRUE(loop.AcceptString("ab"));
+  EXPECT_TRUE(loop.AcceptString("aab"));
+  EXPECT_FALSE(loop.AcceptString("b"));
+  auto nested = RegexFSMBuilder::Build("^x(a+b)?y$").Unwrap();
+  EXPECT_TRUE(nested.AcceptString("xy"));
+  EXPECT_TRUE(nested.AcceptString("xaaby"));
+  EXPECT_FALSE(nested.AcceptString("xay"));
+  EXPECT_FALSE(nested.AcceptString("xaay"));
+}
