@@ -558,7 +558,8 @@ TEST(XGrammarFSMBuilderTest, TestJSONCountedRepeatFiltersChildContent) {
   EXPECT_FALSE(accepts("\"- \""));
   EXPECT_FALSE(accepts("\"- " + std::string(901, 'a') + "\""));
   for (char forbidden : {'"', '\\', '\t', '\r', '\n', '\x01'}) {
-    EXPECT_FALSE(accepts(std::string("\"- a") + forbidden + "b\""));
+    // A backslash followed by b is a valid JSON escape for a backspace.
+    EXPECT_EQ(accepts(std::string("\"- a") + forbidden + "b\""), forbidden == '\\');
   }
 }
 
@@ -677,7 +678,9 @@ TEST(XGrammarFSMBuilderTest, TestGrammarFSMBuilderRegex) {
   fsm_wse = GrammarFSMBuilder::Regex("\\S+", /*json_string=*/true).Unwrap();
   EXPECT_TRUE(fsm_wse.AcceptString("abc"));
   EXPECT_FALSE(fsm_wse.AcceptString("a\"b"));
-  EXPECT_FALSE(fsm_wse.AcceptString("a\\b"));
+  // JSON \b decodes to a backspace, which is not in the regex whitespace class.
+  EXPECT_TRUE(fsm_wse.AcceptString("a\\b"));
+  EXPECT_FALSE(fsm_wse.AcceptString("a\\q"));
 
   // Without the flag, the quote is accepted.
   fsm_wse = GrammarFSMBuilder::Regex("\\S+").Unwrap();

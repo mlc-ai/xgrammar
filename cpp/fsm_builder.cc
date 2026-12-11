@@ -648,6 +648,100 @@ Result<std::vector<CodepointRange>> ParseCharacterClassLeaf(
 
 /******************** RegexIR ********************/
 
+// Add a fixed-width hexadecimal interval, accepting either case for A-F.
+void AddHexRange(FSM* fsm, int from, int to, uint32_t low, uint32_t high, int digits) {
+  if (digits == 0) {
+    fsm->AddEpsilonEdge(from, to);
+    return;
+  }
+  int shift = 4 * (digits - 1);
+  uint32_t mask = (1u << shift) - 1;
+  if (low == 0 && high == ((1u << (4 * digits)) - 1)) {
+    int state = from;
+    for (int i = 0; i < digits; ++i) {
+      int next = i + 1 == digits ? to : fsm->AddState();
+      fsm->AddEdge(state, next, '0', '9');
+      fsm->AddEdge(state, next, 'a', 'f');
+      fsm->AddEdge(state, next, 'A', 'F');
+      state = next;
+    }
+    return;
+  }
+  for (uint32_t digit = low >> shift; digit <= high >> shift; ++digit) {
+    int next = digits == 1 ? to : fsm->AddState();
+    int c = digit < 10 ? '0' + digit : 'a' + digit - 10;
+    fsm->AddEdge(from, next, c, c);
+    if (digit >= 10) fsm->AddEdge(from, next, c - ('a' - 'A'), c - ('a' - 'A'));
+    if (digits > 1) {
+      AddHexRange(
+          fsm,
+          next,
+          to,
+          digit == (low >> shift) ? low & mask : 0,
+          digit == (high >> shift) ? high & mask : mask,
+          digits - 1
+      );
+    }
+  }
+}
+
+void AddUnicodeEscape(FSM* fsm, int from, int to, uint32_t low, uint32_t high) {
+  int slash = fsm->AddState(), hex = fsm->AddState();
+  fsm->AddEdge(from, slash, '\\', '\\');
+  fsm->AddEdge(slash, hex, 'u', 'u');
+  AddHexRange(fsm, hex, to, low, high, 4);
+}
+
+void AddJSONCodepointRanges(FSM* fsm, int from, int to, const std::vector<CodepointRange>& ranges) {
+  for (auto [low, high] : ranges) {
+    // Only unescaped JSON content is admitted on the literal path.
+    for (auto [allowed_low, allowed_high] : std::vector<CodepointRange>{
+             {0x20, 0x21}, {0x23, 0x5b}, {0x5d, 0xd7ff}, {0xe000, 0x10ffff}
+         }) {
+      uint32_t first = std::max(low, allowed_low), last = std::min(high, allowed_high);
+      if (first <= last) AddCodepointRangesToFSM(fsm, from, to, {{first, last}});
+    }
+    const std::pair<uint32_t, char> short_escapes[] = {
+        {'"', '"'},
+        {'\\', '\\'},
+        {'/', '/'},
+        {'\b', 'b'},
+        {'\f', 'f'},
+        {'\n', 'n'},
+        {'\r', 'r'},
+        {'\t', 't'}
+    };
+    for (auto [codepoint, spelling] : short_escapes) {
+      if (low <= codepoint && codepoint <= high) {
+        int slash = fsm->AddState();
+        fsm->AddEdge(from, slash, '\\', '\\');
+        fsm->AddEdge(slash, to, spelling, spelling);
+      }
+    }
+    // A surrogate pair represents one decoded scalar, not two BMP characters.
+    if (low <= 0xd7ff) AddUnicodeEscape(fsm, from, to, low, std::min(high, 0xd7ffu));
+    if (high >= 0xe000 && low <= 0xffff) {
+      AddUnicodeEscape(fsm, from, to, std::max(low, 0xe000u), std::min(high, 0xffffu));
+    }
+    if (high < 0x10000) continue;
+    uint32_t first = std::max(low, 0x10000u) - 0x10000, last = high - 0x10000;
+    uint32_t first_hi = first >> 10, last_hi = last >> 10;
+    // Partial first/last surrogate blocks plus one shared full middle interval.
+    auto add_pair = [&](uint32_t hi_low, uint32_t hi_high, uint32_t lo_low, uint32_t lo_high) {
+      int middle = fsm->AddState();
+      AddUnicodeEscape(fsm, from, middle, 0xd800 + hi_low, 0xd800 + hi_high);
+      AddUnicodeEscape(fsm, middle, to, 0xdc00 + lo_low, 0xdc00 + lo_high);
+    };
+    if (first_hi == last_hi) {
+      add_pair(first_hi, last_hi, first & 0x3ff, last & 0x3ff);
+    } else {
+      add_pair(first_hi, first_hi, first & 0x3ff, 0x3ff);
+      if (last_hi > first_hi + 1) add_pair(first_hi + 1, last_hi - 1, 0, 0x3ff);
+      add_pair(last_hi, last_hi, 0, last & 0x3ff);
+    }
+  }
+}
+
 class RegexIR {
  public:
   struct Leaf;
@@ -721,6 +815,7 @@ class RegexIR {
 
   // Whether matching is ASCII case-insensitive (enabled by a leading "(?i)").
   bool case_insensitive = false;
+  bool encode_json = false;
 
   /*!
     \brief Constructs a NFA from the regex IR.
@@ -1089,6 +1184,12 @@ Result<FSMWithStartEnd> RegexIR::visit(const RegexIR::Repeat& state) const {
 
 int RegexIR::AddSingleCodepoint(FSMWithStartEnd& result, int current, uint32_t codepoint) const {
   int next = result.AddState();
+  if (encode_json) {
+    std::vector<CodepointRange> ranges{{codepoint, codepoint}};
+    if (case_insensitive) FoldAsciiCaseRanges(&ranges);
+    AddJSONCodepointRanges(&result.GetFsm(), current, next, ranges);
+    return next;
+  }
   if (codepoint <= kMax1ByteUnicode) {
     result.GetFsm().AddEdge(current, next, codepoint, codepoint);
     if (case_insensitive) {
@@ -1129,7 +1230,8 @@ Result<FSMWithStartEnd> RegexIR::BuildLeafFSMFromRegex(const std::string& regex)
     }
     auto ranges = std::move(ranges_result).Unwrap();
     int end_state = result.AddState();
-    AddCodepointRangesToFSM(&result.GetFsm(), 0, end_state, ranges);
+    (encode_json ? AddJSONCodepointRanges
+                 : AddCodepointRangesToFSM)(&result.GetFsm(), 0, end_state, ranges);
     result.AddEndState(end_state);
     return ResultOk(std::move(result));
   }
@@ -1140,7 +1242,9 @@ Result<FSMWithStartEnd> RegexIR::BuildLeafFSMFromRegex(const std::string& regex)
     if (regex[pos] == '.') {
       ++pos;
       int next = result.AddState();
-      AddCodepointRangesToFSM(&result.GetFsm(), current, next, {{0, kMaxCodepoint}});
+      (encode_json ? AddJSONCodepointRanges : AddCodepointRangesToFSM)(
+          &result.GetFsm(), current, next, {{0, kMaxCodepoint}}
+      );
       current = next;
       continue;
     }
@@ -1162,7 +1266,8 @@ Result<FSMWithStartEnd> RegexIR::BuildLeafFSMFromRegex(const std::string& regex)
           ranges = ComplementRanges(ranges);
         }
         int next = result.AddState();
-        AddCodepointRangesToFSM(&result.GetFsm(), current, next, ranges);
+        (encode_json ? AddJSONCodepointRanges
+                     : AddCodepointRangesToFSM)(&result.GetFsm(), current, next, ranges);
         current = next;
       }
       continue;
@@ -1228,9 +1333,11 @@ Result<RegexIR> ParseRegexToIR(
     const std::string& regex_with_flags,
     GrammarBuilder* builder,
     const std::string& rule_hint,
-    bool json_string = false
+    bool json_string = false,
+    bool encode_json = false
 ) {
   RegexIR ir;
+  ir.encode_json = encode_json;
   std::string regex = regex_with_flags;
   int flag_prefix_length = 0;
   if (regex.size() >= 4 && regex.compare(0, 4, "(?i)") == 0) {
@@ -1574,6 +1681,14 @@ Result<FSMWithStartEnd> RegexFSMBuilder::Build(
     return ResultErr(std::move(ir_result).UnwrapErr());
   }
   return std::move(ir_result).Unwrap().Build();
+}
+
+Result<FSMWithStartEnd> RegexFSMBuilder::BuildJSONString(
+    const std::string& regex, GrammarBuilder* builder, const std::string& rule_hint
+) {
+  auto parsed = ParseRegexToIR(regex, builder, rule_hint, true, true);
+  if (parsed.IsErr()) return ResultErr(std::move(parsed).UnwrapErr());
+  return std::move(parsed).Unwrap().Build();
 }
 
 Result<bool> RegexFSMBuilder::MatchesEmpty(const std::string& regex) {

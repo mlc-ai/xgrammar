@@ -84,6 +84,11 @@ class RegexFSMBuilder {
       const std::string& rule_hint = ""
   );
 
+  /*! \brief Match a decoded regex through valid JSON string escape spellings. */
+  static Result<FSMWithStartEnd> BuildJSONString(
+      const std::string& regex, GrammarBuilder* builder = nullptr, const std::string& rule_hint = ""
+  );
+
   /*!
    * \brief Check whether the regex matches the empty string. Only parses the regex; no FSM is
    * built, so this is cheap even for regexes with huge bounded repetitions.
