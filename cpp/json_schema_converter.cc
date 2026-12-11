@@ -3755,11 +3755,117 @@ int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string&
   return Choice(choices);
 }
 
+int32_t JSONSchemaConverter::JSONStringCharRule(TCodepoint codepoint) {
+  auto cached = json_string_char_rules_.find(codepoint);
+  if (cached != json_string_char_rules_.end()) {
+    return RuleRef(cached->second);
+  }
+
+  std::vector<int32_t> spellings;
+  if (codepoint >= 0x20 && codepoint != '"' && codepoint != '\\') {
+    spellings.push_back(ByteString(CharToUTF8(codepoint)));
+  }
+
+  switch (codepoint) {
+    case '"':
+      spellings.push_back(ByteString("\\\""));
+      break;
+    case '\\':
+      spellings.push_back(ByteString("\\\\"));
+      break;
+    case '/':
+      spellings.push_back(ByteString("\\/"));
+      break;
+    case 0x08:
+      spellings.push_back(ByteString("\\b"));
+      break;
+    case 0x0C:
+      spellings.push_back(ByteString("\\f"));
+      break;
+    case 0x0A:
+      spellings.push_back(ByteString("\\n"));
+      break;
+    case 0x0D:
+      spellings.push_back(ByteString("\\r"));
+      break;
+    case 0x09:
+      spellings.push_back(ByteString("\\t"));
+      break;
+    default:
+      break;
+  }
+
+  auto hexadecimal_digit = [&](uint32_t digit) {
+    if (digit < 10) {
+      return ByteString(std::string(1, static_cast<char>('0' + digit)));
+    }
+    char lowercase = static_cast<char>('a' + digit - 10);
+    char uppercase = static_cast<char>('A' + digit - 10);
+    return builder_.AddCharacterClass({{lowercase, lowercase}, {uppercase, uppercase}});
+  };
+  auto unicode_escape = [&](uint32_t value) {
+    std::vector<int32_t> elements{ByteString("\\u")};
+    for (int shift = 12; shift >= 0; shift -= 4) {
+      elements.push_back(hexadecimal_digit((value >> shift) & 0xF));
+    }
+    return Sequence(elements);
+  };
+
+  if (codepoint <= 0xFFFF) {
+    spellings.push_back(unicode_escape(static_cast<uint32_t>(codepoint)));
+  } else {
+    uint32_t scalar = static_cast<uint32_t>(codepoint) - 0x10000;
+    uint32_t high_surrogate = 0xD800 + (scalar >> 10);
+    uint32_t low_surrogate = 0xDC00 + (scalar & 0x3FF);
+    spellings.push_back(Sequence({unicode_escape(high_surrogate), unicode_escape(low_surrogate)}));
+  }
+
+  std::ostringstream rule_name;
+  rule_name << "json_char_" << std::hex << std::nouppercase << static_cast<uint32_t>(codepoint);
+  int32_t rule_id = builder_.AddRuleWithHint(rule_name.str(), Choice(spellings));
+  json_string_char_rules_[codepoint] = rule_id;
+  return RuleRef(rule_id);
+}
+
+int32_t JSONSchemaConverter::JSONStringLiteral(const std::string& value) {
+  if (value.empty()) {
+    return ByteString("\"\"");
+  }
+
+  std::vector<int32_t> elements{ByteString("\"")};
+  size_t offset = 0;
+  while (offset < value.size()) {
+    auto [codepoint, length] = ParseNextUTF8(value.data() + offset);
+    // JSONValueLiteral only passes valid UTF-8.
+    XGRAMMAR_CHECK(length > 0) << "Invalid UTF-8 in a JSON string literal";
+    elements.push_back(JSONStringCharRule(codepoint));
+    offset += static_cast<size_t>(length);
+  }
+  elements.push_back(ByteString("\""));
+  return Sequence(elements);
+}
+
+int32_t JSONSchemaConverter::JSONValueLiteral(const std::string& json_value) {
+  // Escape spellings can add excluded substrings, which require exclusion FSM intersection.
+  if (excludes_.empty()) {
+    picojson::value value;
+    XGRAMMAR_CHECK(picojson::parse(value, json_value).empty());
+    if (value.is<std::string>()) {
+      const auto& decoded = value.get<std::string>();
+      if (ValidUTF8PrefixLength(decoded) != decoded.size()) {
+        return ByteString(json_value);
+      }
+      return JSONStringLiteral(decoded);
+    }
+  }
+  return ByteString(json_value);
+}
+
 int32_t JSONSchemaConverter::GenerateConst(const ConstSpec& spec, const std::string& rule_name) {
   if (!IsAllowedJSONLiteral(spec.json_value)) {
     return Unsatisfiable();
   }
-  return ByteString(spec.json_value);
+  return JSONValueLiteral(spec.json_value);
 }
 
 int32_t JSONSchemaConverter::GenerateEnum(const EnumSpec& spec, const std::string& rule_name) {
@@ -3769,7 +3875,7 @@ int32_t JSONSchemaConverter::GenerateEnum(const EnumSpec& spec, const std::strin
   values.reserve(spec.json_values.size());
   for (const auto& value : spec.json_values) {
     if (IsAllowedJSONLiteral(value)) {
-      values.push_back(ByteString(value));
+      values.push_back(JSONValueLiteral(value));
     }
   }
   if (values.empty()) {
