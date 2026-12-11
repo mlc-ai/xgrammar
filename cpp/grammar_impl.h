@@ -194,8 +194,8 @@ class Grammar::Impl {
     // rule. The pattern is carried through the grammar passes as-is; when GrammarFSMBuilder
     // runs, the pattern is compiled into an automaton, so every regex rule always has a
     // per-rule FSM after optimization. If json_string is 1, the regex matches the body of a
-    // JSON string literal: the characters that must be escaped in a JSON string (the control
-    // characters, '"' and '\\') are excluded from every character match of the automaton.
+    // JSON string literal: decoded characters match their valid literal UTF-8 and JSON
+    // escape spellings.
     kRegex,
     // data format: [chunk0_len, byte0_0, byte0_1, ..., chunk1_len, byte1_0, ...]
     // A list of length-prefixed byte string chunks. Matches every contiguous subsequence of

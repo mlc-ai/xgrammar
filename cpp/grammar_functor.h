@@ -403,7 +403,7 @@ class GrammarFSMBuilder {
    * \brief Build the automaton of a regex pattern. Returns the error message on failure.
    * \param regex The regex pattern string.
    * \param json_string Whether the regex matches the body of a JSON string literal. If true,
-   * the characters in JSONStringForbiddenChars() are excluded from every character match.
+   * decoded characters are matched through their valid JSON literal and escape spellings.
    */
   static Result<FSMWithStartEnd> Regex(const std::string& regex, bool json_string = false);
   /*!
