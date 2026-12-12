@@ -4271,5 +4271,39 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+@pytest.mark.parametrize(
+    "instance, expect",
+    [
+        ('{"id": 1}', True),
+        ('{"label": "a", "id": 1}', True),
+        ('{"label": "a"}', False),
+        ("{}", False),
+        ('{"id": 1, "label": "a"}', False),  # fixed order: declared properties come first
+    ],
+)
+def test_required_key_outside_properties_fixed_order(instance: str, expect: bool):
+    schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["id"],
+        "additionalProperties": True,
+    }
+    _accept_any_order(schema, instance, expect, any_whitespace=False, any_order=False)
+
+
+@pytest.mark.parametrize(
+    "instance, expect",
+    [('{"id": "x"}', True), ('{"id": 1}', False), ('{"label": "a"}', False)],
+)
+def test_required_key_outside_properties_typed_additional(instance: str, expect: bool):
+    schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["id"],
+        "additionalProperties": {"type": "string"},
+    }
+    _accept_any_order(schema, instance, expect, any_whitespace=False, any_order=False)
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
