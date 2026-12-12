@@ -4021,6 +4021,7 @@ namespace {
 
 constexpr const char* kStringCacheKey = "{\"type\":\"string\"}";
 constexpr const char* kObjectCacheKey = "{\"type\":\"object\"}";
+constexpr const char* kArrayCacheKey = "{\"type\":\"array\"}";
 
 }  // namespace
 
@@ -4495,11 +4496,9 @@ std::optional<int32_t> XMLToolCallingConverter::GetCache(const std::string& key)
     // Unconstrained tool arguments are an XML parameter list, not one parameter's raw value.
     return rule_cache_manager_.GetCache(kObjectCacheKey, 0);
   }
-  // At level 0, {"type":"object"} is the root tool-arguments object and uses XML parameter
-  // tags. At level 1 it is the value of one such parameter and must use the inner JSON object
-  // rule, including braces. Without this distinction, the outer XML object cache is reused for
-  // the value before GenerateObject() can advance nested_object_level_.
-  if (nested_object_level_ == 1 && key == kObjectCacheKey) {
+  // Object and array parameter values use the inner JSON rules. These rules were cached
+  // at level 2, before the outer XML rules were added at levels 0 and 1.
+  if (nested_object_level_ == 1 && (key == kObjectCacheKey || key == kArrayCacheKey)) {
     return rule_cache_manager_.GetCache(key, 2);
   }
   return rule_cache_manager_.GetCache(key, EncodingContext());
