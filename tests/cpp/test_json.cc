@@ -8,9 +8,84 @@
 namespace xgrammar {
 namespace {
 
+TEST(JSONTest, StructuredConstantsRespectWhitespace) {
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  for (const auto& schema : {R"({"const":{"a":1}})", R"({"enum":[{"a":1}]})"}) {
+    auto compiled = compiler.CompileJSONSchema(schema, true);
+    GrammarMatcher matcher(compiled, std::nullopt, true);
+    EXPECT_TRUE(matcher.AcceptString(R"({ "a" : 1 })"));
+    EXPECT_TRUE(matcher.IsTerminated());
+  }
+  for (const auto& schema : {R"({"const":[1,2]})", R"({"enum":[[1,2]]})"}) {
+    auto compiled = compiler.CompileJSONSchema(schema, true);
+    GrammarMatcher matcher(compiled, std::nullopt, true);
+    EXPECT_TRUE(matcher.AcceptString("[1, 2]"));
+    EXPECT_TRUE(matcher.IsTerminated());
+  }
+}
+
+TEST(JSONTest, StructuredConstantControls) {
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  auto object = compiler.CompileJSONSchema(R"({"const":{"a":1}})", true);
+  GrammarMatcher canonical(object, std::nullopt, true);
+  EXPECT_TRUE(canonical.AcceptString(R"({"a":1})"));
+  EXPECT_TRUE(canonical.IsTerminated());
+  GrammarMatcher wrong(object, std::nullopt, true);
+  EXPECT_FALSE(wrong.AcceptString(R"({"a":2})"));
+  auto array = compiler.CompileJSONSchema(R"({"const":[1,2]})", true);
+  GrammarMatcher array_canonical(array, std::nullopt, true);
+  EXPECT_TRUE(array_canonical.AcceptString("[1,2]"));
+  EXPECT_TRUE(array_canonical.IsTerminated());
+  GrammarMatcher array_wrong(array, std::nullopt, true);
+  EXPECT_FALSE(array_wrong.AcceptString("[1,3]"));
+}
+
 bool MatchesEntireString(const CompiledGrammar& grammar, const std::string& input) {
   GrammarMatcher matcher(grammar, std::nullopt, /*terminate_without_stop_token=*/true);
   return matcher.AcceptString(input) && matcher.IsTerminated();
+}
+
+TEST(JSONTest, StructuredConstantsRejectChangedMembers) {
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  for (bool any_order : {false, true}) {
+    auto object = compiler.CompileGrammar(Grammar::FromJSONSchema(
+        R"({"const":{"a":1,"b":[true,null]}})",
+        true,
+        std::nullopt,
+        std::nullopt,
+        true,
+        std::nullopt,
+        false,
+        any_order
+    ));
+    EXPECT_TRUE(MatchesEntireString(object, R"({ "a" : 1, "b" : [ true, null ] })"));
+    for (const auto& bad :
+         {R"({"a":1})",
+          R"({"a":1,"b":[true,null],"extra":0})",
+          R"({"a":1,"a":1,"b":[true,null]})",
+          R"({"a":2,"b":[true,null]})",
+          R"({"a":1,"b":[null,true]})",
+          R"({"a":1,"b":[true,null,0]})"}) {
+      EXPECT_FALSE(MatchesEntireString(object, bad)) << bad;
+    }
+  }
+}
+
+TEST(JSONTest, StructuredConstantFormattingAndEnumAlternatives) {
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  auto fixed = compiler.CompileJSONSchema(R"({"const":{"a":[1,2]}})", false);
+  EXPECT_TRUE(MatchesEntireString(fixed, R"({"a":[1,2]})"));
+  EXPECT_FALSE(MatchesEntireString(fixed, R"({"a": [1, 2]})"));
+  EXPECT_FALSE(MatchesEntireString(fixed, R"({ "a" : [1, 2] })"));
+  auto alternatives =
+      compiler.CompileJSONSchema(R"({"enum":[{"a":1},{"b":2},[],{},["x y",false]]})", true);
+  for (const auto& good :
+       {R"({ "a" : 1 })", R"({ "b" : 2 })", "[ ]", "{ }", R"([ "x y", false ])"}) {
+    EXPECT_TRUE(MatchesEntireString(alternatives, good)) << good;
+  }
+  for (const auto& bad : {R"({"a":2})", R"({"a":1,"b":2})", R"(["xy",false])"}) {
+    EXPECT_FALSE(MatchesEntireString(alternatives, bad)) << bad;
+  }
 }
 
 TEST(JSONTest, BuiltinGrammarAcceptsAllRFCWhitespace) {
