@@ -4075,6 +4075,7 @@ XMLToolCallingConverter::XMLToolCallingConverter(
 
 Grammar XMLToolCallingConverter::Convert(const SchemaSpecPtr& spec) {
   nested_object_level_ = 0;
+  unconstrained_root_ = spec->cache_key == "true";
   return JSONSchemaConverter::Convert(spec);
 }
 
@@ -4199,6 +4200,27 @@ void XMLToolCallingConverter::AddBasicRules() {
   AddCache(kObjectCacheKey, builder_.GetRuleId(kXMLObject));
 
   // Add XML variable name rule
+  // Keep dynamic names intact across the raw XML wrappers and consumers that trim whitespace.
+  const char* name_pattern = nullptr;
+  switch (json_format_) {
+    case JSONFormat::kQwenXML:
+    case JSONFormat::kGlmXML:
+    case JSONFormat::kMiniMaxXML:
+    case JSONFormat::kDeepSeekXML:
+    case JSONFormat::kDeepSeekV41XML:
+      name_pattern = R"([^"<>&\s\x00-\x1f\x7f-\x9f]+)";
+      break;
+    default:
+      break;
+  }
+  if (unconstrained_root_ && name_pattern != nullptr) {
+    builder_.UpdateRuleBody(
+        kXMLVariableName,
+        excludes_.empty() ? RegexExpression(name_pattern, false, true)
+                          : ExcludingString(name_pattern, kXMLVariableName, false)
+    );
+    return;
+  }
   builder_.UpdateRuleBody(
       kXMLVariableName,
       !excludes_.empty()
