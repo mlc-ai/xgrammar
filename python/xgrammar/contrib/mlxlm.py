@@ -19,14 +19,18 @@ class XGrammarLogitsProcessor:
         self.matcher = xgrammar.GrammarMatcher(grammar, max_rollback_tokens=max_rollback_tokens)
         self.vocab_size = grammar.tokenizer_info.vocab_size
         self.bitmask = xgrammar.allocate_token_bitmask(1, self.vocab_size)
+        self._prefill = True
 
     def __call__(self, tokens: mx.array, logits: mx.array) -> mx.array:
         assert tokens.size > 0  # In the first call, tokens.size == #tokens in prompt
-        last_token = tokens[-1].item()
-        acc = self.matcher.accept_token(last_token) if not self.matcher.is_terminated() else False
-        if not acc:
-            self.matcher.reset()
-            self.matcher.accept_token(last_token)
+        # The first call contains only prompt tokens, not generated output.
+        if self._prefill:
+            self._prefill = False
+        else:
+            last_token = tokens[-1].item()
+            if self.matcher.is_terminated() or not self.matcher.accept_token(last_token):
+                self.matcher.reset()
+                self.matcher.accept_token(last_token)
         if not self.matcher.is_terminated():
             self.matcher.fill_next_token_bitmask(self.bitmask)
             return apply_token_bitmask_mlx(mx.array(self.bitmask.numpy()), logits, self.vocab_size)
