@@ -3645,6 +3645,21 @@ int32_t JSONSchemaConverter::GenerateObject(
                )}
           ));
         }
+        // Merge with additionalProperties/unevaluatedProperties if present, as in Case 1a.
+        if (additional_property) {
+          int32_t value_rule_id =
+              CreateRule(additional_property, rule_name + "_" + additional_suffix);
+          property_choices.push_back(Sequence(
+              {beginning_separator,
+               FormatOtherProperty(
+                   KeyPatternExpression(),
+                   value_rule_id,
+                   rule_name,
+                   additional_suffix,
+                   additional_property
+               )}
+          ));
+        }
       } else {
         int32_t key_rule_id = CreatePropertyNamesKeyRule(spec.property_names, rule_name + "_name");
         // propertyNames constrains only the key, so a typed additionalProperties
