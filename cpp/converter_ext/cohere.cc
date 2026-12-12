@@ -372,6 +372,11 @@ int32_t CohereXMLToolCallingConverter::GenerateString(
   }
   if (!spec.pattern.has_value() && !spec.format.has_value() && spec.min_length == 0 &&
       spec.max_length == -1) {
+    if (!spec.excluded_values.empty()) {
+      return ExcludeRawString(
+          ".*", rule_name, {xml_wrapper_.parameter_suffix}, spec.excluded_values
+      );
+    }
     return RuleRef(kXMLString);
   }
   if (spec.format.has_value()) {

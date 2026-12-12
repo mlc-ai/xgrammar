@@ -20,7 +20,7 @@ int32_t XMLToolCallingConverter::GenerateGLMBoundedString(
   auto original_excludes = excludes_;
   excludes_.push_back(xml_wrapper_.parameter_suffix);
   const auto regex = "[\\s\\S]{" + std::to_string(spec.min_length) + ",}";
-  auto body = ExcludingString(regex, rule_name, false, {});
+  auto body = ExcludingString(regex, rule_name, false, spec.excluded_values);
   excludes_ = std::move(original_excludes);
   const auto bounded_rule = builder_.AddRuleWithHint(rule_name + "_bounded_xml", body);
   if (spec.max_length != -1) {
@@ -78,7 +78,7 @@ int32_t XMLToolCallingConverter::FormatGLMValue(
     }
     if (const auto* str = std::get_if<StringSpec>(&schema->spec);
         str && !str->pattern.has_value() && !str->format.has_value() &&
-        (str->min_length != 0 || str->max_length != -1)) {
+        (str->min_length != 0 || str->max_length != -1 || !str->excluded_values.empty())) {
       return finish(RuleRef(value_rule_id));
     }
   }

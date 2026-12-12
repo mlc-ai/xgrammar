@@ -33,6 +33,7 @@
 #include "grammar_functor.h"
 #include "json_schema_converter_ext.h"
 #include "regex_converter.h"
+#include "support/encoding.h"
 #include "support/json_parse.h"
 #include "support/logging.h"
 
@@ -60,17 +61,31 @@ std::string NumberSpec::ToString() const {
 }
 
 std::string StringSpec::ToString() const {
-  return "StringSpec{pattern=" + (pattern.has_value() ? "\"" + *pattern + "\"" : "null") +
-         ", format=" + (format.has_value() ? "\"" + *format + "\"" : "null") +
-         ", min_length=" + std::to_string(min_length) +
-         ", max_length=" + std::to_string(max_length) + "}";
+  std::string s = "StringSpec{pattern=" + (pattern.has_value() ? "\"" + *pattern + "\"" : "null") +
+                  ", format=" + (format.has_value() ? "\"" + *format + "\"" : "null") +
+                  ", min_length=" + std::to_string(min_length) +
+                  ", max_length=" + std::to_string(max_length);
+  if (!excluded_values.empty()) {
+    s += ", excluded_values.size()=" + std::to_string(excluded_values.size());
+  }
+  return s + "}";
 }
 
-std::string BooleanSpec::ToString() const { return "BooleanSpec{}"; }
+std::string BooleanSpec::ToString() const {
+  return std::string("BooleanSpec{allow_true=") + (allow_true ? "true" : "false") +
+         ", allow_false=" + (allow_false ? "true" : "false") + "}";
+}
 
 std::string NullSpec::ToString() const { return "NullSpec{}"; }
 
-std::string AnySpec::ToString() const { return "AnySpec{}"; }
+std::string AnySpec::ToString() const {
+  return std::string("AnySpec{constrain_number=") + (constrain_number ? "true" : "false") +
+         ", allow_string=" + (allow_string ? "true" : "false") +
+         ", allow_boolean=" + (allow_boolean ? "true" : "false") +
+         ", allow_null=" + (allow_null ? "true" : "false") +
+         ", allow_array=" + (allow_array ? "true" : "false") +
+         ", allow_object=" + (allow_object ? "true" : "false") + "}";
+}
 
 std::string ArraySpec::ToString() const {
   return "ArraySpec{prefix_items.size()=" + std::to_string(prefix_items.size()) +
@@ -317,6 +332,68 @@ bool JSONValuesMayOverlap(const picojson::value& lhs, const picojson::value& rhs
   return lhs.serialize() == rhs.serialize();
 }
 
+bool JSONValuesEqual(const picojson::value& lhs, const picojson::value& rhs) {
+  if (IsNumericValue(lhs) || IsNumericValue(rhs)) {
+    if (!IsNumericValue(lhs) || !IsNumericValue(rhs)) {
+      return false;
+    }
+    if (lhs.is<int64_t>() && rhs.is<int64_t>()) {
+      return lhs.get<int64_t>() == rhs.get<int64_t>();
+    }
+    if (lhs.is<double>() && rhs.is<double>()) {
+      return lhs.get<double>() == rhs.get<double>();
+    }
+    int64_t i = lhs.is<int64_t>() ? lhs.get<int64_t>() : rhs.get<int64_t>();
+    double d = lhs.is<double>() ? lhs.get<double>() : rhs.get<double>();
+    return std::isfinite(d) && std::floor(d) == d && d >= -9223372036854775808.0 &&
+           d < 9223372036854775808.0 && static_cast<int64_t>(d) == i;
+  }
+  if (lhs.is<picojson::null>() || rhs.is<picojson::null>()) {
+    return lhs.is<picojson::null>() && rhs.is<picojson::null>();
+  }
+  if (lhs.is<bool>() || rhs.is<bool>()) {
+    return lhs.is<bool>() && rhs.is<bool>() && lhs.get<bool>() == rhs.get<bool>();
+  }
+  if (lhs.is<std::string>() || rhs.is<std::string>()) {
+    return lhs.is<std::string>() && rhs.is<std::string>() &&
+           lhs.get<std::string>() == rhs.get<std::string>();
+  }
+  if (lhs.is<picojson::array>() || rhs.is<picojson::array>()) {
+    if (!lhs.is<picojson::array>() || !rhs.is<picojson::array>()) {
+      return false;
+    }
+    const auto& lhs_array = lhs.get<picojson::array>();
+    const auto& rhs_array = rhs.get<picojson::array>();
+    if (lhs_array.size() != rhs_array.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < lhs_array.size(); ++i) {
+      if (!JSONValuesEqual(lhs_array[i], rhs_array[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (lhs.is<picojson::object>() || rhs.is<picojson::object>()) {
+    if (!lhs.is<picojson::object>() || !rhs.is<picojson::object>()) {
+      return false;
+    }
+    const auto& lhs_object = lhs.get<picojson::object>();
+    const auto& rhs_object = rhs.get<picojson::object>();
+    if (lhs_object.size() != rhs_object.size()) {
+      return false;
+    }
+    for (const auto& [key, lhs_value] : lhs_object) {
+      auto rhs_it = rhs_object.find(key);
+      if (rhs_it == rhs_object.end() || !JSONValuesEqual(lhs_value, rhs_it->second)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return lhs.serialize() == rhs.serialize();
+}
+
 bool ValueMatchesType(const picojson::value& value, const std::string& type) {
   if (type == "null") {
     return value.is<picojson::null>();
@@ -362,6 +439,137 @@ bool ValueMatchesLiteralTypes(
   return types.empty() || std::any_of(types.begin(), types.end(), [&](const auto& type) {
            return ValueMatchesType(value, type);
          });
+}
+
+struct NotConstraint {
+  bool reject_all = false;
+  bool has_unsupported = false;
+  std::unordered_set<std::string> excluded_types;
+  std::vector<picojson::value> excluded_values;
+
+  bool MatchesValue(const picojson::value& value) const {
+    if (reject_all) return true;
+    for (const auto& type : excluded_types) {
+      if (ValueMatchesType(value, type)) return true;
+    }
+    for (const auto& excl : excluded_values) {
+      if (JSONValuesEqual(value, excl)) return true;
+    }
+    return false;
+  }
+};
+
+Result<NotConstraint, SchemaError> ParseNotConstraint(const picojson::value& not_schema) {
+  NotConstraint constraint;
+  if (not_schema.is<bool>()) {
+    if (not_schema.get<bool>()) {
+      constraint.reject_all = true;
+    }
+    return ResultOk(std::move(constraint));
+  }
+  if (!not_schema.is<picojson::object>()) {
+    return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "not must be an object or bool");
+  }
+  const auto& obj = not_schema.get<picojson::object>();
+  if (obj.count("const")) {
+    auto types_result = ParseLiteralTypes(obj);
+    if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+    if (!HasOnlyKeys(obj, {"const", "type"})) {
+      constraint.has_unsupported = true;
+    } else if (ValueMatchesLiteralTypes(obj.at("const"), types_result.ValueRef())) {
+      constraint.excluded_values.push_back(obj.at("const"));
+    }
+    return ResultOk(std::move(constraint));
+  }
+  if (obj.count("enum")) {
+    if (!obj.at("enum").is<picojson::array>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "enum must be an array");
+    }
+    const auto& enum_array = obj.at("enum").get<picojson::array>();
+    if (enum_array.empty()) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kInvalidSchema, "enum array must not be empty"
+      );
+    }
+    auto types_result = ParseLiteralTypes(obj);
+    if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+    if (!HasOnlyKeys(obj, {"enum", "type"})) {
+      constraint.has_unsupported = true;
+    } else {
+      for (const auto& item : enum_array) {
+        if (ValueMatchesLiteralTypes(item, types_result.ValueRef())) {
+          constraint.excluded_values.push_back(item);
+        }
+      }
+    }
+    return ResultOk(std::move(constraint));
+  }
+  if (obj.count("anyOf")) {
+    if (!obj.at("anyOf").is<picojson::array>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "anyOf must be an array");
+    }
+    if (!HasOnlyKeys(obj, {"anyOf"})) {
+      constraint.has_unsupported = true;
+      return ResultOk(std::move(constraint));
+    }
+    for (const auto& option : obj.at("anyOf").get<picojson::array>()) {
+      auto sub_result = ParseNotConstraint(option);
+      if (sub_result.IsErr()) return ResultErr(std::move(sub_result).UnwrapErr());
+      auto sub = std::move(sub_result).Unwrap();
+      constraint.reject_all = constraint.reject_all || sub.reject_all;
+      constraint.has_unsupported = constraint.has_unsupported || sub.has_unsupported;
+      constraint.excluded_types.insert(sub.excluded_types.begin(), sub.excluded_types.end());
+      constraint.excluded_values.insert(
+          constraint.excluded_values.end(),
+          std::make_move_iterator(sub.excluded_values.begin()),
+          std::make_move_iterator(sub.excluded_values.end())
+      );
+    }
+    return ResultOk(std::move(constraint));
+  }
+  if (obj.count("type")) {
+    auto types_result = ParseLiteralTypes(obj);
+    if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+    if (!HasOnlyKeys(obj, {"type"})) {
+      constraint.has_unsupported = true;
+    } else {
+      constraint.excluded_types = std::move(types_result).Unwrap();
+    }
+    return ResultOk(std::move(constraint));
+  }
+  if (HasOnlyKeys(obj, {})) {
+    constraint.reject_all = true;
+    return ResultOk(std::move(constraint));
+  }
+  constraint.has_unsupported = true;
+  return ResultOk(std::move(constraint));
+}
+
+std::optional<SchemaError> CheckNotDoesNotRejectType(
+    const picojson::object& schema, const std::string& type
+) {
+  if (!schema.count("not")) return std::nullopt;
+  auto not_result = ParseNotConstraint(schema.at("not"));
+  if (not_result.IsErr()) return std::move(not_result).UnwrapErr();
+  const auto& not_constraint = not_result.ValueRef();
+  if (not_constraint.reject_all || not_constraint.excluded_types.count(type) ||
+      (type == "integer" && not_constraint.excluded_types.count("number"))) {
+    return SchemaError(
+        SchemaErrorType::kUnsatisfiableSchema, "Schema type '" + type + "' is excluded by not"
+    );
+  }
+  // These exclusions have no grammar form; this warning is the boundary of what 'not' enforces.
+  if (not_constraint.has_unsupported) {
+    XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint on " << type << " schema";
+  }
+  // IsIntegerValue, used by ValueMatchesType, also accepts whole-number doubles.
+  for (const auto& excluded : not_constraint.excluded_values) {
+    if (ValueMatchesType(excluded, type)) {
+      XGRAMMAR_LOG(WARNING) << "Value exclusions in 'not' are ignored for type " << type;
+      break;
+    }
+  }
+  return std::nullopt;
 }
 
 bool IsRangeWidthOverCap(int64_t start, int64_t end, int64_t cap) {
@@ -853,7 +1061,7 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
 
   const auto& schema_obj = schema.get<picojson::object>();
   WarnUnsupportedKeywords(
-      schema_obj, {"not", "if", "then", "else", "dependentRequired", "dependentSchemas"}
+      schema_obj, {"if", "then", "else", "dependentRequired", "dependentSchemas"}
   );
 
   SchemaSpecPtr result;
@@ -961,6 +1169,75 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
       }
       // An empty numeric range still permits strings, objects and other non-numbers.
     }
+    if (schema_obj.count("not")) {
+      auto not_result = ParseNotConstraint(schema_obj.at("not"));
+      if (not_result.IsErr()) return ResultErr(std::move(not_result).UnwrapErr());
+      const auto& not_constraint = not_result.ValueRef();
+      if (not_constraint.reject_all) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsatisfiableSchema, "Schema is rejected by not"
+        );
+      }
+      if (not_constraint.excluded_types.count("number")) {
+        spec.constrain_number = true;
+        spec.numeric_schema = nullptr;
+      } else if (not_constraint.excluded_types.count("integer")) {
+        XGRAMMAR_LOG(WARNING) << "not: {type: integer} on unconstrained schema is not supported";
+      }
+      if (not_constraint.excluded_types.count("string")) spec.allow_string = false;
+      if (not_constraint.excluded_types.count("boolean")) spec.allow_boolean = false;
+      if (not_constraint.excluded_types.count("null")) spec.allow_null = false;
+      if (not_constraint.excluded_types.count("array")) spec.allow_array = false;
+      if (not_constraint.excluded_types.count("object")) spec.allow_object = false;
+
+      std::vector<std::string> excluded_strings;
+      std::unordered_set<std::string> seen_strings;
+      bool allow_true = true;
+      bool allow_false = true;
+      bool has_unsupported = not_constraint.has_unsupported;
+      for (const auto& excl : not_constraint.excluded_values) {
+        if (excl.is<std::string>()) {
+          const auto& s = excl.get<std::string>();
+          if (seen_strings.insert(s).second) {
+            excluded_strings.push_back(s);
+          }
+        } else if (excl.is<bool>()) {
+          if (excl.get<bool>()) {
+            allow_true = false;
+          } else {
+            allow_false = false;
+          }
+        } else if (excl.is<picojson::null>()) {
+          spec.allow_null = false;
+        } else {
+          has_unsupported = true;
+        }
+      }
+      if (has_unsupported) {
+        XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint on unconstrained schema";
+      }
+      if (spec.allow_string && !excluded_strings.empty()) {
+        StringSpec str_spec;
+        str_spec.excluded_values = std::move(excluded_strings);
+        spec.string_schema = SchemaSpec::Make(std::move(str_spec), "", rule_name_hint + "_string");
+      }
+      if (spec.allow_boolean) {
+        if (!allow_true && !allow_false) {
+          spec.allow_boolean = false;
+        } else if (!allow_true || !allow_false) {
+          BooleanSpec bool_spec{allow_true, allow_false};
+          spec.boolean_schema =
+              SchemaSpec::Make(std::move(bool_spec), "", rule_name_hint + "_boolean");
+        }
+      }
+      const bool allows_number = !spec.constrain_number || spec.numeric_schema != nullptr;
+      if (!allows_number && !spec.allow_string && !spec.allow_boolean && !spec.allow_null &&
+          !spec.allow_array && !spec.allow_object) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsatisfiableSchema, "All types are excluded by not"
+        );
+      }
+    }
     result = SchemaSpec::Make(std::move(spec), cache_key, rule_name_hint);
   }
 
@@ -969,6 +1246,9 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
 }
 
 Result<IntegerSpec, SchemaError> SchemaParser::ParseInteger(const picojson::object& schema) {
+  if (auto err = CheckNotDoesNotRejectType(schema, "integer")) {
+    return ResultErr(std::move(*err));
+  }
   IntegerSpec spec;
 
   auto checkAndConvertIntegerBound = [](const picojson::value& value
@@ -1106,6 +1386,9 @@ Result<IntegerSpec, SchemaError> SchemaParser::ParseInteger(const picojson::obje
 }
 
 Result<NumberSpec, SchemaError> SchemaParser::ParseNumber(const picojson::object& schema) {
+  if (auto err = CheckNotDoesNotRejectType(schema, "number")) {
+    return ResultErr(std::move(*err));
+  }
   if (schema.count("multipleOf")) {
     const auto& value = schema.at("multipleOf");
     if (!value.is<int64_t>() && !value.is<double>()) {
@@ -1234,18 +1517,97 @@ Result<StringSpec, SchemaError> SchemaParser::ParseString(const picojson::object
                                "minLength/maxLength";
     }
   }
+  if (schema.count("not")) {
+    auto not_result = ParseNotConstraint(schema.at("not"));
+    if (not_result.IsErr()) return ResultErr(std::move(not_result).UnwrapErr());
+    const auto& not_constraint = not_result.ValueRef();
+    if (not_constraint.reject_all || not_constraint.excluded_types.count("string")) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "String schema is excluded by not"
+      );
+    }
+    if (not_constraint.has_unsupported) {
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint on string schema";
+    }
+    std::unordered_set<std::string> seen;
+    for (const auto& excl : not_constraint.excluded_values) {
+      if (excl.is<std::string>()) {
+        const auto& val = excl.get<std::string>();
+        if (seen.insert(val).second) {
+          spec.excluded_values.push_back(val);
+        }
+      }
+    }
+    if (spec.max_length == 0 && seen.count("")) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema,
+          "Empty string is excluded by not while maxLength is 0"
+      );
+    }
+  }
   return ResultOk(std::move(spec));
 }
 
-Result<BooleanSpec, SchemaError> SchemaParser::ParseBoolean(const picojson::object&) {
-  return ResultOk(BooleanSpec{});
+Result<BooleanSpec, SchemaError> SchemaParser::ParseBoolean(const picojson::object& schema) {
+  BooleanSpec spec;
+  if (schema.count("not")) {
+    auto not_result = ParseNotConstraint(schema.at("not"));
+    if (not_result.IsErr()) return ResultErr(std::move(not_result).UnwrapErr());
+    const auto& not_constraint = not_result.ValueRef();
+    if (not_constraint.reject_all || not_constraint.excluded_types.count("boolean")) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "Boolean schema is excluded by not"
+      );
+    }
+    if (not_constraint.has_unsupported) {
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint on boolean schema";
+    }
+    for (const auto& excl : not_constraint.excluded_values) {
+      if (excl.is<bool>()) {
+        if (excl.get<bool>()) {
+          spec.allow_true = false;
+        } else {
+          spec.allow_false = false;
+        }
+      }
+    }
+    if (!spec.allow_true && !spec.allow_false) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "All boolean values are excluded by not"
+      );
+    }
+  }
+  return ResultOk(spec);
 }
 
-Result<NullSpec, SchemaError> SchemaParser::ParseNull(const picojson::object&) {
+Result<NullSpec, SchemaError> SchemaParser::ParseNull(const picojson::object& schema) {
+  if (schema.count("not")) {
+    auto not_result = ParseNotConstraint(schema.at("not"));
+    if (not_result.IsErr()) return ResultErr(std::move(not_result).UnwrapErr());
+    const auto& not_constraint = not_result.ValueRef();
+    if (not_constraint.reject_all || not_constraint.excluded_types.count("null")) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "Null schema is excluded by not"
+      );
+    }
+    for (const auto& excl : not_constraint.excluded_values) {
+      if (excl.is<picojson::null>()) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsatisfiableSchema, "Null value is excluded by not"
+        );
+      }
+    }
+    if (not_constraint.has_unsupported) {
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint on null schema";
+    }
+  }
   return ResultOk(NullSpec{});
 }
 
 Result<ArraySpec, SchemaError> SchemaParser::ParseArray(const picojson::object& schema) {
+  if (auto err = CheckNotDoesNotRejectType(schema, "array")) {
+    return ResultErr(std::move(*err));
+  }
   WarnUnsupportedKeywords(schema, {"uniqueItems", "contains", "minContains", "maxContains"});
   ArraySpec spec;
 
@@ -1379,6 +1741,9 @@ Result<ArraySpec, SchemaError> SchemaParser::ParseArray(const picojson::object& 
 }
 
 Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object& schema) {
+  if (auto err = CheckNotDoesNotRejectType(schema, "object")) {
+    return ResultErr(std::move(*err));
+  }
   ObjectSpec spec;
 
   if (schema.count("properties")) {
@@ -1563,6 +1928,19 @@ Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& 
         SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
     );
   }
+  if (schema.count("not")) {
+    auto not_result = ParseNotConstraint(schema.at("not"));
+    if (not_result.IsErr()) return ResultErr(std::move(not_result).UnwrapErr());
+    const auto& not_constraint = not_result.ValueRef();
+    if (not_constraint.MatchesValue(schema.at("const"))) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "const value is excluded by not"
+      );
+    }
+    if (not_constraint.has_unsupported) {
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint combined with 'const'";
+    }
+  }
   ConstSpec spec;
   spec.json_value = schema.at("const").serialize();
   return ResultOk(std::move(spec));
@@ -1580,14 +1958,26 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   auto types_result = ParseLiteralTypes(schema);
   if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
   const auto types = std::move(types_result).Unwrap();
+  std::optional<NotConstraint> not_constraint;
+  if (schema.count("not")) {
+    auto not_result = ParseNotConstraint(schema.at("not"));
+    if (not_result.IsErr()) return ResultErr(std::move(not_result).UnwrapErr());
+    not_constraint = std::move(not_result).Unwrap();
+    if (not_constraint->has_unsupported) {
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint combined with 'enum'";
+    }
+  }
   for (const auto& value : enum_array) {
-    if (ValueMatchesLiteralTypes(value, types)) {
+    if (ValueMatchesLiteralTypes(value, types) &&
+        (!not_constraint.has_value() || !not_constraint->MatchesValue(value))) {
       spec.json_values.push_back(value.serialize());
     }
   }
   if (spec.json_values.empty()) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+        SchemaErrorType::kUnsatisfiableSchema,
+        not_constraint.has_value() ? "No enum value satisfies type and not constraints"
+                                   : "No enum value satisfies type"
     );
   }
   return ResultOk(std::move(spec));
@@ -1861,8 +2251,18 @@ Result<TypeArraySpec, SchemaError> SchemaParser::ParseTypeArray(
     schema_copy["type"] = type;
     auto type_result =
         Parse(picojson::value(schema_copy), rule_name_hint + "_" + type.get<std::string>());
-    if (type_result.IsErr()) return ResultErr(std::move(type_result).UnwrapErr());
+    if (type_result.IsErr()) {
+      if (type_result.ErrRef().Type() == SchemaErrorType::kUnsatisfiableSchema) {
+        continue;
+      }
+      return ResultErr(std::move(type_result).UnwrapErr());
+    }
     spec.type_schemas.push_back(std::move(type_result).Unwrap());
+  }
+  if (spec.type_schemas.empty()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "No type in type array is satisfiable"
+    );
   }
   return ResultOk(std::move(spec));
 }
@@ -2593,23 +2993,231 @@ bool JSONSchemaConverter::IsAllowedJSONLiteral(const std::string& json_value, bo
   return IsAllowedLiteral(value, raw_string);
 }
 
-int32_t JSONSchemaConverter::ExcludingString(
+namespace {
+
+FSMWithStartEnd BuildJSONStringLiteralFSM(const std::string& raw_str) {
+  FSM fsm(1);
+  int cur = 0;
+
+  auto add_hex4 = [&](int from, int to, uint16_t code_unit) {
+    int s = from;
+    for (int shift = 12; shift >= 0; shift -= 4) {
+      int nibble = (code_unit >> shift) & 0xF;
+      int next = (shift == 0) ? to : fsm.AddState();
+      if (nibble < 10) {
+        int ch = '0' + nibble;
+        fsm.AddEdge(s, next, ch, ch);
+      } else {
+        int hi = 'A' + (nibble - 10);
+        int lo = 'a' + (nibble - 10);
+        fsm.AddEdge(s, next, hi, hi);
+        fsm.AddEdge(s, next, lo, lo);
+      }
+      s = next;
+    }
+  };
+
+  auto add_u_escape = [&](int from, int to, uint16_t code_unit) {
+    int s_bs = fsm.AddState();
+    int s_u = fsm.AddState();
+    fsm.AddEdge(from, s_bs, '\\', '\\');
+    fsm.AddEdge(s_bs, s_u, 'u', 'u');
+    add_hex4(s_u, to, code_unit);
+  };
+
+  for (size_t offset = 0; offset < raw_str.size();) {
+    int next = fsm.AddState();
+    TCodepoint cp = 0;
+    int32_t num_bytes = 1;
+    if (raw_str[offset] != '\0') {
+      std::tie(cp, num_bytes) = ParseNextUTF8(raw_str.c_str() + offset);
+    }
+    if (cp == CharHandlingError::kInvalidUTF8 || num_bytes <= 0 ||
+        offset + static_cast<size_t>(num_bytes) > raw_str.size() || cp < 0 || cp > 0x10FFFF) {
+      uint8_t byte = static_cast<uint8_t>(raw_str[offset]);
+      fsm.AddEdge(cur, next, byte, byte);
+      cur = next;
+      ++offset;
+      continue;
+    }
+
+    auto add_two_char_escape = [&](char esc) {
+      int s = fsm.AddState();
+      fsm.AddEdge(cur, s, '\\', '\\');
+      fsm.AddEdge(s, next, static_cast<uint8_t>(esc), static_cast<uint8_t>(esc));
+    };
+    if (cp == '"') {
+      add_two_char_escape('"');
+    } else if (cp == '\\') {
+      add_two_char_escape('\\');
+    } else if (cp == '/') {
+      fsm.AddEdge(cur, next, '/', '/');
+      add_two_char_escape('/');
+    } else if (cp == '\b') {
+      add_two_char_escape('b');
+    } else if (cp == '\f') {
+      add_two_char_escape('f');
+    } else if (cp == '\n') {
+      add_two_char_escape('n');
+    } else if (cp == '\r') {
+      add_two_char_escape('r');
+    } else if (cp == '\t') {
+      add_two_char_escape('t');
+    } else if (cp >= 0x20 && cp <= 0x7E) {
+      fsm.AddEdge(cur, next, cp, cp);
+    } else if (cp >= 0x80) {
+      int s = cur;
+      for (int32_t i = 0; i < num_bytes; ++i) {
+        int target = (i + 1 == num_bytes) ? next : fsm.AddState();
+        uint8_t byte = static_cast<uint8_t>(raw_str[offset + i]);
+        fsm.AddEdge(s, target, byte, byte);
+        s = target;
+      }
+    }
+
+    if (cp <= 0xFFFF) {
+      add_u_escape(cur, next, static_cast<uint16_t>(cp));
+    } else {
+      uint32_t v = static_cast<uint32_t>(cp - 0x10000);
+      uint16_t hi = static_cast<uint16_t>(0xD800 + (v >> 10));
+      uint16_t lo = static_cast<uint16_t>(0xDC00 + (v & 0x3FF));
+      int mid = fsm.AddState();
+      add_u_escape(cur, mid, hi);
+      add_u_escape(mid, next, lo);
+    }
+
+    cur = next;
+    offset += static_cast<size_t>(num_bytes);
+  }
+  return FSMWithStartEnd(fsm, 0, {cur}, false);
+}
+
+// State cap for complementing the union of excluded string literals; the union stays far below it.
+constexpr int kMaxExcludedValuesComplementStates = 1000000;
+
+FSMWithStartEnd BuildExcludedJSONStringValuesComplementFSM(
+    const std::vector<std::string>& excluded_values
+) {
+  std::vector<FSMWithStartEnd> fsms;
+  fsms.reserve(excluded_values.size());
+  for (const auto& value : excluded_values) {
+    fsms.push_back(BuildJSONStringLiteralFSM(value));
+  }
+  auto union_fsm = FSMWithStartEnd::Union(fsms);
+  auto complement = union_fsm.Not(kMaxExcludedValuesComplementStates);
+  XGRAMMAR_CHECK(complement.IsOk())
+      << "Cannot complement excluded string values: " << std::move(complement).UnwrapErr().what();
+  return std::move(complement).Unwrap();
+}
+
+int CountUTF8Codepoints(const std::string& text) {
+  int count = 0;
+  for (size_t offset = 0; offset < text.size();) {
+    if (text[offset] == '\0') {
+      ++offset;
+    } else {
+      auto [cp, num_bytes] = ParseNextUTF8(text.c_str() + offset);
+      if (cp == CharHandlingError::kInvalidUTF8 || num_bytes <= 0 ||
+          offset + static_cast<size_t>(num_bytes) > text.size()) {
+        ++offset;
+      } else {
+        offset += static_cast<size_t>(num_bytes);
+      }
+    }
+    ++count;
+  }
+  return count;
+}
+
+// Length bounds are intersected with the 'not' exclusions as an unrolled regex. Past this cap the
+// automaton grows too large, so the bounds are dropped instead.
+constexpr int kMaxBoundedNotLength = 128;
+
+int MaxExcludedValueLength(const std::vector<std::string>& values) {
+  int max_length = 0;
+  for (const auto& value : values) {
+    max_length = std::max(max_length, CountUTF8Codepoints(value));
+  }
+  return max_length;
+}
+
+// Returns the ".{min,max}" regex for a bounded string whose length bound is within the cap, or
+// nullopt (with the existing warning) when the bound exceeds it.
+std::optional<std::string> TryBuildBoundedStringRegex(
+    const StringSpec& spec, const std::string& rule_name
+) {
+  const bool within_bound = (spec.max_length == -1 && spec.min_length <= kMaxBoundedNotLength) ||
+                            (spec.max_length != -1 && spec.max_length <= kMaxBoundedNotLength);
+  if (within_bound) {
+    return ".{" + std::to_string(spec.min_length) + "," +
+           (spec.max_length == -1 ? "" : std::to_string(spec.max_length)) + "}";
+  }
+  XGRAMMAR_LOG(WARNING) << "Ignoring the length constraints of string " << rule_name
+                        << " (minLength=" << spec.min_length << ", maxLength=" << spec.max_length
+                        << ") combined with 'not' because the bound exceeds "
+                        << kMaxBoundedNotLength;
+  return std::nullopt;
+}
+
+// State cap for the CFG expansion fallback; patterns that need more are treated as unsupported.
+constexpr int kMaxRegexFallbackStates = 10000;
+
+std::optional<FSMWithStartEnd> TryBuildRegexBodyFSM(
+    const std::string& regex, bool json_string, bool allow_cfg_fallback
+) {
+  bool try_direct_fsm = true;
+  if (json_string) {
+    try_direct_fsm = std::all_of(regex.begin(), regex.end(), [](unsigned char character) {
+      return character >= 0x20 && character <= 0x7e;
+    });
+  }
+  if (try_direct_fsm) {
+    auto fsm_result = GrammarFSMBuilder::Regex(regex, json_string);
+    if (fsm_result.IsOk()) {
+      auto fsm = std::move(fsm_result).Unwrap();
+      std::unordered_set<int> reachable_states;
+      fsm.GetReachableStates(&reachable_states);
+      bool non_empty =
+          std::any_of(reachable_states.begin(), reachable_states.end(), [&](int state) {
+            return fsm.IsEndState(state);
+          });
+      if (non_empty) {
+        return fsm;
+      }
+    }
+  }
+  if (allow_cfg_fallback) {
+    auto regular_result = GrammarFSMBuilder::FromRegularGrammar(
+        Grammar::FromEBNF(RegexToEBNF(regex)), kMaxRegexFallbackStates
+    );
+    if (regular_result.IsOk()) {
+      return std::move(regular_result).Unwrap();
+    }
+  }
+  return std::nullopt;
+}
+
+int32_t FilterAndEmitStringFSM(
     const std::string& regex,
     const std::string& rule_name,
-    bool close_json_string,
-    const std::vector<std::string>& excluded_keys
+    const std::vector<std::string>& substring_excludes,
+    const std::vector<std::string>& exact_excludes,
+    const std::function<int32_t(const FSMWithStartEnd&)>& emit_fn
 ) {
   auto parsed = GrammarFSMBuilder::Regex(regex, false);
   XGRAMMAR_CHECK(parsed.IsOk()) << "Cannot build the FSM of " << regex << ": "
                                 << std::move(parsed).UnwrapErr().what();
-  auto exclusion = GrammarFSMBuilder::TagDispatch({{}, false, excludes_});
-  XGRAMMAR_CHECK(exclusion.has_value()) << "Invalid JSONSchemaFormat.excludes";
-  auto intersected = FSMWithStartEnd::Intersect(std::move(parsed).Unwrap(), *exclusion);
-  XGRAMMAR_CHECK(intersected.IsOk()) << "Cannot intersect JSONSchemaFormat.excludes: "
-                                     << std::move(intersected).UnwrapErr().what();
-  auto fsm = std::move(intersected).Unwrap();
-  if (!excluded_keys.empty()) {
-    auto keys = TrieFSMBuilder::Build(excluded_keys, {});
+  auto fsm = std::move(parsed).Unwrap();
+  if (!substring_excludes.empty()) {
+    auto exclusion = GrammarFSMBuilder::TagDispatch({{}, false, substring_excludes});
+    XGRAMMAR_CHECK(exclusion.has_value()) << "Invalid string excludes";
+    auto intersected = FSMWithStartEnd::Intersect(fsm, *exclusion);
+    XGRAMMAR_CHECK(intersected.IsOk())
+        << "Cannot intersect string excludes: " << std::move(intersected).UnwrapErr().what();
+    fsm = std::move(intersected).Unwrap();
+  }
+  if (!exact_excludes.empty()) {
+    auto keys = TrieFSMBuilder::Build(exact_excludes, {});
     XGRAMMAR_CHECK(keys.has_value());
     auto other_keys = keys->Not();
     XGRAMMAR_CHECK(other_keys.IsOk());
@@ -2617,6 +3225,51 @@ int32_t JSONSchemaConverter::ExcludingString(
     XGRAMMAR_CHECK(filtered.IsOk());
     fsm = std::move(filtered).Unwrap();
   }
+  return emit_fn(fsm);
+}
+
+}  // namespace
+
+int32_t JSONSchemaConverter::ExcludingString(
+    const std::string& regex,
+    const std::string& rule_name,
+    bool close_json_string,
+    const std::vector<std::string>& excluded_keys
+) {
+  return FilterAndEmitStringFSM(
+      regex,
+      rule_name,
+      excludes_,
+      excluded_keys,
+      [&](const FSMWithStartEnd& fsm) {
+        return EmitStringBodyFromFSM(fsm, rule_name, close_json_string, !excluded_keys.empty());
+      }
+  );
+}
+
+int32_t JSONSchemaConverter::ExcludeRawString(
+    const std::string& regex,
+    const std::string& rule_name,
+    const std::vector<std::string>& substring_excludes,
+    const std::vector<std::string>& exact_excludes
+) {
+  return FilterAndEmitStringFSM(
+      regex,
+      rule_name,
+      substring_excludes,
+      exact_excludes,
+      [&](const FSMWithStartEnd& fsm) {
+        return EmitStringBodyFromFSM(fsm, rule_name, false, !exact_excludes.empty());
+      }
+  );
+}
+
+int32_t JSONSchemaConverter::EmitStringBodyFromFSM(
+    const FSMWithStartEnd& fsm,
+    const std::string& rule_name,
+    bool close_json_string,
+    bool share_continuations
+) {
   // Do not emit paths that can never complete after exclusions. Otherwise a matcher
   // could accept a forbidden alternative's prefix and reach an all-rejected mask later.
   std::vector<std::vector<int>> predecessors(fsm.NumStates());
@@ -2755,7 +3408,7 @@ int32_t JSONSchemaConverter::ExcludingString(
       bool single_ascii = codepoints.size() == 1 && codepoints[0].lower == codepoints[0].upper &&
                           codepoints[0].upper <= 0x7f;
       // Keep self-loops local for the compiler's speculative string-mask fast path.
-      if (!excluded_keys.empty() && !single_ascii && target != state) {
+      if (share_continuations && !single_ascii && target != state) {
         std::vector<int32_t> key{target};
         key.reserve(1 + codepoints.size() * 2);
         for (const auto& range : codepoints) {
@@ -2910,10 +3563,32 @@ int32_t JSONSchemaConverter::GenerateNumber(const NumberSpec& spec, const std::s
 }
 
 int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::string& rule_name) {
+  auto emit_with_excluded_values = [&](FSMWithStartEnd base_fsm) -> int32_t {
+    auto not_fsm = BuildExcludedJSONStringValuesComplementFSM(spec.excluded_values);
+    auto filtered = FSMWithStartEnd::Intersect(base_fsm, not_fsm);
+    XGRAMMAR_CHECK(filtered.IsOk())
+        << "Cannot intersect not constraint: " << std::move(filtered).UnwrapErr().what();
+    int32_t body = EmitStringBodyFromFSM(
+        std::move(filtered).Unwrap(), rule_name, /*close_json_string=*/true, true
+    );
+    if (body == Unsatisfiable()) {
+      return Unsatisfiable();
+    }
+    return Sequence({ByteString("\""), body});
+  };
+
   // Check for format
   if (spec.format.has_value()) {
     auto regex = JSONFormatToRegexPattern(*spec.format);
     if (regex.has_value()) {
+      if (!spec.excluded_values.empty()) {
+        auto fsm = TryBuildRegexBodyFSM(*regex, /*json_string=*/false, /*allow_cfg_fallback=*/true);
+        if (fsm.has_value()) {
+          return emit_with_excluded_values(std::move(*fsm));
+        }
+        XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint combined with format \""
+                              << *spec.format << "\"; ignoring 'not'";
+      }
       // The built-in format regexes use constructs that the FSM regex engine does not fully
       // support yet (e.g. quoted email local parts), so they keep the CFG expansion.
       return Sequence({ByteString("\""), RegexExpression(*regex, false, true), ByteString("\"")});
@@ -2921,6 +3596,15 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
   }
   // Check for pattern
   if (spec.pattern.has_value()) {
+    if (!spec.excluded_values.empty()) {
+      auto fsm =
+          TryBuildRegexBodyFSM(*spec.pattern, /*json_string=*/true, /*allow_cfg_fallback=*/true);
+      if (fsm.has_value()) {
+        return emit_with_excluded_values(std::move(*fsm));
+      }
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint combined with pattern \""
+                            << *spec.pattern << "\"; ignoring 'not'";
+    }
     return Sequence(
         {ByteString("\""), RegexExpression(*spec.pattern, /*json_string=*/true), ByteString("\"")}
     );
@@ -2933,12 +3617,41 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
   if (spec.min_length != 0 || spec.max_length != -1) {
     if (!excludes_.empty()) {
       WarnDroppedLengthConstraints(spec, rule_name);
+    } else if (!spec.excluded_values.empty()) {
+      if (spec.min_length > MaxExcludedValueLength(spec.excluded_values)) {
+        int32_t character = builder_.AddCharacterClass(
+            {{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true
+        );
+        int32_t body =
+            Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
+        return Sequence({ByteString("\""), body, ByteString("\"")});
+      }
+      if (auto bounded_regex = TryBuildBoundedStringRegex(spec, rule_name)) {
+        auto fsm = GrammarFSMBuilder::Regex(*bounded_regex, /*json_string=*/true);
+        if (fsm.IsOk()) {
+          return emit_with_excluded_values(std::move(fsm).Unwrap());
+        }
+      }
     } else {
       int32_t character =
           builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
       int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
       return Sequence({ByteString("\""), body, ByteString("\"")});
     }
+  }
+  if (!spec.excluded_values.empty()) {
+    auto parsed = GrammarFSMBuilder::Regex(kJSONStringBodyRegex, false);
+    XGRAMMAR_CHECK(parsed.IsOk());
+    auto base_fsm = std::move(parsed).Unwrap();
+    if (!excludes_.empty()) {
+      auto exclusion = GrammarFSMBuilder::TagDispatch({{}, false, excludes_});
+      XGRAMMAR_CHECK(exclusion.has_value()) << "Invalid JSONSchemaFormat.excludes";
+      auto intersected = FSMWithStartEnd::Intersect(base_fsm, *exclusion);
+      XGRAMMAR_CHECK(intersected.IsOk()) << "Cannot intersect JSONSchemaFormat.excludes: "
+                                         << std::move(intersected).UnwrapErr().what();
+      base_fsm = std::move(intersected).Unwrap();
+    }
+    return emit_with_excluded_values(std::move(base_fsm));
   }
   // Default string
   return Sequence({ByteString("\""), RuleRef(kBasicStringSub)});
@@ -2947,7 +3660,17 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
 int32_t JSONSchemaConverter::GenerateBoolean(
     const BooleanSpec& spec, const std::string& rule_name
 ) {
-  return Choice({ByteString("true"), ByteString("false")});
+  std::vector<int32_t> choices;
+  if (spec.allow_true) {
+    choices.push_back(ByteString("true"));
+  }
+  if (spec.allow_false) {
+    choices.push_back(ByteString("false"));
+  }
+  if (choices.empty()) {
+    return Unsatisfiable();
+  }
+  return Choice(choices);
 }
 
 int32_t JSONSchemaConverter::GenerateNull(const NullSpec& spec, const std::string& rule_name) {
@@ -3738,19 +4461,35 @@ int32_t JSONSchemaConverter::GenerateObject(
 }
 
 int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string& rule_name) {
-  std::vector<int32_t> choices = {
-      RuleRef(kBasicString),
-      RuleRef(kBasicBoolean),
-      RuleRef(kBasicNull),
-      RuleRef(kBasicArray),
-      RuleRef(kBasicObject)
-  };
+  std::vector<int32_t> choices;
   if (!spec.constrain_number) {
-    choices.insert(choices.begin(), RuleRef(kBasicNumber));
+    choices.push_back(RuleRef(kBasicNumber));
   } else if (spec.numeric_schema) {
-    choices.insert(
-        choices.begin(), RuleRef(CreateRule(spec.numeric_schema, rule_name + "_number"))
+    choices.push_back(RuleRef(CreateRule(spec.numeric_schema, rule_name + "_number")));
+  }
+  if (spec.allow_string) {
+    choices.push_back(
+        spec.string_schema ? RuleRef(CreateRule(spec.string_schema, rule_name + "_string"))
+                           : RuleRef(kBasicString)
     );
+  }
+  if (spec.allow_boolean) {
+    choices.push_back(
+        spec.boolean_schema ? RuleRef(CreateRule(spec.boolean_schema, rule_name + "_boolean"))
+                            : RuleRef(kBasicBoolean)
+    );
+  }
+  if (spec.allow_null) {
+    choices.push_back(RuleRef(kBasicNull));
+  }
+  if (spec.allow_array) {
+    choices.push_back(RuleRef(kBasicArray));
+  }
+  if (spec.allow_object) {
+    choices.push_back(RuleRef(kBasicObject));
+  }
+  if (choices.empty()) {
+    return Unsatisfiable();
   }
   return Choice(choices);
 }
@@ -4244,18 +4983,67 @@ int32_t XMLToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
   if (nested_object_level_ <= 1) {
+    auto try_regex_with_excluded_values = [&](const std::string& regex_str,
+                                              const char* kind,
+                                              const std::string& label) -> std::optional<int32_t> {
+      if (spec.excluded_values.empty()) return std::nullopt;
+      auto fsm = TryBuildRegexBodyFSM(regex_str, false, true);
+      if (fsm.has_value()) {
+        auto keys = TrieFSMBuilder::Build(spec.excluded_values, {});
+        XGRAMMAR_CHECK(keys.has_value());
+        auto other_keys = keys->Not();
+        XGRAMMAR_CHECK(other_keys.IsOk());
+        auto filtered = FSMWithStartEnd::Intersect(*fsm, std::move(other_keys).Unwrap());
+        XGRAMMAR_CHECK(filtered.IsOk());
+        return EmitStringBodyFromFSM(std::move(filtered).Unwrap(), rule_name, false, true);
+      }
+      XGRAMMAR_LOG(WARNING) << "Unsupported 'not' constraint combined with " << kind << " \""
+                            << label << "\"; ignoring 'not'";
+      return std::nullopt;
+    };
+
+    auto string_excludes = excludes_;
+    string_excludes.push_back(xml_wrapper_.parameter_suffix);
     if (spec.format.has_value()) {
       auto regex = JSONFormatToRegexPattern(*spec.format, /*raw_string=*/true);
       if (regex.has_value()) {
+        if (auto body = try_regex_with_excluded_values(*regex, "format", *spec.format)) {
+          return *body;
+        }
         return RegexExpression(*regex, false, true);
       }
     }
     if (spec.pattern.has_value()) {
+      if (auto body = try_regex_with_excluded_values(*spec.pattern, "pattern", *spec.pattern)) {
+        return *body;
+      }
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
     const bool bounded = spec.min_length != 0 || spec.max_length != -1;
     if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
       return GenerateGLMBoundedString(spec, rule_name);
+    }
+    if (!spec.excluded_values.empty()) {
+      if (bounded) {
+        if (!excludes_.empty()) {
+          WarnDroppedLengthConstraints(spec, rule_name);
+        } else {
+          if (spec.min_length > MaxExcludedValueLength(spec.excluded_values)) {
+            return Repeat(
+                rule_name + "_characters",
+                builder_.AddCharacterClass({{0, 0x10ffff}}),
+                spec.min_length,
+                spec.max_length
+            );
+          }
+          if (auto bounded_regex = TryBuildBoundedStringRegex(spec, rule_name)) {
+            return ExcludeRawString(
+                *bounded_regex, rule_name, string_excludes, spec.excluded_values
+            );
+          }
+        }
+      }
+      return ExcludeRawString(".*", rule_name, string_excludes, spec.excluded_values);
     }
     // Without exclusions, a length bound or an unrecognized format keeps the plain repetition.
     if (excludes_.empty() && (bounded || spec.format.has_value())) {
@@ -4281,7 +5069,23 @@ int32_t XMLToolCallingConverter::GenerateAny(const AnySpec& spec, const std::str
     return RuleRef(kXMLObject);
   }
   if (nested_object_level_ == 1) {
-    return Choice({RuleRef(kXMLString), RuleRef(kBasicArray), RuleRef(kBasicObject)});
+    std::vector<int32_t> choices;
+    if (spec.allow_string) {
+      choices.push_back(
+          spec.string_schema ? RuleRef(CreateRule(spec.string_schema, rule_name + "_string"))
+                             : RuleRef(kXMLString)
+      );
+    }
+    if (spec.allow_array) {
+      choices.push_back(RuleRef(kBasicArray));
+    }
+    if (spec.allow_object) {
+      choices.push_back(RuleRef(kBasicObject));
+    }
+    if (choices.empty()) {
+      return Unsatisfiable();
+    }
+    return Choice(choices);
   }
   return JSONSchemaConverter::GenerateAny(spec, rule_name);
 }
