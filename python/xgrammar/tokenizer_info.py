@@ -309,7 +309,7 @@ class TokenizerInfo(XGRObject):
         # maintain tokenizer's indexing
         encoded_vocab = [""] * vocab_size
         for token, idx in vocab_dict.items():
-            if idx < vocab_size:
+            if 0 <= idx < vocab_size:
                 encoded_vocab[idx] = token
 
         if isinstance(tokenizer, PreTrainedTokenizerFast):
