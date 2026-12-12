@@ -942,11 +942,6 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     auto obj_result = ParseObject(schema_obj);
     if (obj_result.IsErr()) return ResultErr(std::move(obj_result).UnwrapErr());
     result = SchemaSpec::Make(std::move(obj_result).Unwrap(), cache_key, rule_name_hint);
-  } else if (schema_obj.count("items") || schema_obj.count("prefixItems") ||
-             schema_obj.count("unevaluatedItems")) {
-    auto array_result = ParseArray(schema_obj);
-    if (array_result.IsErr()) return ResultErr(std::move(array_result).UnwrapErr());
-    result = SchemaSpec::Make(std::move(array_result).Unwrap(), cache_key, rule_name_hint);
   } else {
     AnySpec spec;
     if (schema_obj.count("minimum") || schema_obj.count("maximum") ||
@@ -960,6 +955,14 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
         return ResultErr(std::move(number_result).UnwrapErr());
       }
       // An empty numeric range still permits strings, objects and other non-numbers.
+    }
+    if (schema_obj.count("items") || schema_obj.count("prefixItems") ||
+        schema_obj.count("unevaluatedItems")) {
+      // Array keywords constrain arrays only; non-array instances remain valid.
+      auto array_result = ParseArray(schema_obj);
+      if (array_result.IsErr()) return ResultErr(std::move(array_result).UnwrapErr());
+      spec.array_schema =
+          SchemaSpec::Make(std::move(array_result).Unwrap(), "", rule_name_hint + "_array");
     }
     result = SchemaSpec::Make(std::move(spec), cache_key, rule_name_hint);
   }
@@ -3742,7 +3745,8 @@ int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string&
       RuleRef(kBasicString),
       RuleRef(kBasicBoolean),
       RuleRef(kBasicNull),
-      RuleRef(kBasicArray),
+      spec.array_schema ? RuleRef(CreateRule(spec.array_schema, rule_name + "_array"))
+                        : RuleRef(kBasicArray),
       RuleRef(kBasicObject)
   };
   if (!spec.constrain_number) {
@@ -4281,7 +4285,12 @@ int32_t XMLToolCallingConverter::GenerateAny(const AnySpec& spec, const std::str
     return RuleRef(kXMLObject);
   }
   if (nested_object_level_ == 1) {
-    return Choice({RuleRef(kXMLString), RuleRef(kBasicArray), RuleRef(kBasicObject)});
+    return Choice(
+        {RuleRef(kXMLString),
+         spec.array_schema ? RuleRef(CreateRule(spec.array_schema, rule_name + "_array"))
+                           : RuleRef(kBasicArray),
+         RuleRef(kBasicObject)}
+    );
   }
   return JSONSchemaConverter::GenerateAny(spec, rule_name);
 }
