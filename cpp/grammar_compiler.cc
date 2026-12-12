@@ -533,7 +533,9 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
 
   XGRAMMAR_DCHECK(init_rule_id_ != -1 && grammar_->per_rule_fsms[init_rule_id_].has_value());
   auto [speculative_calculation, speculative_mask] = GetSpeculativeCalculation();
-  if (has_char_budget_rules_) {
+  // A speculatively accepted token stays in the initial rule (case B re-enters it) and so enters
+  // no other budgeted rule. The matcher cuts the mask at an enclosing rule's budget boundary.
+  if (grammar_->GetRule(init_rule_id_).max_chars >= 0) {
     speculative_calculation = false;
   }
 

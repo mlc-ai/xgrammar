@@ -407,3 +407,25 @@ def test_token_crossing_into_budgeted_sibling_rule_is_masked() -> None:
             matcher = xgr.GrammarMatcher(compiled)
             assert matcher.accept_string(prefix)
             assert matcher.accept_token(vocab.index(token)) == (vocab.index(token) in allowed)
+
+
+def test_budget_elsewhere_keeps_mask_fast_paths_exact() -> None:
+    # `t` has no budget, so its masks may be built by self-loop speculation even though `b` has
+    # one; they must match the budget-free grammar. `b` is recursive, so each re-entry still
+    # enforces the outer occurrence's budget.
+    vocab = ["<s>", "</s>", "a", "b", "ab", "abcd", "<", ">", "<|x|>", "|", "中", "中文"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[1])
+    compiler = xgr.GrammarCompiler(tokenizer_info, cache_enabled=False)
+    body = 'root ::= "<" t ">" b "|"\nt ::= (Token(8) | [a-z] | [\\u4e00-\\u9fff])*\n'
+    budgeted = compiler.compile_grammar(
+        xgr.Grammar.from_ebnf(body + 'b[max_chars=3] ::= [a-z] b | ""')
+    )
+    plain = compiler.compile_grammar(xgr.Grammar.from_ebnf(body + 'b ::= [a-z] b | ""'))
+    for prefix in ["<", "<ab", "<中文", "<" + "a" * 3000]:
+        assert _allowed_token_ids_after(
+            budgeted, tokenizer_info, prefix
+        ) == _allowed_token_ids_after(plain, tokenizer_info, prefix)
+    assert _allowed_token_ids_after(budgeted, tokenizer_info, "<ab>") == [2, 3, 4, 9]
+    assert _allowed_token_ids_after(plain, tokenizer_info, "<ab>") == [2, 3, 4, 5, 9]
+    assert _allowed_token_ids_after(budgeted, tokenizer_info, "<ab>ab") == [2, 3, 9]
+    assert _allowed_token_ids_after(budgeted, tokenizer_info, "<ab>abc") == [9]
