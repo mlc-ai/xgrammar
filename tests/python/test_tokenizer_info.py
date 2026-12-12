@@ -311,6 +311,19 @@ def test_model_vocab_size_smaller_than_tokenizer(tokenizer_path: str, model_voca
     print(len(tokenizer_info.decoded_vocab))
 
 
+def test_from_huggingface_skips_negative_vocab_ids(monkeypatch):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"a": 0, "b": 1, "c": 2}
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab)))
+    monkeypatch.setattr(tokenizer, "get_vocab", lambda: {**vocab, "missing": -1})
+
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=3, stop_token_ids=[0])
+    assert info.decoded_vocab[2] == b"c"
+
+
 def test_tokenizer_info_vocab_size_smaller_than_vocab_raises():
     # vocab_size only ever pads the vocab; a value below the number of real tokens leaves token ids
     # without a slot and used to corrupt an internal table. It must be rejected.
