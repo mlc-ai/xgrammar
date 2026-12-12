@@ -41,6 +41,8 @@ class JSONSchemaFormat(BaseModel):
         "cohere_xml",
         "kimi_k3_xml",
         "deepseek_v4_1_xml",
+        "gemma",
+        "muse_xml",
     ] = "json"
     """How to parse the content. Valid values: \"json\" (standard JSON), \"qwen_xml\" (Qwen XML:
     <parameter=key>value</parameter>), \"minimax_xml\" (MiniMax XML:
@@ -50,20 +52,36 @@ class JSONSchemaFormat(BaseModel):
     \"deepseek_v4_1_xml\" (DeepSeek-V4.1: <{dsml_token} parameter name=\"key\" string=\"true|false\">value</{dsml_token} parameter>),
     \"glm_xml\" (GLM XML: <arg_key>key</arg_key><arg_value>value</arg_value>),
     \"cohere_xml\" (Cohere XML: <cofl:value name=\"key\" type=\"raw|json|dict|list\">value</cofl:value>),
-    \"kimi_k3_xml\" (Kimi-K3: <|open|>argument key=\"key\" type=\"type\"<|sep|>value<|close|>argument<|sep|>)."""
+    \"kimi_k3_xml\" (Kimi-K3: <|open|>argument key=\"key\" type=\"type\"<|sep|>value<|close|>argument<|sep|>),
+    \"gemma\" (Gemma 4: {key:<|\"|>string value<|\"|>,key2:123}; unquoted keys and <|\"|>-delimited
+    strings at every nesting level, declared keys sorted case-insensitively as the chat template's
+    dictsort renders them),
+    \"muse_xml\" (Muse ATEM: <atem:parameter name=\"key\">value</atem:parameter>)."""
     any_order: bool = False
     """Whether object properties may appear in any order.
 
     - False (default): properties follow the schema's declared order, fully validated (required
       keys present, no duplicates).
-    - True: properties may appear in any order; only key validity and each key's value schema are
-      enforced. Key presence and uniqueness are not checked, so required keys may be missing and
-      keys may repeat. The entry count is bounded to ``[max(minProperties, n_required),
-      maxProperties]`` (unbounded when maxProperties is unset).
+    - True: properties may appear in any order. Every entry must be a permitted key with a value
+      matching that key's schema. When the object has at most 8 required keys and no
+      ``maxProperties``, each required key must appear exactly once, while optional and additional
+      keys may repeat. In the other cases (more than 8 required keys, ``maxProperties``, a
+      ``minProperties`` above the number of required keys, or a required key that is missing from
+      ``properties``) only the number of entries is bounded, to ``[max(minProperties, n_required),
+      maxProperties]``: a required key may then be missing and any key may repeat.
 
     Applies to every object, nested included."""
     max_whitespace_cnt: Optional[int] = None
     """Max consecutive whitespace characters in this content. None means no limit."""
+    excludes: List[str] = []
+    """Non-empty substrings forbidden in the string values without ``pattern``/``format`` and in
+    property names, nested JSON strings included. Matches the emitted text before JSON/XML
+    unescaping; quotes, punctuation and XML parameter wrappers are never part of a match. A string
+    with ``pattern`` or ``format`` is matched by that constraint alone and is not filtered;
+    ``minLength``/``maxLength`` are dropped with a warning and the string is filtered;
+    ``const``/``enum`` alternatives containing an excluded substring are removed. XML styles reject
+    exclusions that start or end with whitespace; ``cohere_xml`` and ``minimax_m3_xml`` reject
+    non-empty lists."""
 
 
 class AnyTextFormat(BaseModel):
@@ -120,13 +138,18 @@ class AnyTokensFormat(BaseModel):
 
 
 class GrammarFormat(BaseModel):
-    """A format that matches an ebnf grammar."""
+    """A format that matches an ebnf or Lark grammar."""
 
     type: Literal["grammar"] = "grammar"
     """The type of the format."""
 
     grammar: str
-    """The ebnf grammar."""
+    """The grammar, written in `syntax`."""
+
+    syntax: Literal["ebnf", "lark"] = "ebnf"
+    """The syntax of the grammar: \"ebnf\" (the default), or \"lark\" (as accepted by
+    `Grammar.from_lark`; named special tokens are resolved with the tokenizer info the structural
+    tag is compiled with)."""
 
 
 class RegexFormat(BaseModel):

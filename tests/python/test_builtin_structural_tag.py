@@ -4,19 +4,25 @@ import copy
 import json
 import re
 import time
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 
 import pytest
 from tokenizer_utils import load_tokenizer
 
 import xgrammar as xgr
 from xgrammar.builtin_structural_tag import (
+    _bind_marker_tokens,
+    _inkling_2_arguments_schema,
+    _resolve_json_pointer,
+    _structural_tag_marker_tokens,
+    _structural_tag_registry,
     get_cohere_structural_tag,
     get_deepseek_r1_structural_tag,
     get_deepseek_v3_1_structural_tag,
     get_deepseek_v3_2_structural_tag,
     get_deepseek_v4_1_structural_tag,
     get_deepseek_v4_structural_tag,
+    get_gemma_4_structural_tag,
     get_glm_4_7_structural_tag,
     get_harmony_structural_tag,
     get_kimi_k3_structural_tag,
@@ -32,12 +38,19 @@ from xgrammar.builtin_structural_tag import (
 )
 from xgrammar.openai_tool_call_schema import BuiltinToolParam, FunctionToolParam
 from xgrammar.structural_tag import (
+    AnyTextFormat,
+    AnyTokensFormat,
     ConstStringFormat,
+    DispatchFormat,
     JSONSchemaFormat,
     OptionalFormat,
+    RepeatFormat,
     SequenceFormat,
     StructuralTag,
     TagFormat,
+    TokenFormat,
+    TokenTriggeredTagsFormat,
+    TriggeredTagsFormat,
 )
 from xgrammar.testing import _is_grammar_accept_string
 
@@ -169,7 +182,7 @@ def _collect_json_schema_values(structural_tag: StructuralTag) -> List[Any]:
 
 
 def _collect_excludes(structural_tag: StructuralTag) -> List[List[str]]:
-    """Collect every ``excludes`` list from nested AnyText / TriggeredTags nodes."""
+    """Collect every ``excludes`` list from nested formats."""
 
     return [
         list(format_obj.excludes)
@@ -283,6 +296,7 @@ def test_reasoning_boolean_aliases(boolean_value: bool, mode: Literal["enabled",
         "deepseek_v4_1",
         "cohere",
         "exaone",
+        "inkling_2",
     ],
 )
 def test_reasoning_auto_builds_for_every_model(model: str):
@@ -770,7 +784,7 @@ _kimi_k3_auto_instances = [
         True,
         id="empty-string-arg",
     ),
-    # Raw string values may contain a partial close marker.
+    # A complete close control must finish the argument terminator.
     pytest.param(
         "Some reasoning.<|close|>think<|sep|>"
         "<|open|>response<|sep|><|close|>response<|sep|>"
@@ -782,8 +796,8 @@ _kimi_k3_auto_instances = [
         "<|close|>call<|sep|>"
         "<|close|>tools<|sep|>"
         "<|close|>message<|sep|>",
-        True,
-        id="partial-close-in-string",
+        False,
+        id="malformed-argument-end-in-string",
     ),
     # The model must not re-emit the think block's opening marker: the prompt sent it
     # already, so emitting it again would nest a second marker inside the reasoning text.
@@ -1076,19 +1090,68 @@ def test_kimi_k3_free_form_arguments_keep_every_type_attribute():
     check_stag_with_instance(structural_tag, instance("bogus", "x"), False)
 
 
-def test_kimi_k3_exclude_special_tokens():
-    """Free-text spans exclude the K3 structural tokens unless opted out."""
+@pytest.mark.parametrize(
+    "tool_choice", ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}]
+)
+def test_kimi_k3_exclude_special_tokens(tool_choice):
+    """Free-text and argument strings exclude the K3 controls unless opted out."""
 
-    on = get_model_structural_tag("kimi_k3", tools=_tools_kimi_k3, reasoning=True)
+    on = get_model_structural_tag(
+        "kimi_k3", tools=_tools_kimi_k3, reasoning=True, tool_choice=tool_choice
+    )
     flat = [token for excludes in _collect_excludes(on) for token in excludes]
     assert "<|open|>" in flat
     assert "<|close|>" in flat
+    nodes = _collect_json_schema_nodes(on)
+    assert nodes
+    assert all(node.excludes == ["<|open|>", "<|close|>", "<|sep|>"] for node in nodes)
 
     off = get_model_structural_tag(
-        "kimi_k3", tools=_tools_kimi_k3, reasoning=True, exclude_special_tokens=False
+        "kimi_k3",
+        tools=_tools_kimi_k3,
+        reasoning=True,
+        tool_choice=tool_choice,
+        exclude_special_tokens=False,
     )
     assert all(excludes == [] for excludes in _collect_excludes(off))
     xgr.Grammar.from_structural_tag(off)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("exclude_special_tokens", [False, True])
+def test_kimi_k3_tool_argument_exclusions(nested, exclude_special_tokens):
+    value_schema = {"type": "string"}
+    if nested:
+        value_schema = {
+            "type": "object",
+            "properties": {"text": value_schema},
+            "required": ["text"],
+            "additionalProperties": False,
+        }
+    schema = {"type": "object", "properties": {"q": value_schema}, "required": ["q"]}
+    tag = get_model_structural_tag(
+        "kimi_k3",
+        tools=make_tools(["get_weather"], schema),
+        reasoning="disabled",
+        exclude_special_tokens=exclude_special_tokens,
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+
+    def instance(text):
+        value = json.dumps({"text": text}, ensure_ascii=False) if nested else text
+        return (
+            "<|close|>response<|sep|><|open|>tools<|sep|>"
+            '<|open|>call tool="get_weather" index="1"<|sep|>'
+            f'<|open|>argument key="q" type="{value_schema["type"]}"<|sep|>{value}'
+            "<|close|>argument<|sep|><|close|>call<|sep|>"
+            "<|close|>tools<|sep|><|close|>message<|sep|>"
+        )
+
+    assert _is_grammar_accept_string(grammar, instance("北京 <|close]"))
+    for control in ["<|open|>", "<|close|>", "<|sep|>"]:
+        assert _is_grammar_accept_string(grammar, instance(f"before{control}response")) == (
+            not exclude_special_tokens
+        )
 
 
 def test_cohere_required_accepts_multicall_shape():
@@ -1378,6 +1441,7 @@ def test_qwen_reasoning_suffix_stays_inside_the_optional_prefix(model: str):
         get_minimax_structural_tag,
         get_glm_4_7_structural_tag,
         get_cohere_structural_tag,
+        get_gemma_4_structural_tag,
     ],
 )
 @pytest.mark.parametrize(
@@ -1471,8 +1535,12 @@ _EXCLUDE_TOKEN_MODELS = [
     "glm_4_7",
     "cohere",
     "exaone",
+    "inkling_2",
 ]
-_EXPECTED_EXCLUDE_TOKENS = {"cohere": ["<|START_THINKING|>", "<|END_THINKING|>"]}
+_EXPECTED_EXCLUDE_TOKENS = {
+    "cohere": ["<|START_THINKING|>", "<|END_THINKING|>"],
+    "inkling_2": ["<|message_model|>", "<|content_text|>", "<|end_message|>"],
+}
 
 
 @pytest.mark.parametrize("model", _EXCLUDE_TOKEN_MODELS)
@@ -1570,12 +1638,12 @@ def test_exclude_special_tokens_passed_to_specific_function():
         ),
         (
             "deepseek_v4",
-            '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="t1">\n<｜DSML｜parameter name="q" string="false">{"type": "string"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n',
+            '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="t1">\n<｜DSML｜parameter name="q" string="false">{"type": "string"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>',
             True,
         ),
         (
             "deepseek_v4",
-            '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="t2">\n<｜DSML｜parameter name="q" string="false">{"type": "string"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n',
+            '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="t2">\n<｜DSML｜parameter name="q" string="false">{"type": "string"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>',
             False,
         ),
         (
@@ -1961,11 +2029,12 @@ _tool_choice_instance_cases = [
         (
             {"tools": _tools_harmony_pair, "tool_choice": "required"},
             [
+                "",
                 "plain text without channels",
                 '<|channel|>commentary to=functions.comment_tool<|constrain|>json<|message|>{"q": "v"}<|call|>',
             ],
             False,
-            [False, True],
+            [False, False, True],
         ),
         id="harmony-required",
     ),
@@ -1978,11 +2047,12 @@ _tool_choice_instance_cases = [
                 "forced_function_name": "comment_tool",
             },
             [
+                "",
                 '<|channel|>commentary to=functions.comment_tool<|constrain|>json<|message|>{"q": "v"}<|call|>',
                 '<|channel|>commentary to=functions.other_tool<|constrain|>json<|message|>{"q": "v"}<|call|>',
             ],
             False,
-            [True, False],
+            [False, True, False],
         ),
         id="harmony-forced",
     ),
@@ -2496,6 +2566,7 @@ _ANY_ORDER_MODELS = [
     "glm_4_7",
     "harmony",
     "exaone",
+    "inkling_2",
 ]
 
 
@@ -2552,6 +2623,197 @@ def test_any_order_reordered_arguments_accepted_only_when_enabled():
     )
     check_stag_with_instance(st_any_order, ordered, True)
     check_stag_with_instance(st_any_order, reordered, True)
+
+
+# ---------- Test: gemma_4 ----------
+
+GEMMA4_ARGUMENT_EXCLUDES = ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>"]
+
+
+def _bitmask_allows(bitmask: Any, token_id: int) -> bool:
+    """Return whether the token is allowed by a bitmask from fill_next_token_bitmask."""
+    word = int(bitmask[0][token_id // 32].item())
+    return (word >> (token_id % 32)) & 1 == 1
+
+
+def test_gemma_4_uses_gemma_style_arguments():
+    stag = get_model_structural_tag("gemma_4", tools=make_tools(["get_weather"]))
+    nodes = _collect_json_schema_nodes(stag)
+    assert nodes and all(node.style == "gemma" for node in nodes)
+
+
+def test_gemma_4_arguments_in_template_key_order():
+    """The chat template renders arguments with dictsort, so keys follow it, not the schema."""
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+        "required": ["query", "limit"],
+    }
+    stag = get_model_structural_tag(
+        "gemma_4", tools=make_tools(["search"], schema), tool_choice="required", reasoning=False
+    )
+    grammar = xgr.Grammar.from_structural_tag(stag)
+    template_output = '<|tool_call>call:search{limit:5,query:<|"|>x<|"|>}<tool_call|>'
+    schema_order = '<|tool_call>call:search{query:<|"|>x<|"|>,limit:5}<tool_call|>'
+    assert _is_grammar_accept_string(grammar, template_output)
+    assert not _is_grammar_accept_string(grammar, schema_order)
+
+
+def test_gemma_4_single_token_delimiter_walk():
+    """Gemma-4's <|"|> / <|tool_call> markers are single tokens in the real tokenizer.
+
+    Compile the gemma_4 tag against a TokenizerInfo where each marker is one vocab
+    entry (as in google/gemma-4 tokenizers) and walk a full tool call token by token,
+    so literal-vs-token matching is covered beyond byte-level string tests.
+    """
+    vocab = [
+        "<|tool_call>",
+        "<tool_call|>",
+        '<|"|>',
+        "<|channel>",
+        "<channel|>",
+        "call",
+        ":",
+        "get_weather",
+        "{",
+        "}",
+        "city",
+        "Seoul",
+        "<eos>",
+    ]
+    tokenizer_info = xgr.TokenizerInfo(
+        vocab, xgr.VocabType.RAW, stop_token_ids=[vocab.index("<eos>")]
+    )
+    tools = [
+        FunctionToolParam(
+            function={
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            }
+        )
+    ]
+    structural_tag = get_gemma_4_structural_tag(
+        tools=tools, builtin_tools=[], tool_choice="required", reasoning="disabled"
+    )
+    compiler = xgr.GrammarCompiler(tokenizer_info)
+    matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(structural_tag))
+
+    token_walk = [
+        "<|tool_call>",
+        "call",
+        ":",
+        "get_weather",
+        "{",
+        "city",
+        ":",
+        '<|"|>',
+        "Seoul",
+        '<|"|>',
+        "}",
+        "<tool_call|>",
+    ]
+    bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+    for piece in token_walk:
+        matcher.fill_next_token_bitmask(bitmask)
+        token_id = vocab.index(piece)
+        assert _bitmask_allows(bitmask, token_id), f"bitmask disallows {piece!r}"
+        if piece == "Seoul":
+            # Inside a <|"|> string the control markers are excluded by default.
+            for marker in GEMMA4_ARGUMENT_EXCLUDES:
+                assert not _bitmask_allows(bitmask, vocab.index(marker)), marker
+        assert matcher.accept_token(token_id), f"matcher rejected {piece!r}"
+    # After a complete call the grammar reaches an accept state: EOS must be allowed.
+    matcher.fill_next_token_bitmask(bitmask)
+    assert _bitmask_allows(bitmask, vocab.index("<eos>"))
+
+
+def test_gemma_4_auto_tool_call_trigger_dispatches():
+    """gemma_4 "auto" dispatches on <|tool_call> while the thought channel blocks it.
+
+    Regression test: the thought-channel exclude list (which blocks <|tool_call>)
+    must not be applied to the triggered free text, where <|tool_call> is the trigger.
+    Excluding the trigger removes the dispatch path, so every auto tool call is rejected.
+    """
+    structural_tag = get_model_structural_tag(
+        "gemma_4", tools=make_tools(["get_weather"]), reasoning="enabled"
+    )
+
+    check_stag_with_instance(
+        structural_tag,
+        "<|channel>thought\nLet me check the weather.\n<channel|>"
+        '<|tool_call>call:get_weather{q:<|"|>Seoul<|"|>}<tool_call|>',
+        True,
+    )
+    # JSON-quoted arguments are not Gemma arguments.
+    check_stag_with_instance(
+        structural_tag,
+        "<|channel>thought\nok\n<channel|>" '<|tool_call>call:get_weather{"q":"Seoul"}<tool_call|>',
+        False,
+    )
+    # <|tool_call> must stay blocked inside the thought channel.
+    check_stag_with_instance(
+        structural_tag, "<|channel>thought\nmaybe <|tool_call> here\n<channel|>done", False
+    )
+    # In free text, <|tool_call> is only valid as the start of a well-formed call.
+    check_stag_with_instance(
+        structural_tag, "<|channel>thought\nok\n<channel|>text <|tool_call> not a call", False
+    )
+
+
+@pytest.mark.parametrize(
+    "tool_choice", ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}]
+)
+def test_gemma_4_exclude_special_tokens(tool_choice):
+    """Argument strings exclude the Gemma control markers unless opted out."""
+    tools = make_tools(["get_weather"])
+    on = get_model_structural_tag("gemma_4", tools=tools, tool_choice=tool_choice)
+    nodes = _collect_json_schema_nodes(on)
+    assert nodes
+    assert all(node.excludes == GEMMA4_ARGUMENT_EXCLUDES for node in nodes)
+
+    off = get_model_structural_tag(
+        "gemma_4", tools=tools, tool_choice=tool_choice, exclude_special_tokens=False
+    )
+    assert all(excludes == [] for excludes in _collect_excludes(off))
+    xgr.Grammar.from_structural_tag(off)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("exclude_special_tokens", [False, True])
+def test_gemma_4_tool_argument_exclusions(nested, exclude_special_tokens):
+    """A control marker inside a <|"|> string is rejected unless exclusions are opted out."""
+    value_schema = {"type": "string"}
+    if nested:
+        value_schema = {
+            "type": "object",
+            "properties": {"text": value_schema},
+            "required": ["text"],
+            "additionalProperties": False,
+        }
+    schema = {"type": "object", "properties": {"q": value_schema}, "required": ["q"]}
+    tag = get_model_structural_tag(
+        "gemma_4",
+        tools=make_tools(["get_weather"], schema),
+        reasoning="disabled",
+        exclude_special_tokens=exclude_special_tokens,
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+
+    def instance(text):
+        value = f'<|"|>{text}<|"|>'
+        if nested:
+            value = "{text:" + value + "}"
+        return f"<|tool_call>call:get_weather{{q:{value}}}<tool_call|>"
+
+    assert _is_grammar_accept_string(grammar, instance("Seoul <tool_call]"))
+    for control in GEMMA4_ARGUMENT_EXCLUDES:
+        assert _is_grammar_accept_string(grammar, instance(f"before{control}after")) == (
+            not exclude_special_tokens
+        )
 
 
 # ---------- Test: max_whitespace_cnt propagation ----------
@@ -2637,6 +2899,31 @@ def test_deepseek_v4_1_tool_choice(reasoning, policy):
     )
     other = _DEEPSEEK_V41_CALLS.replace('name="search"', 'name="other"')
     assert _is_grammar_accept_string(grammar, prefix + other) == (policy in ["auto", "required"])
+
+
+def test_deepseek_v4_1_auto_keeps_literal_xml():
+    grammar = _make_deepseek_v4_1_grammar(choice="auto")
+    literal = '<invoke name="search">'
+    assert _is_grammar_accept_string(grammar, literal)
+    assert _is_grammar_accept_string(grammar, literal + _DEEPSEEK_V41_CALLS)
+    assert _is_grammar_accept_string(grammar, _DEEPSEEK_V41_CALLS.replace("北京", literal))
+
+
+@pytest.mark.parametrize("model", ["deepseek_v4", "deepseek_v4_1"])
+def test_deepseek_v4_auto_stops_after_outer_calls_block(model):
+    grammar = xgr.Grammar.from_structural_tag(
+        get_model_structural_tag(
+            model, tools=_DEEPSEEK_V41_TOOLS, reasoning=False, tool_choice="auto"
+        )
+    )
+    calls = _DEEPSEEK_V41_CALLS
+    if model == "deepseek_v4":
+        calls = calls.replace("｜DSML｜ calls", "｜DSML｜tool_calls").replace(
+            "｜DSML｜ ", "｜DSML｜"
+        )
+    assert _is_grammar_accept_string(grammar, calls)
+    for continuation in (" trailing text", "\n", calls):
+        assert not _is_grammar_accept_string(grammar, calls + continuation)
 
 
 @pytest.mark.parametrize("policy", ["auto", "required"])
@@ -2797,6 +3084,1236 @@ def test_deepseek_v4_1_whitespace_limit_and_serialization():
     )
 
 
+# ---------- Test: MiMo ----------
+
+_MIMO_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1}},
+    "required": ["query", "limit"],
+    "additionalProperties": False,
+}
+_MIMO_TOOLS = [
+    {"type": "function", "function": {"name": name, "parameters": _MIMO_SCHEMA}}
+    for name in ("search", "other")
+]
+_MIMO_CALL = (
+    "<tool_call><function=search><parameter=query>北京 &amp;\n</parameter>"
+    "<parameter=limit>2</parameter></function></tool_call>"
+)
+
+
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled", "auto"])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced", "none"])
+def test_mimo_reasoning_and_tool_choice(reasoning, policy):
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    grammar = xgr.Grammar.from_structural_tag(
+        get_model_structural_tag("mimo", tools=_MIMO_TOOLS, reasoning=reasoning, tool_choice=choice)
+    )
+    prefix = "<think>Plan.</think>" if reasoning != "disabled" else ""
+    assert _is_grammar_accept_string(grammar, prefix + _MIMO_CALL) == (policy != "none")
+    assert _is_grammar_accept_string(grammar, prefix + "Answer.") == (policy in ("auto", "none"))
+    assert _is_grammar_accept_string(grammar, prefix + _MIMO_CALL * 2) == (
+        policy in ("auto", "required")
+    )
+    assert _is_grammar_accept_string(
+        grammar, prefix + _MIMO_CALL.replace("function=search", "function=other")
+    ) == (policy in ("auto", "required"))
+    if reasoning == "auto":
+        assert _is_grammar_accept_string(grammar, _MIMO_CALL) == (policy != "none")
+    if reasoning == "enabled":
+        assert not _is_grammar_accept_string(grammar, "Plan.</think>" + _MIMO_CALL)
+        assert not _is_grammar_accept_string(grammar, _MIMO_CALL)
+
+
+@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        _MIMO_CALL.replace("function=search", "function=unknown"),
+        _MIMO_CALL[len("<tool_call>") :],
+        _MIMO_CALL.replace("<parameter=limit>2</parameter>", ""),
+        _MIMO_CALL.replace("<parameter=limit>2", "<parameter=limit>wrong"),
+        _MIMO_CALL.replace("<parameter=limit>2", "<parameter=limit>0"),
+        _MIMO_CALL.replace("<parameter=limit>2", "<parameter=unknown>2"),
+        _MIMO_CALL.replace("</function>", "<parameter=limit>3</parameter></function>"),
+        _MIMO_CALL.replace("</tool_call>", ""),
+        "</tool_call>",
+    ],
+)
+def test_mimo_rejects_invalid_calls(policy, output):
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    tag = get_model_structural_tag("mimo", tools=_MIMO_TOOLS, reasoning=False, tool_choice=choice)
+    check_stag_with_instance(tag, output, False)
+
+
+@pytest.mark.parametrize(
+    "parameters", [None, {}, {"type": "object", "properties": {}, "additionalProperties": False}]
+)
+def test_mimo_empty_arguments(parameters):
+    tag = get_model_structural_tag(
+        "mimo",
+        tools=[{"type": "function", "function": {"name": "run", "parameters": parameters}}],
+        reasoning=False,
+        tool_choice="required",
+    )
+    check_stag_with_instance(tag, "<tool_call><function=run></function></tool_call>", True)
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": "search"},
+        {"name": "search", "parameters": {}},
+        {"name": "search", "parameters": _MIMO_SCHEMA, "strict": False},
+    ],
+)
+def test_mimo_unconstrained_parameters(function):
+    tag = get_model_structural_tag(
+        "mimo",
+        tools=[{"type": "function", "function": function}],
+        reasoning=False,
+        tool_choice="required",
+    )
+    check_stag_with_instance(
+        tag,
+        "<tool_call><function=search><parameter=extra>free text</parameter></function></tool_call>",
+        True,
+    )
+
+
+@pytest.mark.parametrize("any_order", [False, True])
+def test_mimo_parameter_order_and_serialization(any_order):
+    tag = get_model_structural_tag(
+        "mimo",
+        tools=_MIMO_TOOLS,
+        reasoning=False,
+        tool_choice="required",
+        any_order=any_order,
+        max_whitespace_cnt=2,
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag.model_dump_json())
+    reversed_call = "<tool_call><function=search><parameter=limit>2</parameter><parameter=query>北京</parameter></function></tool_call>"
+    assert _is_grammar_accept_string(grammar, reversed_call) == any_order
+    assert _is_grammar_accept_string(grammar, _MIMO_CALL)
+    assert not _is_grammar_accept_string(
+        grammar, _MIMO_CALL.replace("<parameter=limit>", "   <parameter=limit>")
+    )
+
+
+# ---------- Test: Muse ----------
+
+_MUSE_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1}},
+    "required": ["query", "limit"],
+    "additionalProperties": False,
+}
+_MUSE_TOOLS = [
+    {"type": "function", "function": {"name": name, "parameters": _MUSE_SCHEMA}}
+    for name in ("search", "web.find")
+]
+_MUSE_NEXT = "<|eom|><|start|>assistant"
+_MUSE_REASONING = " to=self<|message|>Plan.\n" + _MUSE_NEXT
+_MUSE_ANSWER = " to=user<|message|>Answer."
+
+
+def _muse_call(name: str = "search", parameters: Optional[str] = None) -> str:
+    if parameters is None:
+        parameters = (
+            '<atem:parameter name="query">北京 &amp; "quoted"\n</atem:parameter>\n'
+            '<atem:parameter name="limit">2</atem:parameter>\n'
+        )
+    return (
+        f' to={name}<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n'
+        f"{parameters}</atem:invoke>\n</atem:function_calls>"
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled", "auto"])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced", "none"])
+def test_muse_reasoning_and_tool_choice(reasoning, policy):
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    grammar = xgr.Grammar.from_structural_tag(
+        get_model_structural_tag("muse", tools=_MUSE_TOOLS, reasoning=reasoning, tool_choice=choice)
+    )
+    prefix = _MUSE_REASONING if reasoning != "disabled" else ""
+    call = _muse_call()
+    assert _is_grammar_accept_string(grammar, prefix + call) == (policy != "none")
+    assert _is_grammar_accept_string(grammar, prefix + _MUSE_ANSWER) == (policy in ("auto", "none"))
+    assert _is_grammar_accept_string(grammar, prefix + call + _MUSE_NEXT + call) == (
+        policy in ("auto", "required")
+    )
+    assert _is_grammar_accept_string(grammar, prefix + _muse_call("web.find")) == (
+        policy in ("auto", "required")
+    )
+    # A user-visible update may come before the call or the answer.
+    commentary = " to=commentary<|message|>Searching." + _MUSE_NEXT
+    assert _is_grammar_accept_string(grammar, prefix + commentary + call) == (policy != "none")
+    # Reasoning and commentary may also come between two calls.
+    between = commentary if reasoning == "disabled" else commentary + _MUSE_REASONING
+    assert _is_grammar_accept_string(grammar, prefix + call + _MUSE_NEXT + between + call) == (
+        policy in ("auto", "required")
+    )
+    # The final answer ends the turn; nothing may follow it.
+    assert not _is_grammar_accept_string(grammar, prefix + _MUSE_ANSWER + _MUSE_NEXT + call)
+    # Reasoning is required when enabled, optional when auto and forbidden when disabled.
+    assert _is_grammar_accept_string(grammar, call) == (policy != "none" and reasoning != "enabled")
+    assert _is_grammar_accept_string(grammar, _MUSE_REASONING + call) == (
+        policy != "none" and reasoning != "disabled"
+    )
+    assert _is_grammar_accept_string(grammar, _MUSE_REASONING * 2 + call) == (
+        policy != "none" and reasoning != "disabled"
+    )
+
+
+_MUSE_LIMIT = '<atem:parameter name="limit">2</atem:parameter>\n'
+
+
+@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        _muse_call("unknown"),
+        # The recipient and the invoked name must be the same tool.
+        _muse_call().replace(" to=search", " to=web.find"),
+        _muse_call().replace(" to=search", ""),
+        _muse_call().replace("<atem:function_calls>\n", ""),
+        _muse_call().replace(_MUSE_LIMIT, ""),
+        _muse_call().replace('name="limit">2', 'name="limit">wrong'),
+        _muse_call().replace('name="limit">2', 'name="limit">0'),
+        _muse_call().replace('name="limit">2', 'name="unknown">2'),
+        _muse_call().replace(_MUSE_LIMIT, _MUSE_LIMIT * 2),
+        _muse_call().replace("<atem:parameter", "<parameter"),
+        _muse_call().replace("</atem:function_calls>", ""),
+        # A message must be closed before the next one starts.
+        _muse_call() + "<|start|>assistant" + _muse_call(),
+        _muse_call() + "<|eom|>",
+        _muse_call() + "<|eot|>",
+        " to=self<|message|>Plan." + _muse_call(),
+    ],
+)
+def test_muse_rejects_invalid_calls(policy, output):
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    tag = get_model_structural_tag("muse", tools=_MUSE_TOOLS, reasoning=False, tool_choice=choice)
+    check_stag_with_instance(tag, output, False)
+
+
+@pytest.mark.parametrize("marker", ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"])
+def test_muse_free_text_excludes_markers(marker):
+    def accepts(output: str, **kwargs: Any) -> bool:
+        tag = get_model_structural_tag("muse", tools=_MUSE_TOOLS, **kwargs)
+        return _is_grammar_accept_string(xgr.Grammar.from_structural_tag(tag), output)
+
+    answer = f" to=user<|message|>before {marker} after"
+    reasoning = f" to=self<|message|>before {marker} after{_MUSE_NEXT}{_MUSE_ANSWER}"
+    assert not accepts(answer, reasoning="disabled")
+    assert not accepts(reasoning, reasoning="enabled")
+    assert accepts(answer, reasoning="disabled", exclude_special_tokens=False)
+    # <|eom|> still closes the reasoning message when markers are otherwise allowed.
+    assert accepts(reasoning, reasoning="enabled", exclude_special_tokens=False) == (
+        marker != "<|eom|>"
+    )
+
+
+@pytest.mark.parametrize(
+    "parameters", [None, {}, {"type": "object", "properties": {}, "additionalProperties": False}]
+)
+def test_muse_empty_arguments(parameters):
+    tag = get_model_structural_tag(
+        "muse",
+        tools=[{"type": "function", "function": {"name": "run", "parameters": parameters}}],
+        reasoning=False,
+        tool_choice="required",
+    )
+    check_stag_with_instance(tag, _muse_call("run", ""), True)
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": "search"},
+        {"name": "search", "parameters": {}},
+        {"name": "search", "parameters": _MUSE_SCHEMA, "strict": False},
+    ],
+)
+def test_muse_unconstrained_parameters(function):
+    tag = get_model_structural_tag(
+        "muse",
+        tools=[{"type": "function", "function": function}],
+        reasoning=False,
+        tool_choice="required",
+    )
+    check_stag_with_instance(
+        tag,
+        _muse_call(parameters='<atem:parameter name="extra">free text</atem:parameter>\n'),
+        True,
+    )
+
+
+def test_muse_argument_values():
+    """Strings are raw text, other values are JSON."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "flag": {"type": "boolean"},
+            "nothing": {"type": "null"},
+            "ratio": {"type": "number"},
+            "items": {"type": "array", "items": {"type": "string"}},
+            "nested": {"type": "object", "properties": {"unit": {"enum": ["C", "F"]}}},
+        },
+        "required": ["text", "flag", "nothing", "ratio", "items", "nested"],
+        "additionalProperties": False,
+    }
+    tag = get_model_structural_tag(
+        "muse",
+        tools=[{"type": "function", "function": {"name": "search", "parameters": schema}}],
+        reasoning=False,
+        tool_choice="required",
+    )
+    values = {
+        "text": 'line one\n "two" <b>&amp;</b>',
+        "flag": "true",
+        "nothing": "null",
+        "ratio": "1.5",
+        "items": '["a", "b"]',
+        "nested": '{"unit": "C"}',
+    }
+
+    def call(**overrides: str) -> str:
+        return _muse_call(
+            parameters="".join(
+                f'<atem:parameter name="{key}">{value}</atem:parameter>\n'
+                for key, value in {**values, **overrides}.items()
+            )
+        )
+
+    check_stag_with_instance(tag, call(), True)
+    for overrides in (
+        {"flag": "True"},
+        {"flag": '"true"'},
+        {"nothing": "None"},
+        {"ratio": "fast"},
+        {"items": "a, b"},
+        {"items": "[1]"},
+        {"nested": '{"unit": "K"}'},
+        {"text": "closes </atem:parameter> early"},
+    ):
+        check_stag_with_instance(tag, call(**overrides), False)
+
+
+@pytest.mark.parametrize("any_order", [False, True])
+def test_muse_parameter_order_and_serialization(any_order):
+    tag = get_model_structural_tag(
+        "muse",
+        tools=_MUSE_TOOLS,
+        reasoning=False,
+        tool_choice="required",
+        any_order=any_order,
+        max_whitespace_cnt=2,
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag.model_dump_json())
+    query = '<atem:parameter name="query">北京</atem:parameter>\n'
+    assert _is_grammar_accept_string(grammar, _muse_call(parameters=query + _MUSE_LIMIT))
+    assert (
+        _is_grammar_accept_string(grammar, _muse_call(parameters=_MUSE_LIMIT + query)) == any_order
+    )
+    assert not _is_grammar_accept_string(
+        grammar, _muse_call(parameters=query + "   " + _MUSE_LIMIT)
+    )
+
+
+def test_muse_rejects_builtin_tools():
+    with pytest.raises(ValueError, match="does not support builtin tools"):
+        get_model_structural_tag("muse", tools=[{"type": "web_search"}])
+
+
+# ---------- Test: Muse end-to-end responses ----------
+
+_MUSE_E2E_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "unit": {"enum": ["C", "F"]},
+                },
+                "required": ["city", "days"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "filters": {
+                        "type": "object",
+                        "properties": {
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "recent": {"type": "boolean"},
+                        },
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+# Complete assistant turns as the official chat template renders them after the
+# "<|start|>assistant" generation prompt, with _MUSE_E2E_TOOLS. The trailing <|eot|> is the stop
+# token, so it is stripped before matching.
+_MUSE_E2E_RESPONSES = {
+    "answer": " to=user<|message|>Hello! How can I help?<|eot|>",
+    "reasoning_answer": (
+        " to=self<|message|>The user greets me.<|eom|>"
+        "<|start|>assistant to=user<|message|>Hello! How can I help?<|eot|>"
+    ),
+    "one_call": (
+        " to=self<|message|>Need weather.<|eom|>"
+        "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n"
+        '<atem:invoke name="get_weather">\n'
+        '<atem:parameter name="city">Paris</atem:parameter>\n'
+        '<atem:parameter name="days">3</atem:parameter>\n'
+        '<atem:parameter name="unit">C</atem:parameter>\n'
+        "</atem:invoke>\n"
+        "</atem:function_calls><|eot|>"
+    ),
+    "two_calls": (
+        " to=self<|message|>Need both.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Let me check.<|eom|>"
+        "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n"
+        '<atem:invoke name="get_weather">\n'
+        '<atem:parameter name="city">New York</atem:parameter>\n'
+        '<atem:parameter name="days">1</atem:parameter>\n'
+        "</atem:invoke>\n"
+        "</atem:function_calls><|eom|>"
+        "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+        '<atem:invoke name="search">\n'
+        '<atem:parameter name="query">events in New York</atem:parameter>\n'
+        '<atem:parameter name="filters">{"tags": ["music", "art"], "recent": true}'
+        "</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls><|eot|>"
+    ),
+}
+
+
+def _muse_e2e_grammar(**kwargs: Any) -> xgr.Grammar:
+    return xgr.Grammar.from_structural_tag(
+        get_model_structural_tag("muse", tools=_MUSE_E2E_TOOLS, **kwargs)
+    )
+
+
+def _muse_e2e_accepts(grammar: xgr.Grammar, response: str) -> bool:
+    assert response.endswith("<|eot|>")
+    return _is_grammar_accept_string(grammar, response[: -len("<|eot|>")])
+
+
+@pytest.mark.parametrize(
+    "kwargs, accepted",
+    [
+        pytest.param(
+            {"tool_choice": "auto", "reasoning": "enabled"},
+            {"reasoning_answer", "one_call", "two_calls"},
+            id="auto-reasoning",
+        ),
+        pytest.param(
+            {"tool_choice": "auto", "reasoning": "disabled"}, {"answer"}, id="auto-no-reasoning"
+        ),
+        pytest.param(
+            {"tool_choice": "auto", "reasoning": "auto"},
+            {"answer", "reasoning_answer", "one_call", "two_calls"},
+            id="auto-adaptive-reasoning",
+        ),
+        pytest.param(
+            {"tool_choice": "none", "reasoning": "enabled"}, {"reasoning_answer"}, id="none"
+        ),
+        pytest.param(
+            {"tool_choice": "required", "reasoning": "enabled"},
+            {"one_call", "two_calls"},
+            id="required",
+        ),
+        pytest.param(
+            {
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                "reasoning": "enabled",
+            },
+            {"one_call"},
+            id="forced",
+        ),
+        pytest.param(
+            {"tool_choice": "auto", "reasoning": "enabled", "parallel_tool_calls": False},
+            {"reasoning_answer", "one_call"},
+            id="auto-single-call",
+        ),
+    ],
+)
+def test_muse_e2e_complete_responses(kwargs: Dict[str, Any], accepted: Set[str]):
+    grammar = _muse_e2e_grammar(**kwargs)
+    for name, response in _MUSE_E2E_RESPONSES.items():
+        assert _muse_e2e_accepts(grammar, response) == (name in accepted), name
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        # Argument values must match the tool schema.
+        ('name="days">3<', 'name="days">three<'),
+        ('name="unit">C<', 'name="unit">K<'),
+        ('<atem:parameter name="city">Paris</atem:parameter>\n', ""),
+        ('name="unit">C</atem:parameter>\n', 'name="unit">C</atem:parameter>\n' * 2),
+        # The recipient and the invoked function must be the same declared tool.
+        ("to=get_weather", "to=get_time"),
+        ('<atem:invoke name="get_weather">', '<atem:invoke name="search">'),
+        # Messages are separated by <|eom|><|start|>assistant.
+        ("<|eom|><|start|>assistant to=get_weather", "<|start|>assistant to=get_weather"),
+        ("<|eom|><|start|>assistant to=get_weather", "<|eom|> to=get_weather"),
+        # Nothing may follow the final tool call.
+        ("</atem:function_calls><|eot|>", "</atem:function_calls>Done.<|eot|>"),
+    ],
+)
+def test_muse_e2e_rejects_malformed_responses(old: str, new: str):
+    grammar = _muse_e2e_grammar(tool_choice="auto", reasoning="enabled")
+    response = _MUSE_E2E_RESPONSES["one_call"]
+    assert old in response
+    assert not _muse_e2e_accepts(grammar, response.replace(old, new))
+
+
+_MUSE_ESCAPE_KEY = '<tag>\'s "id"'
+_MUSE_ESCAPE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "q&a.lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "q&a": {"type": "string"},
+                    _MUSE_ESCAPE_KEY: {"type": "integer"},
+                    "items": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["q&a", _MUSE_ESCAPE_KEY, "items"],
+                "additionalProperties": False,
+            },
+        },
+    }
+]
+
+# The official chat template's rendering of a call to _MUSE_ESCAPE_TOOLS with the arguments
+# {"q&a": "x <|eom|> y", _MUSE_ESCAPE_KEY: 7, "items": ["<|eot|>"]}. The recipient after to= is
+# not entity-escaped, the invoked name and the parameter names are (esc_attr), and "<|" in
+# argument values is broken up as "< |" (esc).
+_MUSE_ESCAPE_RESPONSE = (
+    " to=self<|message|>Look it up.<|eom|>"
+    "<|start|>assistant to=q&a.lookup<|message|><atem:function_calls>\n"
+    '<atem:invoke name="q&amp;a.lookup">\n'
+    '<atem:parameter name="q&amp;a">x < |eom|> y</atem:parameter>\n'
+    '<atem:parameter name="&lt;tag&gt;&#39;s &quot;id&quot;">7</atem:parameter>\n'
+    '<atem:parameter name="items">["< |eot|>"]</atem:parameter>\n'
+    "</atem:invoke>\n"
+    "</atem:function_calls><|eot|>"
+)
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        pytest.param(None, None, id="template-rendering"),
+        # Names must be escaped exactly as the template does.
+        pytest.param('name="q&amp;a.lookup"', 'name="q&a.lookup"', id="raw-invoke-name"),
+        pytest.param("to=q&a.lookup", "to=q&amp;a.lookup", id="escaped-recipient"),
+        pytest.param('name="q&amp;a">', 'name="q&a">', id="raw-parameter-name"),
+        pytest.param(
+            '"&lt;tag&gt;&#39;s &quot;id&quot;"', '"&lt;tag&gt;\'s &quot;id&quot;"', id="raw-quote"
+        ),
+        # Control markers cannot appear in argument values, raw or nested in JSON.
+        pytest.param("x < |eom|> y", "x <|eom|> y", id="marker-in-string-value"),
+        pytest.param('["< |eot|>"]', '["<|eot|>"]', id="marker-in-nested-json-string"),
+    ],
+)
+def test_muse_e2e_escaped_names_and_values(old: Optional[str], new: Optional[str]):
+    grammar = xgr.Grammar.from_structural_tag(
+        get_model_structural_tag("muse", tools=_MUSE_ESCAPE_TOOLS, reasoning="enabled")
+    )
+    if old is None:
+        assert _muse_e2e_accepts(grammar, _MUSE_ESCAPE_RESPONSE)
+    else:
+        assert old in _MUSE_ESCAPE_RESPONSE
+        assert not _muse_e2e_accepts(grammar, _MUSE_ESCAPE_RESPONSE.replace(old, new))
+
+
+def test_muse_argument_markers_follow_exclude_special_tokens():
+    response = _MUSE_ESCAPE_RESPONSE.replace("x < |eom|> y", "x <|eom|> y")
+    grammar = xgr.Grammar.from_structural_tag(
+        get_model_structural_tag(
+            "muse", tools=_MUSE_ESCAPE_TOOLS, reasoning="enabled", exclude_special_tokens=False
+        )
+    )
+    assert _muse_e2e_accepts(grammar, response)
+
+
+# ---------- Test: Inkling 2 ----------
+
+_INKLING_2_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1}},
+    "required": ["query", "limit"],
+    "additionalProperties": False,
+}
+_INKLING_2_TOOLS = [
+    {"type": "function", "function": {"name": name, "parameters": _INKLING_2_SCHEMA}}
+    for name in ("search", "web.find")
+]
+_INKLING_2_THINKING = "<|message_model|><|content_thinking|>Plan.\n<|end_message|>"
+_INKLING_2_ANSWER = "<|message_model|><|content_text|>Answer.<|end_message|>"
+# The chat template renders the top-level argument keys sorted by name.
+_INKLING_2_ARGS = '{"limit":2,"query":"北京 \\"quoted\\"\\n"}'
+
+
+def _inkling_2_call(name: str = "search", args: str = _INKLING_2_ARGS) -> str:
+    return (
+        f"<|message_model|>{name}<|content_invoke_tool_json|>"
+        f'{{"name":"{name}","args":{args}}}<|end_message|>'
+    )
+
+
+def _inkling_2_accepts(output: str, tools: Any = _INKLING_2_TOOLS, **kwargs: Any) -> bool:
+    tag = get_model_structural_tag("inkling_2", tools=tools, **kwargs)
+    return _is_grammar_accept_string(xgr.Grammar.from_structural_tag(tag), output)
+
+
+def _inkling_2_argument_acceptor(tools: Any, **kwargs: Any) -> Callable[[str], bool]:
+    tag = get_model_structural_tag(
+        "inkling_2", tools=tools, reasoning="disabled", tool_choice="required", **kwargs
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    return lambda args: _is_grammar_accept_string(grammar, _inkling_2_call(args=args))
+
+
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled", "auto"])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced", "none"])
+def test_inkling_2_reasoning_and_tool_choice(reasoning, policy):
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    grammar = xgr.Grammar.from_structural_tag(
+        get_model_structural_tag(
+            "inkling_2", tools=_INKLING_2_TOOLS, reasoning=reasoning, tool_choice=choice
+        )
+    )
+
+    def accepts(output: str) -> bool:
+        return _is_grammar_accept_string(grammar, output)
+
+    prefix = _INKLING_2_THINKING if reasoning != "disabled" else ""
+    call = _inkling_2_call()
+    assert accepts(prefix + _INKLING_2_ANSWER) == (policy in ("auto", "none"))
+    assert accepts(prefix + call) == (policy != "none")
+    # The template renders the text block before the tool calls.
+    assert accepts(prefix + _INKLING_2_ANSWER + call) == (policy != "none")
+    assert accepts(prefix + call + call) == (policy in ("auto", "required"))
+    assert accepts(prefix + _inkling_2_call("web.find")) == (policy in ("auto", "required"))
+    # Multiple text parts precede calls; nothing follows the calls.
+    assert accepts(prefix + _INKLING_2_ANSWER * 2) == (policy in ("auto", "none"))
+    assert accepts(prefix + _INKLING_2_ANSWER * 2 + call) == (policy != "none")
+    assert not accepts(_INKLING_2_ANSWER + _INKLING_2_THINKING)
+    assert not accepts(prefix + call + _INKLING_2_ANSWER)
+    assert accepts(prefix) == (bool(prefix) and policy in ("auto", "none"))
+    assert not accepts("")
+    # The model opens the thinking block itself: required when enabled, optional when auto
+    # and forbidden when disabled.
+    body = _INKLING_2_ANSWER if policy in ("auto", "none") else call
+    assert accepts(body) == (reasoning != "enabled")
+    assert accepts(_INKLING_2_THINKING + body) == (reasoning != "disabled")
+    assert not accepts(_INKLING_2_THINKING * 2 + body)
+    assert not accepts("Plan.\n<|end_message|>" + body)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _inkling_2_call("unknown"),
+        # The header and the body must name the same tool.
+        _inkling_2_call().replace("<|message_model|>search", "<|message_model|>web.find"),
+        _inkling_2_call().replace("<|message_model|>search", "<|message_model|>"),
+        _inkling_2_call().replace("<|message_model|>", ""),
+        _inkling_2_call().replace("<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>"),
+        _inkling_2_call().replace('"args"', '"arguments"'),
+        _inkling_2_call(args='{"limit":0,"query":"x"}'),
+        _inkling_2_call(args='{"limit":"2","query":"x"}'),
+        _inkling_2_call(args='{"limit":2}'),
+        _inkling_2_call(args='{"limit":2,"query":"x","extra":1}'),
+        _inkling_2_call().replace("<|end_message|>", ""),
+        # <|content_model_end_sampling|> is the stop token, not part of the structural tag.
+        _inkling_2_call() + "<|content_model_end_sampling|>",
+        _inkling_2_call() + "trailing text",
+    ],
+)
+def test_inkling_2_rejects_invalid_calls(output):
+    assert not _inkling_2_accepts(output, reasoning="disabled", tool_choice="required")
+
+
+@pytest.mark.parametrize("policy", ["auto", "forced"])
+@pytest.mark.parametrize(
+    "output", [_inkling_2_call("unknown"), _inkling_2_call(args='{"limit":"2","query":"x"}')]
+)
+def test_inkling_2_tool_choice_rejects_invalid_calls(policy, output):
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    assert not _inkling_2_accepts(output, reasoning="disabled", tool_choice=choice)
+
+
+@pytest.mark.parametrize("any_order", [False, True])
+def test_inkling_2_argument_key_order(any_order):
+    """Top-level keys follow the template's sorted order; nested keys keep the declared order."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "filter": {
+                "type": "object",
+                "properties": {"unit": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["unit", "days"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["query", "filter"],
+        "additionalProperties": False,
+    }
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    original = copy.deepcopy(tools)
+
+    accepts = _inkling_2_argument_acceptor(tools, any_order=any_order)
+
+    assert accepts('{"filter":{"unit":"C","days":2},"query":"x"}')
+    assert accepts('{"query":"x","filter":{"unit":"C","days":2}}') == any_order
+    assert accepts('{"filter":{"days":2,"unit":"C"},"query":"x"}') == any_order
+    # The caller's schema is not reordered in place.
+    assert tools == original
+    assert list(tools[0]["function"]["parameters"]["properties"]) == ["query", "filter"]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "<|message_model|>",
+        "<|message_user|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ],
+)
+def test_inkling_2_free_text_excludes_markers(marker):
+    answer = f"<|message_model|><|content_text|>before {marker} after<|end_message|>"
+    thinking = (
+        f"<|message_model|><|content_thinking|>before {marker} after<|end_message|>"
+        + _INKLING_2_ANSWER
+    )
+    assert not _inkling_2_accepts(answer, reasoning="disabled")
+    assert not _inkling_2_accepts(thinking, reasoning="enabled")
+    # <|end_message|> still closes a block when markers are otherwise allowed.
+    allowed = marker != "<|end_message|>"
+    assert _inkling_2_accepts(answer, reasoning="disabled", exclude_special_tokens=False) == allowed
+    assert (
+        _inkling_2_accepts(thinking, reasoning="enabled", exclude_special_tokens=False) == allowed
+    )
+
+
+def test_inkling_2_argument_strings_follow_exclude_special_tokens():
+    output = _inkling_2_call(args='{"limit":2,"query":"a <|end_message|> b"}')
+    kwargs: Dict[str, Any] = {"reasoning": "disabled", "tool_choice": "required"}
+    assert not _inkling_2_accepts(output, **kwargs)
+    assert _inkling_2_accepts(output, exclude_special_tokens=False, **kwargs)
+
+
+def test_inkling_2_empty_arguments():
+    parameters = {"type": "object", "properties": {}, "additionalProperties": False}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": parameters}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts("{}")
+    assert not accepts('{"extra":1}')
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": "search"},
+        {"name": "search", "parameters": None},
+        {"name": "search", "parameters": {}},
+        {"name": "search", "parameters": {"description": "Tool arguments"}},
+        {
+            "name": "search",
+            "parameters": {
+                "title": "Arguments",
+                "description": "Tool arguments",
+                "$comment": "Metadata only",
+                "$defs": {"Unused": {"type": "string"}},
+                "default": {},
+                "examples": [{"nested": {"$ref": "literal data"}}],
+                "deprecated": False,
+                "readOnly": False,
+                "writeOnly": True,
+            },
+        },
+        {"name": "search", "parameters": _INKLING_2_SCHEMA, "strict": False},
+    ],
+)
+def test_inkling_2_unconstrained_parameters(function):
+    original = copy.deepcopy(function)
+    tools = [{"type": "function", "function": function}]
+
+    accepts = _inkling_2_argument_acceptor(tools)
+
+    assert accepts("{}")
+    assert accepts('{"extra":["free",1]}')
+    # The template renders arguments only as an object.
+    for args in ("null", '"text"', "[1]", "2"):
+        assert not accepts(args)
+
+    assert function == original
+    if (function.get("parameters") or {}).get("description"):
+        normalized = _inkling_2_arguments_schema(function["parameters"])
+        for key, value in function["parameters"].items():
+            assert normalized[key] == value
+
+
+_INKLING_2_ZA = {
+    "type": "object",
+    "properties": {"z": {"type": "string"}, "a": {"type": "string"}},
+    "required": ["z", "a"],
+    "additionalProperties": False,
+}
+_INKLING_2_Q = {
+    "type": "object",
+    "properties": {"q": {"type": "integer"}},
+    "required": ["q"],
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param({"$ref": "#/$defs/ZA", "$defs": {"ZA": _INKLING_2_ZA}}, id="ref"),
+        pytest.param({"anyOf": [_INKLING_2_ZA, _INKLING_2_Q]}, id="anyOf"),
+        pytest.param(
+            {
+                "oneOf": [{"$ref": "#/$defs/ZA"}, {"$ref": "#/$defs/Q"}],
+                "$defs": {"ZA": _INKLING_2_ZA, "Q": _INKLING_2_Q},
+            },
+            id="oneOf-refs",
+        ),
+        pytest.param({"allOf": [_INKLING_2_ZA]}, id="allOf"),
+        *[
+            pytest.param(
+                {"$ref": "#/$defs/Args", "$defs": {"Args": {keyword: [_INKLING_2_ZA]}}},
+                id=f"ref-{keyword}",
+            )
+            for keyword in ("anyOf", "oneOf", "allOf")
+        ],
+        pytest.param(
+            {
+                "$ref": "#/$defs/Args",
+                "$defs": {
+                    "Args": {"anyOf": [{"oneOf": [{"$ref": "#/$defs/ZA"}]}]},
+                    "ZA": {"allOf": [_INKLING_2_ZA]},
+                },
+            },
+            id="ref-nested-combinators",
+        ),
+        pytest.param(
+            {
+                "anyOf": [{"$ref": "#/$defs/Args"}, {"$ref": "#/$defs/Args"}],
+                "$defs": {"Args": {"anyOf": [_INKLING_2_ZA]}},
+            },
+            id="ref-shared-branches",
+        ),
+        pytest.param(
+            {
+                "$ref": "#/$defs/0",
+                "$defs": {
+                    **{str(i): {"$ref": f"#/$defs/{i + 1}"} for i in range(12)},
+                    "12": {"anyOf": [_INKLING_2_ZA]},
+                },
+            },
+            id="ref-long-chain",
+        ),
+        pytest.param({"$ref": "#/$defs/Z%20A", "$defs": {"Z A": _INKLING_2_ZA}}, id="ref-percent"),
+        pytest.param(
+            {"$ref": "#/$defs/U/anyOf/0", "$defs": {"U": {"anyOf": [_INKLING_2_ZA]}}},
+            id="ref-array-index",
+        ),
+        pytest.param(
+            {
+                "$ref": "#/$defs/Root",
+                "$defs": {
+                    # The target's own $defs must not hide the root's.
+                    "Root": {
+                        **_INKLING_2_ZA,
+                        "$defs": {},
+                        "properties": {"z": {"$ref": "#/$defs/Shared"}, "a": {"type": "string"}},
+                    },
+                    "Shared": {"type": "string"},
+                },
+            },
+            id="ref-target-with-defs",
+        ),
+    ],
+)
+def test_inkling_2_top_level_key_order_through_root_ref_and_combinators(schema):
+    _check_inkling_2_top_level_key_order(schema)
+
+
+def _check_inkling_2_top_level_key_order(schema):
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    original = copy.deepcopy(tools)
+
+    accepts = _inkling_2_argument_acceptor(tools)
+
+    assert accepts('{"a":"1","z":"2"}')
+    assert not accepts('{"z":"2","a":"1"}')
+    assert tools == original
+
+
+@pytest.mark.parametrize(
+    "annotation,value",
+    [
+        ("default", {"z": "Z", "a": "A"}),
+        ("examples", [{"z": "Z", "a": "A"}]),
+        ("deprecated", False),
+        ("readOnly", False),
+        ("writeOnly", True),
+    ],
+)
+def test_inkling_2_root_ref_annotations_preserve_sorting(annotation, value):
+    schema = {"$ref": "#/$defs/ZA", "$defs": {"ZA": _INKLING_2_ZA}, annotation: value}
+    original = copy.deepcopy(schema)
+    _check_inkling_2_top_level_key_order(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized[annotation] == value
+    assert schema == original
+
+
+@pytest.mark.parametrize("through_combinator", [False, True])
+def test_inkling_2_root_ref_keeps_nested_key_order(through_combinator):
+    schema = {
+        "$ref": "#/$defs/Root",
+        "$defs": {
+            "Root": {
+                "type": "object",
+                "properties": {"z": {"type": "string"}, "n": {"$ref": "#/$defs/Nested"}},
+                "required": ["z", "n"],
+                "additionalProperties": False,
+            },
+            "Nested": {
+                "type": "object",
+                "properties": {"y": {"type": "string"}, "b": {"type": "string"}},
+                "required": ["y", "b"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    if through_combinator:
+        schema["$defs"]["Root"] = {"anyOf": [schema["$defs"]["Root"]]}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+
+    accepts = _inkling_2_argument_acceptor(tools)
+
+    assert accepts('{"n":{"y":"1","b":"2"},"z":"3"}')
+    assert not accepts('{"n":{"b":"2","y":"1"},"z":"3"}')
+
+
+def test_inkling_2_root_ref_with_sibling_keywords_preserves_constraints():
+    schema = {
+        "$ref": "#/$defs/A",
+        "properties": {"b": {"type": "string"}},
+        "required": ["b"],
+        "$defs": {
+            "A": {
+                "type": "object",
+                "properties": {"z": {"type": "string"}, "c": {"type": "string"}},
+            }
+        },
+    }
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    # Preserve siblings during normalization; enforcing $ref siblings is the
+    # converter's responsibility, not a side effect of argument key ordering.
+    assert normalized["properties"] == schema["properties"]
+    assert normalized["required"] == schema["required"]
+    target = _resolve_json_pointer(normalized, normalized["$ref"])
+    assert list(target["properties"]) == ["c", "z"]
+    assert schema == original
+
+
+def test_inkling_2_root_ref_with_type_sorts_only_outer_keys():
+    target = {
+        "type": "object",
+        "properties": {
+            "z": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Args"}]},
+            "a": {"type": "integer"},
+        },
+        "required": ["z", "a"],
+        "additionalProperties": False,
+    }
+    schema = {"$ref": "#/$defs/Args", "type": "object", "$defs": {"Args": target}}
+    original = copy.deepcopy(schema)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"a":1,"z":null}')
+    assert accepts('{"a":1,"z":{"z":null,"a":2}}')
+    assert not accepts('{"z":null,"a":1}')
+    assert not accepts('{"a":1,"z":{"a":2,"z":null}}')
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized["type"] == "object"
+    assert normalized["$defs"]["Args"] == target
+    assert schema == original
+
+
+@pytest.mark.parametrize(
+    "wrapper,branch_ref",
+    [(None, False)]
+    + [
+        (wrapper, branch_ref)
+        for wrapper in ("anyOf", "oneOf", "allOf")
+        for branch_ref in (False, True)
+    ],
+)
+def test_inkling_2_recursive_root_preserves_nested_order(wrapper, branch_ref):
+    schema = {
+        "type": "object",
+        "properties": {"z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]}, "a": {"type": "integer"}},
+        "required": ["z", "a"],
+        "additionalProperties": False,
+    }
+    if wrapper:
+        if branch_ref:
+            schema["properties"]["z"]["anyOf"][1]["$ref"] = f"#/{wrapper}/0"
+        schema = {wrapper: [schema]}
+    original = copy.deepcopy(schema)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+
+    accepts = _inkling_2_argument_acceptor(tools)
+
+    assert accepts('{"a":1,"z":{"z":null,"a":2}}')
+    assert accepts('{"a":1,"z":{"z":{"z":null,"a":3},"a":2}}')
+    assert not accepts('{"a":1,"z":{"a":2,"z":null}}')
+    assert not accepts('{"z":null,"a":1}')
+    assert not accepts('{"a":1,"z":{"z":null,"a":"wrong"}}')
+    assert schema == original
+
+
+def test_inkling_2_relocated_refs_preserve_metadata_and_pointer_encoding():
+    schema = {
+        "type": "object",
+        "properties": {
+            "z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]},
+            "a": {"$ref": "#/$defs/A%20~1~0"},
+        },
+        "required": ["z", "a"],
+        "additionalProperties": False,
+        "$defs": {"__inkling_original": {"type": "boolean"}, "A /~": {"type": "integer"}},
+        "default": {"$ref": "#", "z": None, "a": 1},
+        "examples": [{"$ref": "#/$defs/A%20~1~0"}],
+    }
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized["default"] == schema["default"]
+    assert normalized["examples"] == schema["examples"]
+    assert normalized["$defs"]["__inkling_original"] == {"type": "boolean"}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    assert _inkling_2_accepts(
+        _inkling_2_call(args='{"a":1,"z":{"z":null,"a":2}}'),
+        tools=tools,
+        reasoning="disabled",
+        tool_choice="required",
+    )
+    assert schema == original
+
+
+def test_inkling_2_shared_refs_do_not_expand_the_schema():
+    branches = [{"$ref": "#/$defs/A"}] * 8
+    schema = {"anyOf": branches, "$defs": {"A": {"anyOf": branches}}}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    tag = get_model_structural_tag("inkling_2", tools=tools, tool_choice="required")
+    [node] = _collect_json_schema_nodes(tag)
+    assert len(json.dumps(node.json_schema)) < 4 * len(json.dumps(schema))
+
+
+@pytest.mark.parametrize(
+    "definitions",
+    [
+        {"A": {"$ref": "#/$defs/A"}},
+        {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}},
+        {"A": {"anyOf": [{"$ref": "#/$defs/A"}, _INKLING_2_ZA]}},
+    ],
+)
+def test_inkling_2_schema_normalization_cycles(definitions):
+    schema = {"$ref": "#/$defs/A", "$defs": definitions}
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    if "anyOf" in definitions["A"]:
+        normalized = _resolve_json_pointer(normalized, normalized["$ref"])
+        assert normalized["anyOf"][0] == {"$ref": "#/$defs/A"}
+        assert list(normalized["anyOf"][1]["properties"]) == ["a", "z"]
+    else:
+        assert normalized == schema
+    assert schema == original
+
+
+def test_inkling_2_schema_normalization_preserves_shared_nested_definition():
+    schema = {
+        "$ref": "#/$defs/Args",
+        "$defs": {
+            "Args": {"anyOf": [{"$ref": "#/$defs/Shared"}]},
+            "Shared": {
+                "type": "object",
+                "properties": {"z": {"$ref": "#/$defs/Shared"}, "a": {"type": "string"}},
+            },
+        },
+    }
+    original = copy.deepcopy(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    root = _resolve_json_pointer(normalized, normalized["$ref"])
+    shared = _resolve_json_pointer(normalized, root["anyOf"][0]["$ref"])
+    assert list(shared["properties"]) == ["a", "z"]
+    assert shared["properties"]["z"] == {"$ref": "#/$defs/Shared"}
+    assert list(normalized["$defs"]["Shared"]["properties"]) == ["z", "a"]
+    assert schema == original
+
+
+@pytest.mark.parametrize("depth", [4, 14, 28])
+def test_inkling_2_shared_acyclic_refs_stay_linear(depth):
+    definitions = {"Leaf": copy.deepcopy(_INKLING_2_ZA)}
+    target = "Leaf"
+    for index in range(depth):
+        name = f"Branch{index}"
+        definitions[name] = {"anyOf": [{"$ref": f"#/$defs/{target}"}] * 2}
+        target = name
+    schema = {"$ref": f"#/$defs/{target}", "$defs": definitions}
+    original = json.dumps(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+
+    # Measure serialized size: sharing Python dictionaries alone does not prevent
+    # exponential expansion when the schema is passed to the compiler as JSON.
+    assert len(json.dumps(normalized)) < 5 * len(original)
+    assert json.dumps(schema) == original
+    node = _resolve_json_pointer(normalized, normalized["$ref"])
+    for _ in range(depth):
+        left, right = node["anyOf"]
+        assert left == right
+        node = _resolve_json_pointer(normalized, left["$ref"])
+    assert list(node["properties"]) == ["a", "z"]
+    if depth == 4:
+        _check_inkling_2_top_level_key_order(schema)
+
+
+def test_inkling_2_shared_ref_normalization_keeps_original_root_and_names():
+    schema = {
+        "anyOf": [{"$ref": "#/$defs/Args"}] * 2,
+        "$defs": {
+            "__inkling_sorted": {"type": "integer"},
+            "Args": {
+                "type": "object",
+                "properties": {
+                    "z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]},
+                    "a": {"$ref": "#/$defs/__inkling_sorted"},
+                },
+                "required": ["z", "a"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    original = json.dumps(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert normalized["$defs"]["__inkling_sorted"] == {"type": "integer"}
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"a":1,"z":{"z":null,"a":2}}')
+    assert not accepts('{"a":1,"z":{"a":2,"z":null}}')
+    assert json.dumps(schema) == original
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("wrapper", [None, "anyOf", "oneOf", "allOf", "$ref", "shared"])
+def test_inkling_2_object_literals_sort_only_outer_keys(keyword, wrapper):
+    value = {"z": {"y": 1, "b": 2}, "a": 3}
+    literal = {keyword: value if keyword == "const" else [value, {"z": 4, "a": 5}]}
+    schema = literal
+    if wrapper == "$ref":
+        schema = {"$ref": "#/$defs/Args", "$defs": {"Args": literal}}
+    elif wrapper == "shared":
+        schema = {"anyOf": [{"$ref": "#/$defs/Args"}] * 2, "$defs": {"Args": literal}}
+    elif wrapper:
+        schema = {wrapper: [literal]}
+    original = json.dumps(schema)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"a":3,"z":{"y":1,"b":2}}')
+    assert not accepts('{"z":{"y":1,"b":2},"a":3}')
+    assert not accepts('{"a":3,"z":{"b":2,"y":1}}')
+    if keyword == "enum":
+        assert accepts('{"a":5,"z":4}')
+    if wrapper == "shared":
+        normalized = _inkling_2_arguments_schema(schema)
+        left, right = normalized["anyOf"]
+        assert left == right
+        assert "$ref" in left
+    assert json.dumps(schema) == original
+
+
+def test_inkling_2_literal_normalization_preserves_nonobjects_and_instance_data():
+    # Keys inside literal values are data, even when they spell schema keywords.
+    value = {"z": {"$ref": "#", "a": 1}, "$ref": "literal"}
+    schema = {"enum": [value, None, 7, "text", [value]]}
+    original = json.dumps(schema)
+    normalized = _inkling_2_arguments_schema(schema)
+    assert list(normalized["enum"][0]) == ["$ref", "z"]
+    assert json.dumps(normalized["enum"][0]["z"]) == json.dumps(value["z"])
+    assert json.dumps(normalized["enum"][1:]) == json.dumps(schema["enum"][1:])
+    assert json.dumps(schema) == original
+    for value in (None, 7, "text", [value]):
+        schema = {"const": value}
+        assert _inkling_2_arguments_schema(schema) is schema
+
+
+def test_inkling_2_top_level_keys_sort_by_code_point():
+    """The template's dictsort is case-sensitive, so uppercase keys come first."""
+    schema = {
+        "type": "object",
+        "properties": {"b": {"type": "string"}, "B": {"type": "string"}},
+        "required": ["b", "B"],
+        "additionalProperties": False,
+    }
+    tools = [{"type": "function", "function": {"name": "search", "parameters": schema}}]
+    accepts = _inkling_2_argument_acceptor(tools)
+    assert accepts('{"B":"1","b":"2"}')
+    assert not accepts('{"b":"2","B":"1"}')
+
+
+def test_inkling_2_tool_name_is_json_encoded_in_the_call_body():
+    name = 'say"天气'
+    tools = [{"type": "function", "function": {"name": name, "parameters": None}}]
+    output = (
+        f"<|message_model|>{name}<|content_invoke_tool_json|>"
+        '{"name":"say\\"天气","args":{}}<|end_message|>'
+    )
+    assert _inkling_2_accepts(output, tools=tools, reasoning="disabled", tool_choice="required")
+
+
+def test_inkling_2_rejects_builtin_tools():
+    with pytest.raises(ValueError, match="does not support builtin tools"):
+        get_model_structural_tag("inkling_2", tools=[{"type": "web_search"}])
+
+
 # ---------- Test: parallel_tool_calls ----------
 
 _PARALLEL_TOOLS = make_tools(["t1", "t2"])
@@ -2818,7 +4335,31 @@ _KIMI_K3_CALL = (
 )
 
 # (model, output with one tool call, the same output with two tool calls)
+_MUSE_T_CALL = (
+    ' to={n}<|message|><atem:function_calls>\n<atem:invoke name="{n}">\n'
+    '<atem:parameter name="q">v</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
+)
+
 _parallel_tool_calls_cases = [
+    pytest.param(
+        "muse",
+        _MUSE_T_CALL.format(n="t1"),
+        _MUSE_T_CALL.format(n="t1") + "<|eom|><|start|>assistant" + _MUSE_T_CALL.format(n="t2"),
+        id="muse",
+    ),
+    pytest.param(
+        "inkling_2",
+        _inkling_2_call("t1", '{"q":"v"}'),
+        _inkling_2_call("t1", '{"q":"v"}') + _inkling_2_call("t2", '{"q":"v"}'),
+        id="inkling_2",
+    ),
+    pytest.param(
+        "mimo",
+        "<tool_call><function=t1><parameter=q>v</parameter></function></tool_call>",
+        "<tool_call><function=t1><parameter=q>v</parameter></function></tool_call>"
+        "<tool_call><function=t2><parameter=q>v</parameter></function></tool_call>",
+        id="mimo",
+    ),
     pytest.param(
         "llama",
         '{"name": "t1", "parameters": {"q": "v"}}',
@@ -2939,8 +4480,9 @@ def test_parallel_tool_calls_harmony_keeps_non_tool_messages(tool_choice: str):
     one_call = _HARMONY_ANALYSIS + _HARMONY_SEPARATOR + _harmony_call("t1")
     two_calls = one_call + _HARMONY_SEPARATOR + _harmony_call("t2")
 
-    # An analysis message keeps its place before the single tool call.
-    check_stag_with_instance(single, _HARMONY_ANALYSIS, True)
+    # An analysis message keeps its place before the single tool call. On its own it is an
+    # answer without a tool call, which "required" does not allow.
+    check_stag_with_instance(single, _HARMONY_ANALYSIS, tool_choice == "auto")
     check_stag_with_instance(single, _harmony_call("t1"), True)
     check_stag_with_instance(single, one_call, True)
     check_stag_with_instance(single, two_calls, False)
@@ -2954,8 +4496,480 @@ def test_parallel_tool_calls_harmony_auto_keeps_the_final_message():
     check_stag_with_instance(single, _HARMONY_ANALYSIS + _HARMONY_SEPARATOR + _HARMONY_FINAL, True)
 
 
+_HARMONY_FORCE_T1 = {"type": "function", "function": {"name": "t1"}}
+
+
+@pytest.mark.parametrize("parallel_tool_calls", [True, False])
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled", "auto"])
+@pytest.mark.parametrize("tool_choice", ["required", _HARMONY_FORCE_T1], ids=["required", "forced"])
+def test_harmony_required_and_forced_need_a_tool_call(
+    tool_choice: Any, reasoning: str, parallel_tool_calls: bool
+):
+    """Under "required" or a forced tool, a harmony response must contain a tool call."""
+    stag = get_model_structural_tag(
+        "harmony",
+        tools=_PARALLEL_TOOLS,
+        tool_choice=tool_choice,
+        reasoning=reasoning,
+        parallel_tool_calls=parallel_tool_calls,
+    )
+    analysis_on = reasoning != "disabled"
+    check_stag_with_instance(stag, "", False)
+    check_stag_with_instance(stag, _HARMONY_ANALYSIS, False)
+    check_stag_with_instance(
+        stag, _HARMONY_ANALYSIS + _HARMONY_SEPARATOR + _HARMONY_ANALYSIS, False
+    )
+    check_stag_with_instance(stag, _HARMONY_FINAL, False)
+    check_stag_with_instance(stag, _harmony_call("t1"), True)
+    check_stag_with_instance(
+        stag, _HARMONY_ANALYSIS + _HARMONY_SEPARATOR + _harmony_call("t1"), analysis_on
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled"])
+@pytest.mark.parametrize(
+    "tool_choice", ["required", {"type": "web_search_preview"}], ids=["required", "forced"]
+)
+def test_harmony_required_and_forced_builtin_tool_needs_a_call(tool_choice: Any, reasoning: str):
+    """Builtin tools follow the same rules as function tools under "required" and forced."""
+    stag = get_model_structural_tag(
+        "harmony",
+        tools=[
+            {"type": "web_search_preview", "name": "browser.search", "parameters": SIMPLE_SCHEMA}
+        ],
+        tool_choice=tool_choice,
+        reasoning=reasoning,
+    )
+    call = '<|channel|>commentary to=browser.search code<|message|>{"q": "v"}<|call|>'
+    forced = tool_choice != "required"
+    check_stag_with_instance(stag, "", False)
+    check_stag_with_instance(stag, _HARMONY_ANALYSIS, False)
+    check_stag_with_instance(stag, call, True)
+    # parallel_tool_calls defaults to True: "required" allows more calls, forced exactly one.
+    check_stag_with_instance(stag, call + _HARMONY_SEPARATOR + call, not forced)
+
+
+def test_harmony_forced_allows_exactly_one_call():
+    """A forced tool is called exactly once, also when parallel tool calls are allowed."""
+    stag = get_model_structural_tag(
+        "harmony", tools=_PARALLEL_TOOLS, tool_choice=_HARMONY_FORCE_T1, parallel_tool_calls=True
+    )
+    one_call = _harmony_call("t1")
+    check_stag_with_instance(stag, one_call, True)
+    check_stag_with_instance(stag, one_call + _HARMONY_SEPARATOR + one_call, False)
+
+
+def test_harmony_required_ends_with_the_tool_call():
+    """Under "required", no message may follow the last tool call."""
+    stag = get_model_structural_tag(
+        "harmony", tools=_PARALLEL_TOOLS, tool_choice="required", parallel_tool_calls=True
+    )
+    two_calls = _harmony_call("t1") + _HARMONY_SEPARATOR + _harmony_call("t2")
+    check_stag_with_instance(stag, two_calls, True)
+    check_stag_with_instance(
+        stag, _harmony_call("t1") + _HARMONY_SEPARATOR + _HARMONY_ANALYSIS, False
+    )
+
+
+@pytest.mark.parametrize("parallel_tool_calls", [True, False])
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled"])
+def test_harmony_auto_still_allows_answers_without_a_call(
+    reasoning: str, parallel_tool_calls: bool
+):
+    """Under "auto", an answer without a tool call stays valid."""
+    stag = get_model_structural_tag(
+        "harmony",
+        tools=_PARALLEL_TOOLS,
+        tool_choice="auto",
+        reasoning=reasoning,
+        parallel_tool_calls=parallel_tool_calls,
+    )
+    check_stag_with_instance(stag, "", True)
+    check_stag_with_instance(stag, _HARMONY_FINAL, True)
+    check_stag_with_instance(stag, _HARMONY_ANALYSIS, reasoning != "disabled")
+
+
 def test_parallel_tool_calls_rejects_non_bool():
     with pytest.raises(ValueError, match="parallel_tool_calls"):
         get_model_structural_tag(
             "qwen_3", tools=_PARALLEL_TOOLS, parallel_tool_calls="no"  # type: ignore[arg-type]
         )
+
+
+# ---------- token_markers: match control markers by token instead of by string ----------
+
+_TOKEN_MARKER_SCHEMA = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+_TOKEN_MARKER_TOOLS = make_tools(["get_weather", "get_time"], _TOKEN_MARKER_SCHEMA)
+
+
+def _token_marker_tag_format(model: str, tool_choice: Any, reasoning: bool = False):
+    return get_model_structural_tag(
+        model,
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice=tool_choice,
+        reasoning=reasoning,
+        token_markers=True,
+    ).format
+
+
+def test_token_markers_default_off_keeps_string_markers():
+    default = get_model_structural_tag(
+        "glm_4_7", tools=_TOKEN_MARKER_TOOLS, tool_choice="required", reasoning=False
+    )
+    explicit = get_model_structural_tag(
+        "glm_4_7",
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice="required",
+        reasoning=False,
+        token_markers=False,
+    )
+    assert explicit == default
+    assert isinstance(default.format, TriggeredTagsFormat)
+
+
+@pytest.mark.parametrize("model", ["glm_4_7", "qwen_3_5", "qwen_3_coder", "qwen_3"])
+def test_token_markers_required_dispatches_on_tool_call_token(model: str):
+    fmt = _token_marker_tag_format(model, "required")
+
+    assert isinstance(fmt, TokenTriggeredTagsFormat)
+    assert fmt.trigger_tokens == ["<tool_call>"]
+    assert fmt.at_least_one is True
+    assert "</think>" in fmt.exclude_tokens
+    assert len(fmt.tags) == 2
+    for tag in fmt.tags:
+        assert tag.begin == TokenFormat(token="<tool_call>")
+        assert tag.end == TokenFormat(token="</tool_call>")
+        # The tool name and any template text stay literal inside the tag.
+        assert isinstance(tag.content, SequenceFormat)
+        assert isinstance(tag.content.elements[0], ConstStringFormat)
+        assert any(isinstance(element, JSONSchemaFormat) for element in tag.content.elements)
+
+
+def test_token_markers_glm_forced_and_reasoning_prefix():
+    fmt = _token_marker_tag_format(
+        "glm_4_7", {"type": "function", "function": {"name": "get_weather"}}, reasoning=True
+    )
+
+    assert isinstance(fmt, SequenceFormat)
+    prefix, call = fmt.elements
+    # The reasoning block is closed by the dedicated </think> token.
+    assert isinstance(prefix, TagFormat)
+    assert prefix.begin == ""
+    assert prefix.end == TokenFormat(token="</think>")
+    assert isinstance(call, TagFormat)
+    assert call.begin == TokenFormat(token="<tool_call>")
+    assert call.content == SequenceFormat(
+        elements=[
+            ConstStringFormat(value="get_weather"),
+            JSONSchemaFormat(json_schema=_TOKEN_MARKER_SCHEMA, style="glm_xml"),
+        ]
+    )
+    assert call.end == TokenFormat(token="</tool_call>")
+
+
+def test_token_markers_qwen_3_coder_keeps_function_wrapper_literal():
+    fmt = _token_marker_tag_format("qwen_3_coder", "auto")
+
+    assert isinstance(fmt, TokenTriggeredTagsFormat)
+    assert fmt.at_least_one is False
+    tag = fmt.tags[0]
+    assert tag.content == SequenceFormat(
+        elements=[
+            ConstStringFormat(value="\n<function=get_weather>\n"),
+            JSONSchemaFormat(json_schema=_TOKEN_MARKER_SCHEMA, style="qwen_xml"),
+            ConstStringFormat(value="\n</function>\n"),
+        ]
+    )
+
+
+def test_token_markers_rejects_models_without_declared_markers():
+    with pytest.raises(ValueError, match="token_markers is not supported"):
+        get_model_structural_tag("llama", tools=_TOKEN_MARKER_TOOLS, token_markers=True)
+
+
+def test_token_markers_rejects_non_bool():
+    with pytest.raises(ValueError, match="token_markers"):
+        get_model_structural_tag(
+            "qwen_3", tools=_TOKEN_MARKER_TOOLS, token_markers="yes"  # type: ignore[arg-type]
+        )
+
+
+def test_bind_marker_tokens_is_noop_without_occurrences():
+    structural_tag = get_model_structural_tag("llama", tools=_TOKEN_MARKER_TOOLS)
+    assert _bind_marker_tokens(structural_tag, ["<tool_call>"]) is structural_tag
+    assert _bind_marker_tokens(structural_tag, []) is structural_tag
+
+
+@pytest.mark.parametrize("end", ["</think>", "\n</think>"])
+def test_bind_marker_tokens_makes_free_text_under_token_end_token_level(end: str):
+    structural_tag = StructuralTag(
+        format=TagFormat(begin="", content=AnyTextFormat(excludes=["<think>"]), end=end)
+    )
+    tag = _bind_marker_tokens(structural_tag, ["<think>", "</think>"]).format
+
+    assert isinstance(tag, TagFormat)
+    assert tag.end == TokenFormat(token="</think>")
+    content = tag.content.elements[0] if isinstance(tag.content, SequenceFormat) else tag.content
+    assert content == AnyTokensFormat(exclude_tokens=["<think>"])
+
+
+def test_bind_marker_tokens_converts_nested_free_text_but_not_nested_tags():
+    inner = TagFormat(begin="<a>", content=AnyTextFormat(), end="</a>")
+    content = SequenceFormat(
+        elements=[OptionalFormat(content=AnyTextFormat()), inner, AnyTextFormat()]
+    )
+    structural_tag = StructuralTag(format=TagFormat(begin="", content=content, end="</think>"))
+    tag = _bind_marker_tokens(structural_tag, ["</think>"]).format
+
+    first, nested, last = tag.content.elements
+    assert first.content == AnyTokensFormat()
+    assert nested is inner
+    assert last == AnyTokensFormat()
+
+
+def test_bind_marker_tokens_rejects_string_excludes_under_token_end():
+    structural_tag = StructuralTag(
+        format=TagFormat(begin="", content=AnyTextFormat(excludes=["<|im_end|>"]), end="</think>")
+    )
+    with pytest.raises(ValueError, match="must be markers"):
+        _bind_marker_tokens(structural_tag, ["</think>"])
+
+
+@pytest.mark.thread_unsafe
+def test_reregistering_without_marker_tokens_disables_token_markers():
+    name = "_test_reregistered_model"
+    try:
+        xgr.register_model_structural_tag(name, marker_tokens=["<tool_call>", "</tool_call>"])(
+            get_qwen_3_structural_tag
+        )
+        get_model_structural_tag(name, tools=_TOKEN_MARKER_TOOLS, token_markers=True)
+
+        xgr.register_model_structural_tag(name)(get_qwen_3_structural_tag)
+        with pytest.raises(ValueError, match="token_markers is not supported"):
+            get_model_structural_tag(name, tools=_TOKEN_MARKER_TOOLS, token_markers=True)
+    finally:
+        _structural_tag_registry.pop(name, None)
+        _structural_tag_marker_tokens.pop(name, None)
+
+
+def test_bind_marker_tokens_keeps_only_marker_excludes():
+    structural_tag = StructuralTag(
+        format=TriggeredTagsFormat(
+            triggers=["<tool_call>"],
+            tags=[
+                TagFormat(
+                    begin="<tool_call>", content=ConstStringFormat(value="x"), end="</tool_call>"
+                )
+            ],
+            excludes=["<think>", "</tool_call>"],
+        )
+    )
+    fmt = _bind_marker_tokens(structural_tag, ["<tool_call>", "</tool_call>"]).format
+
+    assert isinstance(fmt, TokenTriggeredTagsFormat)
+    assert fmt.exclude_tokens == ["</tool_call>"]
+
+
+def test_bind_marker_tokens_leaves_repeat_content_as_strings():
+    """The token resolver does not recurse through RepeatFormat, so nothing is bound beneath it."""
+    structural_tag = StructuralTag(
+        format=RepeatFormat(min=1, max=2, content=ConstStringFormat(value="<tool_call>x"))
+    )
+    assert _bind_marker_tokens(structural_tag, ["<tool_call>"]) is structural_tag
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        RepeatFormat(min=1, max=2, content=AnyTextFormat()),
+        DispatchFormat(rules=[("<a>", ConstStringFormat(value="x"))]),
+    ],
+    ids=["repeat", "dispatch"],
+)
+def test_bind_marker_tokens_rejects_repeat_and_dispatch_under_token_end(content):
+    structural_tag = StructuralTag(format=TagFormat(begin="", content=content, end="</think>"))
+    with pytest.raises(ValueError, match="Repeat or Dispatch"):
+        _bind_marker_tokens(structural_tag, ["</think>"])
+
+
+def test_bind_marker_tokens_rejects_marker_in_alternative_ends():
+    structural_tag = StructuralTag(
+        format=TagFormat(
+            begin="<tool_call>",
+            content=ConstStringFormat(value="x"),
+            end=["</tool_call>", "</tool_call>\n"],
+        )
+    )
+    with pytest.raises(ValueError, match="list of alternatives"):
+        _bind_marker_tokens(structural_tag, ["<tool_call>", "</tool_call>"])
+
+    plain = StructuralTag(
+        format=TagFormat(begin="<tool_call>", content=ConstStringFormat(value="x"), end=["a", "b"])
+    )
+    bound = _bind_marker_tokens(plain, ["<tool_call>"]).format
+    assert isinstance(bound, TagFormat)
+    assert bound.begin == TokenFormat(token="<tool_call>")
+    assert bound.end == ["a", "b"]
+
+
+def _marker_encodings(tokenizer, body: str) -> Tuple[List[int], List[int]]:
+    """One tool call with the dedicated marker tokens, and with the markers spelled out."""
+
+    def enc(text: str) -> List[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    start = tokenizer.convert_tokens_to_ids("<tool_call>")
+    end = tokenizer.convert_tokens_to_ids("</tool_call>")
+    atomic = [start, *enc(body), end]
+    split = [*enc("<"), *enc("tool_call"), *enc(">"), *enc(body)]
+    split += [*enc("</"), *enc("tool_call"), *enc(">")]
+    assert tokenizer.decode(atomic) == tokenizer.decode(split)
+    assert start not in split and end not in split
+    return atomic, split
+
+
+def _accepts_tokens(compiler, structural_tag: StructuralTag, token_ids: List[int]) -> bool:
+    matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(structural_tag))
+    return all(matcher.accept_token(token_id) for token_id in token_ids)
+
+
+def _completes(compiler, structural_tag: StructuralTag, token_ids: List[int]) -> bool:
+    matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(structural_tag))
+    return all(matcher.accept_token(token_id) for token_id in token_ids) and matcher.is_completed()
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize(
+    ("model", "tokenizer_id", "body"),
+    [
+        (
+            "glm_4_7",
+            "zai-org/GLM-4.7-Flash",
+            "get_weather<arg_key>city</arg_key><arg_value>Leon</arg_value>",
+        ),
+        ("qwen_3", "Qwen/Qwen3-0.6B", '\n{"name": "get_weather", "arguments": {"city": "Leon"}}\n'),
+        (
+            "qwen_3_5",
+            "Qwen/Qwen3.5-35B-A3B",
+            "\n<function=get_weather>\n<parameter=city>\nLeon\n</parameter>\n</function>\n",
+        ),
+        (
+            "qwen_3_coder",
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            "\n<function=get_weather>\n<parameter=city>\nLeon\n</parameter>\n</function>\n",
+        ),
+    ],
+)
+@pytest.mark.parametrize("tool_choice", ["required", "forced"])
+def test_token_markers_required_only_admits_dedicated_marker_tokens(
+    model: str, tokenizer_id: str, body: str, tool_choice: str
+):
+    """Regression for the grammar/parser mismatch behind vllm-project/vllm#58315.
+
+    With string markers the grammar accepts ``<tool_call>`` assembled from
+    ordinary sub-tokens; a parser keyed on the dedicated token ID then finds no
+    tool call although ``required`` was satisfied. With ``token_markers=True``
+    only the dedicated tokens are admitted.
+    """
+    tokenizer = load_tokenizer(tokenizer_id, use_fast=True, trust_remote_code=True)
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tokenizer))
+    atomic, split = _marker_encodings(tokenizer, body)
+    if tool_choice == "forced":
+        tool_choice = {"type": "function", "function": {"name": "get_weather"}}
+    kwargs: Dict[str, Any] = {
+        "tools": _TOKEN_MARKER_TOOLS,
+        "tool_choice": tool_choice,
+        "reasoning": False,
+    }
+
+    string_markers = get_model_structural_tag(model, **kwargs)
+    assert _accepts_tokens(compiler, string_markers, atomic)
+    assert _accepts_tokens(compiler, string_markers, split)
+
+    token_markers = get_model_structural_tag(model, token_markers=True, **kwargs)
+    assert _accepts_tokens(compiler, token_markers, atomic)
+    assert not _accepts_tokens(compiler, token_markers, split)
+
+
+@pytest.mark.hf_token_required
+def test_token_markers_auto_keeps_free_text_and_parallel_calls():
+    tokenizer = load_tokenizer("zai-org/GLM-4.7-Flash", use_fast=True, trust_remote_code=True)
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tokenizer))
+    atomic, _ = _marker_encodings(
+        tokenizer, "get_weather<arg_key>city</arg_key><arg_value>Leon</arg_value>"
+    )
+    prose = tokenizer.encode("Let me check.", add_special_tokens=False)
+    structural_tag = get_model_structural_tag(
+        "glm_4_7",
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice="auto",
+        reasoning=False,
+        token_markers=True,
+    )
+
+    assert _accepts_tokens(compiler, structural_tag, prose)
+    assert _accepts_tokens(compiler, structural_tag, [*prose, *atomic, *prose, *atomic])
+    # A stray control token in free text is still excluded.
+    stray = tokenizer.convert_tokens_to_ids("</tool_call>")
+    assert not _accepts_tokens(compiler, structural_tag, [*prose, stray])
+
+
+@pytest.mark.hf_token_required
+def test_token_markers_reasoning_block_closes_on_dedicated_think_token():
+    tokenizer = load_tokenizer(
+        "Qwen/Qwen3-Coder-30B-A3B-Instruct", use_fast=True, trust_remote_code=True
+    )
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tokenizer))
+    atomic, _ = _marker_encodings(
+        tokenizer, "\n<function=get_weather>\n<parameter=city>\nLeon\n</parameter>\n</function>\n"
+    )
+
+    def enc(text: str) -> List[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    think_end = tokenizer.convert_tokens_to_ids("</think>")
+    structural_tag = get_model_structural_tag(
+        "qwen_3_coder",
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice="required",
+        reasoning=True,
+        token_markers=True,
+    )
+
+    dedicated = [*enc("plan"), think_end, *enc("\n\n"), *atomic]
+    spelled = [*enc("plan"), *enc("</"), *enc("think"), *enc(">"), *enc("\n\n"), *atomic]
+    assert tokenizer.decode(dedicated) == tokenizer.decode(spelled)
+    assert _completes(compiler, structural_tag, dedicated)
+    # The spelled form is reasoning text: accepted, but the block never closes.
+    assert _accepts_tokens(compiler, structural_tag, spelled)
+    assert not _completes(compiler, structural_tag, spelled)
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("tool_choice", ["required", "auto"])
+def test_token_markers_without_special_token_excludes_terminates(tool_choice: str):
+    """With exclude_special_tokens=False the reasoning content has no excludes of its own;
+    it must still stop at the dedicated </think> token so a valid response can complete."""
+    tokenizer = load_tokenizer("zai-org/GLM-4.7-Flash", use_fast=True, trust_remote_code=True)
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tokenizer))
+    atomic, _ = _marker_encodings(
+        tokenizer, "get_weather<arg_key>city</arg_key><arg_value>Leon</arg_value>"
+    )
+    think_end = tokenizer.convert_tokens_to_ids("</think>")
+    structural_tag = get_model_structural_tag(
+        "glm_4_7",
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice=tool_choice,
+        reasoning=True,
+        exclude_special_tokens=False,
+        token_markers=True,
+    )
+
+    matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(structural_tag))
+    tokens = [*tokenizer.encode("plan", add_special_tokens=False), think_end, *atomic]
+    assert all(matcher.accept_token(token_id) for token_id in tokens)
+    assert matcher.is_completed()

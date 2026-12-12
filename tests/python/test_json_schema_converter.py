@@ -1,6 +1,9 @@
+import copy
 import json
 import re
 import sys
+import threading
+import time
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Tuple, Type, Union
 
@@ -8,6 +11,7 @@ import pytest
 from pydantic import BaseModel, Field, TypeAdapter, create_model
 
 import xgrammar as xgr
+from xgrammar.structural_tag import JSONSchemaFormat, StructuralTag
 from xgrammar.testing import (
     GrammarFunctor,
     _generate_float_regex,
@@ -113,6 +117,122 @@ def test_indent():
     )
 
 
+@pytest.mark.parametrize(
+    "schema, instance, separators",
+    [
+        ({"type": "object"}, {"a": 1, "b": 2}, (",", ":")),
+        ({"type": "array"}, [1, 2], (",", ":")),
+        ({}, {"a": [1, 2], "b": {"c": 3, "d": 4}}, (",", ":")),
+        (
+            {
+                "type": "object",
+                "properties": {"value": {"type": "object"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            },
+            {"value": {"a": [1, 2], "b": 3}},
+            (",", ":"),
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"value": {"type": "array"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            },
+            {"value": [{"a": 1, "b": 2}, 3]},
+            (",", ":"),
+        ),
+        ({"type": "object"}, {"a": 1, "b": 2}, None),
+        ({"type": "array"}, [1, 2], None),
+        ({"type": "object"}, {"a": 1, "b": 2}, (",  ", ": ")),
+        ({"type": "object"}, {"a": 1, "b": 2}, (", ", ":  ")),
+    ],
+)
+def test_basic_rules_separators(schema, instance, separators):
+    grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False, separators=separators)
+    text = json.dumps(instance, separators=separators)
+    assert _is_grammar_accept_string(grammar, text)
+
+    comma, colon = separators or (", ", ": ")
+    other_comma = ", " if comma != ", " else ","
+    for index, char in enumerate(text):
+        if char == ",":
+            mutated = text[:index] + other_comma + text[index + len(comma) :]
+            assert not _is_grammar_accept_string(grammar, mutated)
+    if ":" in text:
+        other_colon = ": " if colon != ": " else ":"
+        assert not _is_grammar_accept_string(
+            grammar, json.dumps(instance, separators=(comma, other_colon))
+        )
+
+
+@pytest.mark.parametrize("separators", [None, (",", ":"), (", ", ": ")])
+def test_basic_rules_separators_with_indent(separators):
+    schema = {
+        "type": "object",
+        "properties": {"value": {}},
+        "required": ["value"],
+        "additionalProperties": False,
+    }
+    grammar = xgr.Grammar.from_json_schema(
+        schema, any_whitespace=False, indent=2, separators=separators
+    )
+    comma, colon = separators or (", ", ": ")
+    instance = {"a": [1, 2], "b": 3}
+    prefix = '{\n  "value"' + colon
+    suffix = "\n}"
+    value_text = json.dumps(instance, separators=(comma, colon))
+    text = prefix + value_text + suffix
+    assert _is_grammar_accept_string(grammar, text)
+    other_comma = ", " if comma != ", " else ","
+    for index, char in enumerate(value_text):
+        if char == ",":
+            mutated = value_text[:index] + other_comma + value_text[index + len(comma) :]
+            assert not _is_grammar_accept_string(grammar, prefix + mutated + suffix)
+    assert not _is_grammar_accept_string(
+        grammar, prefix + json.dumps(instance, indent=2, separators=(comma, colon)) + suffix
+    )
+
+
+@pytest.mark.parametrize(
+    "separators, accepted, rejected",
+    [
+        ((",", ":"), '{"a":1,"b":[2,3]}', None),
+        ((",", ":"), '{\n"a" : 1 ,\t"b" : [2,\r\n3]\n}', None),
+        ((", ", ":"), '{"a":1, "b":[2, 3]}', '{"a":1,"b":[2,3]}'),
+        ((", ", ":"), '{"a" : 1 , "b":[2, \n3]}', '{"a":1 ,"b":[2, 3]}'),
+    ],
+)
+def test_basic_rules_separators_with_any_whitespace(separators, accepted, rejected):
+    grammar = xgr.Grammar.from_json_schema({}, any_whitespace=True, separators=separators)
+    assert _is_grammar_accept_string(grammar, accepted)
+    if rejected is not None:
+        assert not _is_grammar_accept_string(grammar, rejected)
+
+
+@pytest.mark.parametrize(
+    "value_schema, instance",
+    [({"type": "object"}, {"a": 1, "b": 2}), ({"type": "object"}, {"a": [1, 2]})],
+)
+def test_basic_rules_separators_in_qwen_xml(value_schema, instance):
+    schema = {
+        "type": "object",
+        "properties": {"value": value_schema},
+        "required": ["value"],
+        "additionalProperties": False,
+    }
+    grammar = xgr.Grammar.from_ebnf(
+        _json_schema_to_ebnf(
+            schema, any_whitespace=False, separators=(",", ":"), json_format="qwen_xml"
+        )
+    )
+    text = "<parameter=value>" + json.dumps(instance, separators=(",", ":")) + "</parameter>"
+    assert _is_grammar_accept_string(grammar, text)
+    spaced = "<parameter=value>" + json.dumps(instance, separators=(", ", ":")) + "</parameter>"
+    assert not _is_grammar_accept_string(grammar, spaced)
+
+
 schema__accepted_instances__rejected_instances__test_non_strict = [
     (
         {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "integer"}]},
@@ -163,6 +283,382 @@ def test_enum_const():
     instance = MainModel(foo="a", values=1, bars="a", str_values='a\n\r"', field=Field.FOO)
     check_schema_grammar_builds(schema, any_whitespace=False)
     check_schema_with_instance(schema, instance, any_whitespace=False)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        ({"type": "object", "enum": [{}, "MODIFIABLE"]}, ["{}"], ['"MODIFIABLE"']),
+        ({"type": "array", "enum": [[], {}, None]}, ["[]"], ["{}", "null"]),
+        ({"type": "string", "enum": ["x", 1, True, None]}, ['"x"'], ["1", "true", "null"]),
+        ({"type": "boolean", "enum": [True, False, 1]}, ["true", "false"], ["1"]),
+        ({"type": "null", "enum": [None, 0]}, ["null"], ["0"]),
+        ({"type": "integer", "enum": [True, 1, 1.5, 2.0]}, ["1", "2"], ["true", "1.5"]),
+        ({"type": "number", "enum": [False, 1, 1.5]}, ["1", "1.5"], ["false"]),
+        (
+            {"type": ["integer", "string"], "enum": [1, "x", 1.5, True, None]},
+            ["1", '"x"'],
+            ["1.5", "true", "null"],
+        ),
+        ({"enum": [True, 1.5, None, "x", {}]}, ["true", "1.5", "null", '"x"', "{}"], ["0"]),
+    ],
+)
+def test_enum_sibling_type(schema, accepted, rejected, strict_mode):
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+    for text in accepted:
+        assert _is_grammar_accept_string(grammar, text)
+    for text in rejected:
+        assert not _is_grammar_accept_string(grammar, text)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,text",
+    [
+        ({"type": "object", "const": {}}, "{}"),
+        ({"type": "integer", "const": 2.0}, "2"),
+        ({"type": "number", "const": 1}, "1"),
+        ({"type": "boolean", "const": True}, "true"),
+        ({"type": ["string", "null"], "const": None}, "null"),
+        ({"const": "x"}, '"x"'),
+    ],
+)
+def test_const_sibling_type(schema, text, strict_mode):
+    check_schema_with_instance(schema, text, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "string", "const": 7},
+        {"type": "integer", "const": True},
+        {"type": "number", "const": False},
+        {"type": "array", "const": {}},
+        {"type": "null", "const": 0},
+        {"type": ["string", "null"], "const": 3},
+        {"type": "object", "enum": ["x", 1]},
+        {"type": "integer", "enum": [True, 1.5]},
+        {"type": ["integer", "string"], "enum": [False, None, 1.5]},
+    ],
+)
+def test_literal_sibling_type_unsatisfiable(schema, strict_mode):
+    with pytest.raises(RuntimeError, match="satisf.*type"):
+        xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum"])
+@pytest.mark.parametrize("invalid_type", [42, None, [], ["integer", 42], "unknown"])
+def test_literal_sibling_type_invalid(keyword, invalid_type):
+    schema = {"type": invalid_type, keyword: 1 if keyword == "const" else [1]}
+    with pytest.raises(RuntimeError, match="type"):
+        xgr.Grammar.from_json_schema(schema)
+
+
+@pytest.mark.parametrize(
+    "keyword, literal_key, use_ref",
+    [
+        ("const", "default", False),
+        ("enum", "title", False),
+        ("const", "title", True),
+        ("enum", "default", True),
+    ],
+)
+def test_schema_cache_key_preserves_literal_data(keyword: str, literal_key: str, use_ref: bool):
+    # Even schema-looking objects inside a literal are data, not schemas.
+    left_value = [{literal_key: "left", "properties": {"default": {"description": "left"}}}]
+    right_value = [{literal_key: "right", "properties": {"default": {"description": "right"}}}]
+    definitions = {
+        name: {keyword: value if keyword == "const" else [value]}
+        for name, value in [("left", left_value), ("right", right_value)]
+    }
+    schema = {
+        "type": "object",
+        "properties": (
+            {name: {"$ref": f"#/$defs/{name}"} for name in definitions} if use_ref else definitions
+        ),
+        "required": ["left", "right"],
+        "additionalProperties": False,
+    }
+    if use_ref:
+        schema["$defs"] = definitions
+
+    check_schema_with_instance(
+        schema,
+        {"left": left_value, "right": right_value},
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+    check_schema_with_instance(
+        schema,
+        {"left": left_value, "right": left_value},
+        is_accepted=False,
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+
+
+@pytest.mark.parametrize("property_name", ["default", "title"])
+@pytest.mark.parametrize("difference", ["type", "presence"])
+def test_schema_cache_key_preserves_property_names(property_name: str, difference: str):
+    left_schema = {
+        "type": "object",
+        "properties": {property_name: {"type": "integer"}},
+        "additionalProperties": False,
+    }
+    right_schema = {
+        "type": "object",
+        "properties": {property_name: {"type": "string"}} if difference == "type" else {},
+        "additionalProperties": False,
+    }
+    schema = {
+        "type": "object",
+        "properties": {"left": left_schema, "right": right_schema},
+        "required": ["left", "right"],
+        "additionalProperties": False,
+    }
+    right_value = {property_name: "text"} if difference == "type" else {}
+    check_schema_with_instance(schema, {"left": {property_name: 1}, "right": right_value})
+    check_schema_with_instance(
+        schema, {"left": {property_name: 1}, "right": {property_name: 1}}, is_accepted=False
+    )
+
+
+def test_schema_cache_key_preserves_literal_member_order():
+    left_value = [{"first": 1, "second": 2}]
+    right_value = [{"second": 2, "first": 1}]
+    schema = {
+        "type": "object",
+        "properties": {"left": {"const": left_value}, "right": {"const": right_value}},
+        "required": ["left", "right"],
+        "additionalProperties": False,
+    }
+    # Literal grammars emit object members in their declared order.
+    check_schema_with_instance(
+        schema,
+        {"left": left_value, "right": right_value},
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+    check_schema_with_instance(
+        schema,
+        {"left": left_value, "right": left_value},
+        is_accepted=False,
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+
+
+def test_schema_cache_key_preserves_property_order():
+    left = {
+        "type": "object",
+        "properties": {"first": {"type": "integer"}, "second": {"type": "string"}},
+        "required": ["first", "second"],
+        "additionalProperties": False,
+    }
+    right = {**left, "properties": dict(reversed(list(left["properties"].items())))}
+    schema = {
+        "type": "object",
+        "properties": {"left": left, "right": right},
+        "required": ["left", "right"],
+        "additionalProperties": False,
+    }
+    check_schema_with_instance(
+        schema,
+        {"left": {"first": 1, "second": "text"}, "right": {"second": "text", "first": 1}},
+        any_whitespace=False,
+    )
+    check_schema_with_instance(
+        schema,
+        {"left": {"first": 1, "second": "text"}, "right": {"first": 1, "second": "text"}},
+        is_accepted=False,
+        any_whitespace=False,
+    )
+
+
+@pytest.mark.parametrize("items_key", ["items", "prefixItems"])
+def test_schema_cache_key_reuses_parent_with_nested_annotations(items_key: str):
+    item = {"type": "string", "description": "original"}
+    parent = {
+        "type": "object",
+        "properties": {
+            "values": {"type": "array", items_key: [item] if items_key == "prefixItems" else item}
+        },
+        "required": ["values"],
+        "additionalProperties": False,
+    }
+    candidate = copy.deepcopy(parent)
+    schema = {
+        "$defs": {"Parent": parent},
+        "type": "object",
+        "properties": {"seed": {"$ref": "#/$defs/Parent"}, "candidate": candidate},
+        "required": ["seed", "candidate"],
+        "additionalProperties": False,
+    }
+    # The ref seeds the parent rule cache. An equivalent inline schema must reuse
+    # that rule even when annotations differ several schema levels below it.
+    original_grammar = _json_schema_to_ebnf(schema, any_whitespace=False)
+    candidate_items = candidate["properties"]["values"][items_key]
+    candidate_item = candidate_items[0] if items_key == "prefixItems" else candidate_items
+    candidate_item["description"] = "changed"
+    assert _json_schema_to_ebnf(schema, any_whitespace=False) == original_grammar
+    check_schema_with_instance(schema, {"seed": {"values": ["a"]}, "candidate": {"values": ["b"]}})
+
+
+def test_schema_cache_key_reuses_parent_with_ignored_metadata():
+    parent = {"type": "integer", "x-meta": {"default": {"const": "a"}}}
+    candidate = copy.deepcopy(parent)
+    schema = {
+        "$defs": {"Parent": parent},
+        "type": "object",
+        "properties": {"seed": {"$ref": "#/$defs/Parent"}, "candidate": candidate},
+        "required": ["seed", "candidate"],
+        "additionalProperties": False,
+    }
+    original_grammar = _json_schema_to_ebnf(schema, any_whitespace=False)
+    candidate["x-meta"]["default"]["const"] = "b"
+    assert _json_schema_to_ebnf(schema, any_whitespace=False) == original_grammar
+    check_schema_with_instance(schema, {"seed": 1, "candidate": 2})
+    check_schema_with_instance(schema, {"seed": 1, "candidate": "b"}, is_accepted=False)
+
+    # Parent cache reuse must not replace the original reference target with "a".
+    schema["properties"]["target"] = {"$ref": "#/properties/candidate/x-meta/default"}
+    schema["required"].append("target")
+    check_schema_with_instance(schema, {"seed": 1, "candidate": 2, "target": "b"})
+    check_schema_with_instance(
+        schema, {"seed": 1, "candidate": 2, "target": "a"}, is_accepted=False
+    )
+
+
+@pytest.mark.parametrize("target_key", ["default", "x-custom"])
+def test_schema_cache_key_ref_target_outside_schema_keywords(target_key: str):
+    left_value = {"default": "left"}
+    right_value = {"default": "right"}
+    # Even targets omitted from cache keys must remain available in the original root.
+    schema = {
+        target_key: {"default": {"const": left_value}, "examples": {"const": right_value}},
+        "type": "object",
+        "properties": {
+            "left": {"$ref": f"#/{target_key}/default"},
+            "right": {"$ref": f"#/{target_key}/examples"},
+        },
+        "required": ["left", "right"],
+        "additionalProperties": False,
+    }
+    check_schema_with_instance(
+        schema,
+        {"left": left_value, "right": right_value},
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+    check_schema_with_instance(
+        schema,
+        {"left": left_value, "right": left_value},
+        is_accepted=False,
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+
+
+@pytest.mark.parametrize("invalid_key", ["1", "true", "[]"])
+def test_schema_cache_key_property_names_does_not_reuse_basic_any(invalid_key: str):
+    schema = {"type": "object", "propertyNames": {}, "additionalProperties": True}
+    check_schema_with_instance(schema, '{"name":2}', any_whitespace=False, separators=(",", ":"))
+    check_schema_with_instance(
+        schema,
+        "{" + invalid_key + ":2}",
+        is_accepted=False,
+        any_whitespace=False,
+        separators=(",", ":"),
+    )
+
+
+@pytest.mark.parametrize("value_first", [True, False])
+def test_schema_cache_key_distinguishes_implicit_property_name_type(value_first: bool):
+    constraint = {"pattern": "^a$"}
+    schema = {"type": "object", "propertyNames": constraint}
+    if value_first:
+        # Properties are parsed before propertyNames, without an implicit type.
+        schema.update(properties={"a": constraint}, additionalProperties={"type": "integer"})
+    else:
+        # additionalProperties is parsed after propertyNames, without an implicit type.
+        schema["additionalProperties"] = constraint
+    check_schema_with_instance(schema, {"a": 1})
+    check_schema_with_instance(schema, {"b": 1}, is_accepted=False)
+
+
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        {"const": "a"},
+        {"enum": ["a", "b"]},
+        {"$ref": "#/$defs/Base"},
+        {"anyOf": [{"const": "a"}, {"const": "b"}]},
+        {"oneOf": [{"const": "a"}, {"const": "b"}]},
+        {"allOf": [{"const": "a"}]},
+    ],
+)
+def test_schema_cache_key_reuses_rules_when_default_type_is_ignored(constraint: Dict[str, Any]):
+    schema = {
+        "type": "object",
+        "$defs": {"Base": {"const": "a"}, "Target": constraint},
+        "properties": {
+            "seed": {"$ref": "#/$defs/Target"},
+            "candidate": {
+                "type": "object",
+                "propertyNames": constraint,
+                "additionalProperties": True,
+            },
+        },
+        "required": ["seed", "candidate"],
+        "additionalProperties": False,
+    }
+    # The ref seeds a value rule that propertyNames can reuse: these branches
+    # take precedence over type parsing and do not use the implicit string type.
+    ebnf = _json_schema_to_ebnf(schema, any_whitespace=False)
+    rules = dict(line.split(" ::= ", 1) for line in ebnf.splitlines() if " ::= " in line)
+    assert "root_prop_1_name" not in rules
+    assert "defs_Target" in rules["root_prop_1_prop"]
+    check_schema_with_instance(schema, {"seed": "a", "candidate": {"a": 1}})
+    check_schema_with_instance(schema, {"seed": "a", "candidate": {"wrong": 1}}, is_accepted=False)
+
+
+def test_schema_cache_key_escapes_keys():
+    schema = {
+        "type": "object",
+        "properties": {
+            "left": {"type": "integer", 'a":0,"const': 1},
+            "right": {"type": "integer", "a": 0, "const": 1},
+        },
+        "required": ["left", "right"],
+        "additionalProperties": False,
+    }
+    check_schema_with_instance(schema, {"left": 0, "right": 1})
+    check_schema_with_instance(schema, {"left": 0, "right": 0}, is_accepted=False)
+
+
+@pytest.mark.parametrize(
+    "schema, accepted, rejected",
+    [
+        ({"const": 19.99}, "19.99", "19.989999999999998"),
+        ({"enum": [19.99, 0.1]}, "0.1", "0.10000000000000001"),
+        ({"const": {"price": 19.99}}, '{"price":19.99}', '{"price":19.989999999999998}'),
+        ({"const": 100000.0}, "100000", "1e+05"),
+        ({"const": 0.0001}, "0.0001", "1e-04"),
+    ],
+)
+def test_numeric_const_enum_literals(schema: Dict[str, Any], accepted: str, rejected: str):
+    check_schema_with_instance(schema, accepted, any_whitespace=False)
+    check_schema_with_instance(schema, rejected, is_accepted=False, any_whitespace=False)
+
+
+@pytest.mark.parametrize("style", ["qwen_xml", "minimax_m3_xml"])
+def test_numeric_const_literals_in_xml_styles(style: str):
+    schema = {"type": "object", "const": {"price": 19.99}}
+    tag = StructuralTag(format=JSONSchemaFormat(json_schema=schema, style=style))
+    grammar = str(xgr.Grammar.from_structural_tag(tag))
+    assert "19.99" in grammar and "19.989999999999998" not in grammar
 
 
 def test_empty_enum_rejected():
@@ -601,6 +1097,169 @@ def test_reference_schema():
     )
 
 
+@pytest.mark.parametrize("any_order", [False, True])
+@pytest.mark.parametrize(
+    ("branch", "field", "marker"), [(0, "title", "first"), (1, "kind", "selected")]
+)
+def test_reference_through_array_index(any_order, branch, field, marker):
+    schema = {
+        "type": "object",
+        "properties": {
+            "operations": {
+                "type": "array",
+                "items": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {"title": {"type": "string", "enum": ["first"]}},
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"kind": {"type": "string", "enum": ["selected"]}},
+                        },
+                    ]
+                },
+            },
+            "marker": {"$ref": f"#/properties/operations/items/anyOf/{branch}/properties/{field}"},
+        },
+        "required": ["operations", "marker"],
+    }
+
+    grammar = xgr.Grammar.from_json_schema(
+        json.dumps(schema), any_order=any_order, any_whitespace=False
+    )
+    assert _is_grammar_accept_string(
+        grammar, json.dumps({"operations": [{"title": "first"}], "marker": marker})
+    )
+    assert not _is_grammar_accept_string(
+        grammar, json.dumps({"operations": [{"title": "first"}], "marker": "other"})
+    )
+
+
+@pytest.mark.parametrize("index", ["2", "-1", "+1", "01", "1x", "999999999999999999999", ""])
+def test_reference_through_array_rejects_invalid_index(index):
+    schema = {
+        "type": "object",
+        "properties": {
+            "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "marker": {"$ref": f"#/properties/choice/anyOf/{index}"},
+        },
+    }
+
+    with pytest.raises(RuntimeError, match="Cannot find array index"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
+def test_reference_empty_pointer_token_is_object_key():
+    # RFC 6901: "#/$defs/" has an empty final token and refers to the key "" under $defs.
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/"}},
+        "required": ["value"],
+        "$defs": {"": {"type": "string", "enum": ["selected"]}},
+    }
+
+    check_schema_with_instance(schema, {"value": "selected"}, any_whitespace=False)
+    check_schema_with_instance(schema, {"value": "other"}, is_accepted=False, any_whitespace=False)
+
+
+@pytest.mark.parametrize("ref", ["#/$defs/", "#/$defs//a", "#/$defs/a/"])
+def test_reference_empty_pointer_token_is_not_skipped(ref):
+    # An empty token must be looked up as the key "", not dropped so that the pointer
+    # silently resolves to the parent node.
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": ref}},
+        "$defs": {"a": {"type": "string", "enum": ["selected"]}},
+    }
+
+    with pytest.raises(RuntimeError, match="Cannot find field"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
+def test_reference_numeric_object_key_is_not_array_index():
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": "#/$defs/01"}},
+        "required": ["value"],
+        "$defs": {"01": {"type": "string", "enum": ["selected"]}},
+    }
+
+    check_schema_with_instance(schema, {"value": "selected"}, any_whitespace=False)
+    check_schema_with_instance(schema, {"value": "other"}, is_accepted=False, any_whitespace=False)
+
+
+@pytest.mark.parametrize(
+    ("key", "ref"),
+    [
+        ("a/b", "#/$defs/a~1b"),
+        ("a~b", "#/$defs/a~0b"),
+        ("~1", "#/$defs/~01"),
+        ("a b", "#/$defs/a%20b"),
+        ("a/b", "#/$defs/a%7E1b"),
+    ],
+)
+def test_reference_decodes_json_pointer_escapes(key, ref):
+    schema = {
+        "type": "object",
+        "properties": {"value": {"$ref": ref}},
+        "required": ["value"],
+        "$defs": {key: {"type": "string", "enum": ["selected"]}},
+    }
+
+    check_schema_with_instance(schema, {"value": "selected"}, any_whitespace=False)
+    check_schema_with_instance(schema, {"value": "other"}, is_accepted=False, any_whitespace=False)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$ref": "#"},
+        {"$defs": {"a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"},
+        {"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"},
+        {"anyOf": [{"$ref": "#/anyOf/0"}]},
+        {"type": "object", "properties": {"v": {"$ref": "#/properties/v"}}},
+    ],
+)
+def test_reference_circular_chain_raises(schema):
+    with pytest.raises(RuntimeError, match=r"Circular \$ref chain"):
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+
+
+def test_reference_long_alias_chain_converts_quickly():
+    """A long chain of pure $ref aliases converts in linear time.
+
+    The cycle check used to walk the rest of the chain again at every hop, so
+    this chain took minutes. The converter recurses once per hop, so it runs on
+    a thread with a stack the chain fits in.
+    """
+    hops = 5000
+    defs = {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(hops)}
+    defs[f"d{hops}"] = {"type": "string"}
+    schema = {
+        "type": "object",
+        "properties": {"s": {"$ref": "#/$defs/d0"}},
+        "required": ["s"],
+        "$defs": defs,
+    }
+    result = {}
+
+    def convert():
+        start = time.monotonic()
+        result["grammar"] = xgr.Grammar.from_json_schema(json.dumps(schema))
+        result["seconds"] = time.monotonic() - start
+
+    previous_stack_size = threading.stack_size(64 * 1024 * 1024)
+    try:
+        thread = threading.Thread(target=convert)
+        thread.start()
+    finally:
+        threading.stack_size(previous_stack_size)
+    thread.join()
+    assert "grammar" in result
+    assert result["seconds"] < 10
+
+
 def test_union():
     class Cat(BaseModel):
         name: str
@@ -817,6 +1476,31 @@ def test_restricted_string():
         is_accepted=False,
         any_whitespace=False,
     )
+
+
+# \s in a JSON Schema pattern follows the ECMAScript dialect, so it matches every WhiteSpace and
+# LineTerminator code point, not only ASCII whitespace.
+@pytest.mark.parametrize(
+    "char, is_accepted",
+    [
+        (" ", True),
+        ("\u00a0", True),  # no-break space
+        ("\u2003", True),  # em space
+        ("\u2028", True),  # line separator
+        ("\u3000", True),  # ideographic space
+        ("\ufeff", True),  # zero width no-break space
+        ("\u200b", False),  # zero width space is not WhiteSpace
+        ("x", False),
+    ],
+)
+def test_pattern_whitespace_class(char: str, is_accepted: bool):
+    schema = {
+        "type": "object",
+        "properties": {"v": {"type": "string", "pattern": r"^a\sb$"}},
+        "required": ["v"],
+    }
+    instance = json.dumps({"v": f"a{char}b"}, ensure_ascii=False)
+    check_schema_with_instance(schema, instance, is_accepted=is_accepted, any_whitespace=False)
 
 
 def test_complex_restrictions():
@@ -1602,6 +2286,100 @@ def test_object_error_handle():
     )
 
 
+def test_closed_object_required_not_in_properties():
+    """Regression test for #1029: a closed object whose required key is not a declared
+    property is unsatisfiable. Do not raise when the object is only closed by strict_mode
+    (no additionalProperties keyword), or when patternProperties might match the key.
+    """
+
+    def compile_from_schema(schema, strict_mode=True):
+        xgr.Grammar.from_json_schema(
+            json.dumps(schema),
+            any_whitespace=True,
+            indent=None,
+            separators=None,
+            strict_mode=strict_mode,
+        )
+
+    issue_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "boolean"}},
+        "required": ["missing"],
+        "additionalProperties": False,
+    }
+    with pytest.raises(Exception) as e:
+        compile_from_schema(issue_schema, strict_mode=False)
+    assert (
+        "required property 'missing' is not in properties, but additional properties aren't allowed"
+        in str(e.value)
+    )
+
+    unevaluated_schema = {
+        "type": "object",
+        "properties": {"a": {"type": "boolean"}},
+        "required": ["missing"],
+        "unevaluatedProperties": False,
+    }
+    with pytest.raises(Exception) as e:
+        compile_from_schema(unevaluated_schema, strict_mode=False)
+    assert (
+        "required property 'missing' is not in properties, but additional properties aren't allowed"
+        in str(e.value)
+    )
+
+    # First missing key in the schema's required array order, not hash order.
+    with pytest.raises(Exception) as e:
+        compile_from_schema(
+            {
+                "type": "object",
+                "properties": {"a": {"type": "boolean"}},
+                "required": ["z_missing", "a_missing"],
+                "additionalProperties": False,
+            },
+            strict_mode=False,
+        )
+    assert (
+        "required property 'z_missing' is not in properties, but additional properties aren't allowed"
+        in str(e.value)
+    )
+
+    # strict_mode=True closes the object by default, but without an explicit
+    # additionalProperties/unevaluatedProperties keyword this must still compile.
+    compile_from_schema(
+        {"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["missing"]},
+        strict_mode=True,
+    )
+
+    # patternProperties might match the required key; do not reject.
+    compile_from_schema(
+        {
+            "type": "object",
+            "properties": {"a": {"type": "boolean"}},
+            "required": ["missing"],
+            "patternProperties": {"^missing$": {"type": "boolean"}},
+            "additionalProperties": False,
+        },
+        strict_mode=False,
+    )
+
+    # Satisfiable: the required key is a declared property.
+    satisfiable = {
+        "type": "object",
+        "properties": {"a": {"type": "boolean"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+    check_schema_with_instance(
+        satisfiable, {"a": False}, is_accepted=True, any_whitespace=False, strict_mode=False
+    )
+    check_schema_with_instance(
+        satisfiable, {}, is_accepted=False, any_whitespace=False, strict_mode=False
+    )
+    check_schema_with_instance(
+        satisfiable, {"b": False}, is_accepted=False, any_whitespace=False, strict_mode=False
+    )
+
+
 def test_additional_properties_type_enforcement():
     """Regression test for #208: additionalProperties: true must still
     enforce declared types for defined (non-required) properties."""
@@ -2128,6 +2906,8 @@ instance__accepted__test_json_pointer_format = [
     (r"abc", False),
     (r"/~", False),
     (r"/~2", False),
+    (r"/\u007E", False),
+    (r"/\uD800", False),
 ]
 
 
@@ -2161,6 +2941,53 @@ def test_relative_json_pointer_format(instance: str, accepted: bool):
     check_schema_grammar_builds(schema)
 
     check_schema_with_instance(schema, '"' + instance + '"', is_accepted=accepted)
+
+
+@pytest.mark.parametrize(
+    "format_name, instance",
+    [
+        ("email", r'"\"\a\"@b"'),
+        ("email", r'"\"\u\"@b"'),
+        ("json-pointer", '"/\x01"'),
+        ("json-pointer", '"/"a"'),
+        ("json-pointer", r'"/\"'),
+        ("relative-json-pointer", '"0/\x01"'),
+    ],
+)
+def test_formats_reject_invalid_json_strings(format_name: str, instance: str):
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(instance)
+    grammar = xgr.Grammar.from_json_schema({"type": "string", "format": format_name})
+    assert not _is_grammar_accept_string(grammar, instance)
+
+
+@pytest.mark.parametrize(
+    "format_name, value",
+    [
+        ("json-pointer", '/"'),
+        ("json-pointer", "/\\"),
+        ("relative-json-pointer", '0/"'),
+        ("relative-json-pointer", "0/\\"),
+    ],
+)
+def test_pointer_formats_accept_json_escapes(format_name: str, value: str):
+    grammar = xgr.Grammar.from_json_schema({"type": "string", "format": format_name})
+    assert _is_grammar_accept_string(grammar, json.dumps(value))
+
+
+@pytest.mark.parametrize(
+    "format_name, instance",
+    [
+        ("json-pointer", r'"/\u0001"'),
+        ("json-pointer", r'"/\/"'),
+        ("json-pointer", r'"/\n"'),
+        ("relative-json-pointer", r'"0/\u0001"'),
+    ],
+)
+def test_pointer_formats_accept_other_json_escapes(format_name: str, instance: str):
+    json.loads(instance)
+    grammar = xgr.Grammar.from_json_schema({"type": "string", "format": format_name})
+    assert _is_grammar_accept_string(grammar, instance)
 
 
 def test_min_max_length():
@@ -2247,6 +3074,59 @@ def test_string_pattern_with_length_still_ignores_the_bound(capfd):
     capfd.readouterr()
     assert str(grammar) == str(xgr.Grammar.from_json_schema(json.dumps(unbounded)))
     assert _is_grammar_accept_string(grammar, '"abcd"')
+
+
+# --- unrecognized string formats (issue #967) -----------------------------------------------------
+#
+# Only the built-in formats compile to a regex. Any other format is an annotation the converter
+# cannot enforce, so the string is generated as if the keyword were absent; the converter warns so
+# that is observable instead of silent.
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "string", "format": "non_existing_format"},
+        # A format real schema generators emit that is not built in (pydantic's SecretStr).
+        {"type": "string", "format": "password"},
+        # A pattern still constrains the string; only the format is dropped.
+        {"type": "string", "format": "non_existing_format", "pattern": "^[a-z]+$"},
+        {"type": "string", "format": "non_existing_format", "maxLength": 5},
+    ],
+)
+def test_string_unknown_format_warns(capfd, schema):
+    output = _compile_and_capture(capfd, schema)
+    assert f'format "{schema["format"]}" is not supported' in output, output
+
+
+@pytest.mark.parametrize("fmt", ["email", "date", "date-time", "uuid", "uri"])
+def test_string_builtin_format_does_not_warn(capfd, fmt):
+    output = _compile_and_capture(capfd, {"type": "string", "format": fmt})
+    assert "is not supported" not in output, output
+
+
+def test_string_unknown_format_warns_for_xml_tool_calls(capfd):
+    schema = {
+        "type": "object",
+        "properties": {"k": {"type": "string", "format": "non_existing_format"}},
+        "required": ["k"],
+    }
+    output = _compile_and_capture(capfd, schema, json_format="qwen_xml")
+    assert 'format "non_existing_format" is not supported' in output, output
+
+
+def test_string_unknown_format_still_ignores_the_format(capfd):
+    # The warning does not change the grammar: an unknown format accepts what a plain string does,
+    # so the day such a format is enforced this test fails and is updated deliberately.
+    annotated = {"type": "string", "format": "non_existing_format"}
+    grammar = xgr.Grammar.from_json_schema(json.dumps(annotated))
+    plain = xgr.Grammar.from_json_schema(json.dumps({"type": "string"}))
+    capfd.readouterr()
+    for instance in ['"hello"', '""', '"a \\"quoted\\" word"', '"\\u00e9"', "1", "null"]:
+        assert _is_grammar_accept_string(grammar, instance) == _is_grammar_accept_string(
+            plain, instance
+        ), instance
+    assert _is_grammar_accept_string(grammar, '"hello"')
 
 
 def test_type_array():
@@ -2864,7 +3744,7 @@ def test_control_char_in_property_key():
 
 def test_utf8_object_array_in_enum():
     schema = {
-        "type": "object",
+        "type": ["object", "array"],
         "enum": [
             {"key": "こんにちは"},
             {"key": "😊"},
@@ -3044,10 +3924,14 @@ def test_any_order_ebnf():
         "additionalProperties": False,
     }
     ebnf = _json_schema_to_ebnf(schema, any_whitespace=False, any_order=True)
-    # One "item" alternation repeated [n=#required=2, m=unbounded] times.
-    assert "root_item ::=" in ebnf
+    # One rule per required key, and for each set of required keys still missing a rule for the
+    # next entry and a rule for the separator before it; the optional key is the "item" that may
+    # come anywhere.
     assert "root ::= " in ebnf
-    assert "{1, -1}" in ebnf
+    assert "root_item ::=" in ebnf
+    assert "root_required_0 ::=" in ebnf and "root_required_1 ::=" in ebnf
+    assert all(f"root_missing_{mask} ::=" in ebnf for mask in (1, 2, 3))
+    assert all(f"root_next_{mask} ::=" in ebnf for mask in (1, 2, 3))
 
 
 @pytest.mark.parametrize(
@@ -3055,16 +3939,15 @@ def test_any_order_ebnf():
     [
         ('{"a": 1, "b": "x"}', True),  # declared order
         ('{"b": "x", "a": 1}', True),  # reordered required
-        (
-            '{"a": 1, "a": 2}',
-            True,
-        ),  # duplicate required, b missing -> only the count (2) is enforced
+        ('{"a": 1, "a": 2}', False),  # a required key twice, and b missing
+        ('{"a": 1, "b": "x", "a": 2}', False),  # a required key twice
+        ('{"a": 1, "c": true}', False),  # an optional key does not stand in for a required one
         ('{"a": 1, "b": "x", "c": true}', True),  # with optional
         ('{"b": "x", "a": 1, "c": true}', True),  # reordered required + optional
         ('{"c": true, "a": 1, "b": "x"}', True),  # optional fully interleaved before required
         ('{"a": 1, "c": true, "b": "x"}', True),  # optional between the two required entries
         ('{"a": 1}', False),  # only one required entry
-        ('{"a": 1, "b": "x", "c": true, "c": false}', True),  # other entries are not count-limited
+        ('{"a": 1, "b": "x", "c": true, "c": false}', True),  # an optional key may repeat
         ('{"a": 1, "b": "x", "d": 5}', False),  # additionalProperties false
         ("{}", False),  # required present -> not empty
     ],
@@ -3091,6 +3974,7 @@ def test_any_order_additional_properties_unbounded():
     _accept_any_order(
         schema, '{"a": 1, "z": 5, "y": "q", "w": true}', True
     )  # extra keys, unbounded
+    _accept_any_order(schema, '{"z": 5, "y": "q"}', False)  # no extra key stands in for a
 
 
 def test_any_order_pattern_properties_unbounded():
@@ -3124,6 +4008,8 @@ def test_any_order_applies_to_nested_objects():
     _accept_any_order(schema, '{"nested": {"x": 1, "y": 2}, "outer_a": 5}', True)
     _accept_any_order(schema, '{"outer_a": 5, "nested": {"y": 2, "x": 1}}', True)
     _accept_any_order(schema, '{"nested": {"y": 2, "x": 1}, "outer_a": 5}', True)
+    # Required keys are tracked in the nested object too.
+    _accept_any_order(schema, '{"nested": {"x": 1, "x": 2}, "outer_a": 5}', False)
 
 
 def test_any_order_no_required_fields():
@@ -3153,6 +4039,8 @@ def test_any_order_min_max_properties():
     _accept_any_order(schema, '{"a": 1, "b": "x", "c": true}', True)  # 3 props
     _accept_any_order(schema, '{"a": 1, "c": true, "b": "x"}', True)  # 3 props, optional reordered
     _accept_any_order(schema, '{"a": 1}', False)  # 1 prop < minProperties=2
+    # With a bound on the number of entries only the count is held, not the required key.
+    _accept_any_order(schema, '{"b": "x", "c": true}', True)
 
 
 def test_any_order_max_properties_equals_required_count():
@@ -3183,6 +4071,8 @@ def test_any_order_min_properties_with_additional():
     _accept_any_order(schema, '{"a": 1, "b": "x"}', False)  # 2 props < min=3
     _accept_any_order(schema, '{"a": 1, "b": "x", "z": 5}', True)  # 3 props (extra key)
     _accept_any_order(schema, '{"a": 1, "z": 5, "y": 6, "w": 7}', True)  # 4 props, unbounded above
+    # minProperties above the number of required keys: only the count is held, not the key a.
+    _accept_any_order(schema, '{"b": "x", "z": 5, "y": 6}', True)
 
 
 def test_any_order_backward_compatible():
@@ -3196,9 +4086,9 @@ def test_any_order_backward_compatible():
     default = _json_schema_to_ebnf(schema, any_whitespace=False)
     explicit_false = _json_schema_to_ebnf(schema, any_whitespace=False, any_order=False)
     assert default == explicit_false
-    # The any_order-only "item" alternation rule must not appear in the fixed-order grammar.
-    assert "root_item" not in default
-    assert "root_item" in _json_schema_to_ebnf(schema, any_whitespace=False, any_order=True)
+    # The any_order-only rules must not appear in the fixed-order grammar.
+    assert "root_missing_" not in default
+    assert "root_missing_" in _json_schema_to_ebnf(schema, any_whitespace=False, any_order=True)
 
 
 def test_any_order_qwen_xml():
@@ -3211,9 +4101,9 @@ def test_any_order_qwen_xml():
     ordered = _json_schema_to_ebnf(json.dumps(schema), json_format="qwen_xml", any_order=False)
     any_order = _json_schema_to_ebnf(json.dumps(schema), json_format="qwen_xml", any_order=True)
 
-    # Ordered keeps declared order; any_order emits one repeated item alternation.
-    assert "root_item ::=" not in ordered
-    assert "root_item ::=" in any_order
+    # Ordered keeps declared order; any_order follows the required keys still missing.
+    assert "root_missing_" not in ordered
+    assert "root_missing_3 ::=" in any_order
     assert _is_grammar_accept_string(
         ordered, "<parameter=a>1</parameter><parameter=b>x</parameter>"
     )
@@ -3223,6 +4113,52 @@ def test_any_order_qwen_xml():
     assert _is_grammar_accept_string(
         any_order, "<parameter=b>x</parameter><parameter=a>1</parameter>"
     )
+    assert not _is_grammar_accept_string(
+        any_order, "<parameter=a>1</parameter><parameter=a>2</parameter>"
+    )
+
+
+def _all_required(count: int) -> dict:
+    keys = [f"k{index}" for index in range(count)]
+    return {
+        "type": "object",
+        "properties": {key: {"type": "integer"} for key in keys},
+        "required": keys,
+        "additionalProperties": False,
+    }
+
+
+def test_any_order_tracks_up_to_eight_required_keys():
+    def instance(keys):
+        return "{" + ", ".join(f'"{key}": 1' for key in keys) + "}"
+
+    tracked = _all_required(8)
+    keys = tracked["required"]
+    _accept_any_order(tracked, instance(reversed(keys)), True)
+    _accept_any_order(tracked, instance(keys[:-1]), False)  # one required key missing
+    _accept_any_order(tracked, instance(keys[:-1] + keys[:1]), False)  # a repeat in its place
+
+    # Above eight required keys only their number is held.
+    counted = _all_required(9)
+    keys = counted["required"]
+    _accept_any_order(counted, instance(reversed(keys)), True)
+    _accept_any_order(counted, instance(keys[:-1]), False)
+    _accept_any_order(counted, instance(keys[:-1] + keys[:1]), True)
+    assert "root_missing_" not in _json_schema_to_ebnf(
+        counted, any_whitespace=False, any_order=True
+    )
+
+
+def test_any_order_counts_a_required_key_that_is_not_declared():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a", "z"],
+        "additionalProperties": True,
+    }
+    _accept_any_order(schema, '{"z": 1, "a": 2}', True)
+    _accept_any_order(schema, '{"a": 2}', False)
+    _accept_any_order(schema, '{"q": 1, "a": 2}', True)  # two entries: z is not tracked
 
 
 @pytest.mark.parametrize("cache_enabled", [True, False])
@@ -3241,9 +4177,9 @@ def test_compile_json_schema_any_order(cache_enabled: bool):
     any_order = str(
         compiler.compile_json_schema(schema, any_whitespace=False, any_order=True).grammar
     )
-    # any_order=True relaxes ordering via the flat "item" alternation; the default does not.
-    assert "root_item" not in ordered
-    assert "root_item" in any_order
+    # any_order=True relaxes ordering through its own rules; the default has none of them.
+    assert "root_missing_" not in ordered
+    assert "root_missing_" in any_order
     assert ordered != any_order
 
 

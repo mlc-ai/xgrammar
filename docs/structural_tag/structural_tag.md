@@ -152,8 +152,9 @@ Matches content that conforms to a JSON Schema.
 | Field | Type | Default |
 | --- | --- | --- |
 | `json_schema` | `object` | (required) |
-| `style` | `"json"` \| `"qwen_xml"` \| `"minimax_xml"` \| `"minimax_m3_xml"` \| `"deepseek_xml"` \| `"deepseek_v4_1_xml"` \| `"glm_xml"` \| `"cohere_xml"` \| `"kimi_k3_xml"` | `"json"` |
+| `style` | `"json"` \| `"qwen_xml"` \| `"minimax_xml"` \| `"minimax_m3_xml"` \| `"deepseek_xml"` \| `"deepseek_v4_1_xml"` \| `"glm_xml"` \| `"cohere_xml"` \| `"kimi_k3_xml"` \| `"gemma"` \| `"muse_xml"` | `"json"` |
 | `any_order` | `bool` | `false` |
+| `excludes` | `string[]` | `[]` |
 
 - **Use it when**: the structured part is naturally expressed as schema-constrained data
 
@@ -168,9 +169,27 @@ Matches content that conforms to a JSON Schema.
 - `"glm_xml"`: GLM-style XML parameter format, such as `<arg_key>name</arg_key><arg_value>value</arg_value>`
 - `"cohere_xml"`: Cohere-style XML values, such as `<cofl:value name="name" type="raw">value</cofl:value>`
 - `"kimi_k3_xml"`: Kimi-K3 argument format, such as `<|open|>argument key="name" type="string"<|sep|>value<|close|>argument<|sep|>`. The `type` attribute is fixed to the type each declared property is rendered with (`integer` and `number` schemas both render as `number`); keys with no declared schema accept any type name.
+- `"gemma"`: Gemma 4 tool-call arguments, such as `{days:3,location:<|"|>Paris<|"|>}`. Object keys are unquoted and strings are delimited by the `<|"|>` token with no escape sequences, at every nesting level. Declared keys are sorted case-insensitively at every nesting level, because the Gemma 4 chat template renders arguments with `dictsort`; keys allowed by `additionalProperties` or `patternProperties` follow them unless `any_order` is set. String `pattern` and `format` constraints and `patternProperties` / `propertyNames` key patterns are intersected with "does not contain `<|"|>`" where the regex engine supports the pattern; length constraints are dropped as under `excludes` below. A `patternProperties` key pattern whose language contains `:` cannot round-trip because keys are unquoted.
+- `"muse_xml"`: Muse ATEM parameters, such as `<atem:parameter name="name">value</atem:parameter>`. String values are raw text; other values are JSON. Parameter names are escaped as the Muse chat template's `esc_attr` does: `<|` becomes `< |`, line breaks become spaces, then `&`, `"`, `'`, `<` and `>` become XML entities.
 
 `any_order` relaxes object property ordering (see [below](#property-ordering-with-any-order)). It
 works with every `style`.
+
+`excludes` forbids non-empty substrings in the string values that have no `pattern` or `format`,
+and in property names, nested JSON strings included. Matching uses the emitted text, so excluding
+`ab` still allows `"\u0061b"`, and stops at the string: quotes, punctuation and XML parameter
+wrappers are never part of a match, so for Kimi-K3 `excludes=["<|open|>", "<|close|>", "<|sep|>"]`
+still allows the `<|close|>argument<|sep|>` terminator. The list combines with the string keywords
+as follows:
+
+- `pattern` or `format`: the string is matched by that constraint alone; the exclusions do not
+  apply to it. Keys constrained by `patternProperties` or `propertyNames` are treated the same.
+  (`"gemma"` intersects the exclusions into these constraints instead, see above.)
+- `minLength` / `maxLength`: the bounds are dropped with a warning; the exclusions apply.
+- `const` / `enum`: alternatives containing an excluded substring are removed.
+
+XML styles reject exclusions that start or end with whitespace, and `cohere_xml`/`minimax_m3_xml`
+reject non-empty lists.
 
 ```json
 {
@@ -204,7 +223,7 @@ Use a non-JSON style only when the surrounding model format expects it:
 
 ##### Property ordering with `any_order`
 
-By default (`"any_order": false`) properties must appear in their declared order and are fully validated (no duplicate keys, all required keys present). With `"any_order": true`, any property (**required**, **optional**, or **additional** / **pattern**) may appear in any position. Each entry must still be a valid property — a permitted key with a value matching that key's schema (so `additionalProperties: false` still rejects undeclared keys) — but the grammar no longer tracks *which* keys appear: required keys need not all be present, and duplicates are allowed. The only remaining bound is on the **total number of entries**, which must be between `max(minProperties, number of required properties)` and `maxProperties`. For example, with `required: ["a", "b"]` and `additionalProperties: false`, any object holding at least two valid `a`/`b` entries is accepted, even `{"a": .., "a": ..}` (`a` duplicated and `b` absent). It applies to every object, including nested ones.
+By default (`"any_order": false`) properties must appear in their declared order and are fully validated (no duplicate keys, all required keys present). With `"any_order": true`, any property (**required**, **optional**, or **additional** / **pattern**) may appear in any position. Each entry must still be a valid property — a permitted key with a value matching that key's schema (so `additionalProperties: false` still rejects undeclared keys). When the object has at most 8 required keys and no `maxProperties`, each required key must appear **exactly once**, while optional and additional keys may repeat: with `required: ["a", "b"]`, `{"b": .., "a": ..}` is accepted and `{"a": .., "a": ..}` is not. In the other cases — more than 8 required keys, `maxProperties`, a `minProperties` above the number of required keys, or a required key that is missing from `properties` — the grammar does not track *which* keys appear: only the **total number of entries** is bounded, between `max(minProperties, number of required properties)` and `maxProperties`, so a required key may be missing and any key may repeat. It applies to every object, including nested ones.
 
 ```json
 {
@@ -224,11 +243,12 @@ The same flag is the `any_order` argument of
 
 #### `grammar`
 
-Matches text with an EBNF grammar.
+Matches text with an EBNF or Lark grammar.
 
 | Field | Type | Default |
 | --- | --- | --- |
 | `grammar` | `string` | (required) |
+| `syntax` | `"ebnf"` \| `"lark"` | `"ebnf"` |
 
 - **Use it when**: JSON Schema is too restrictive or the structure is better described directly as a grammar
 
@@ -236,6 +256,19 @@ Matches text with an EBNF grammar.
 {
     "type": "grammar",
     "grammar": "root ::= (\"yes\" | \"no\")"
+}
+```
+
+With `"syntax": "lark"`, the grammar is written in the [Lark dialect](../defining_structures/lark_grammar)
+of [`Grammar.from_lark`](xgrammar.Grammar.from_lark) and must define a `start` rule. Named special
+tokens are resolved with the tokenizer info the structural tag is compiled with; `@name` references
+to named grammars are not available.
+
+```json
+{
+    "type": "grammar",
+    "grammar": "start: \"yes\" | \"no\"",
+    "syntax": "lark"
 }
 ```
 

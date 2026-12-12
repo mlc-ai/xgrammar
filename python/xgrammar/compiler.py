@@ -111,6 +111,7 @@ class GrammarCompiler(XGRObject):
         max_threads: int = 8,
         cache_enabled: bool = True,
         cache_limit_bytes: int = -1,
+        enable_dynamic_compilation: bool = False,
     ):
         """Construct the compiler.
 
@@ -128,6 +129,14 @@ class GrammarCompiler(XGRObject):
         cache_limit_bytes : int, default: -1
             The maximum memory usage for the cache in the specified unit.
             Note that the actual memory usage may slightly exceed this value.
+
+        enable_dynamic_compilation : bool, default: False
+            Whether to generate reusable token mask cache entries when they are first needed.
+            When False, all entries are generated while compiling the grammar.
+            This reduces upfront work but moves mask construction to first use during decoding.
+            With a finite cache_limit_bytes, growing compiled grammars are not retained in the
+            compiler cache; the bounded rule-level cache remains available. Serializing a dynamic
+            compiled grammar materializes all masks before writing the existing eager format.
         """
         if not isinstance(tokenizer_info, TokenizerInfo):
             raise ValueError(
@@ -137,7 +146,11 @@ class GrammarCompiler(XGRObject):
 
         self._init_handle(
             _core.GrammarCompiler(
-                tokenizer_info._handle, max_threads, cache_enabled, cache_limit_bytes
+                tokenizer_info._handle,
+                max_threads,
+                cache_enabled,
+                cache_limit_bytes,
+                enable_dynamic_compilation,
             )
         )
 
@@ -160,13 +173,19 @@ class GrammarCompiler(XGRObject):
         schema : Union[str, Type[BaseModel], Dict[str, Any]]
             The schema string or Pydantic model or JSON schema dict.
 
+        any_whitespace : bool, default: True
+            Whether to use any whitespace. If True, the generated grammar will ignore the
+            indent parameter, and allow any whitespace. See
+            :meth:`xgrammar.Grammar.from_json_schema` for details and generation quality warnings.
+
         indent : Optional[int], default: None
             The number of spaces for indentation. If None, the output will be in one line.
 
         separators : Optional[Tuple[str, str]], default: None
             Two separators used in the schema: comma and colon. Examples: (",", ":"), (", ", ": ").
-            If None, the default separators will be used: (",", ": ") when the indent is not None,
-            and (", ", ": ") otherwise.
+            If None, the default separators will be used: (",", ":") when any_whitespace is True,
+            (",", ": ") when the indent is not None, and (", ", ": ") otherwise. With indent, values
+            with an unconstrained schema (e.g. {}) still stay on one line with (", ", ": ").
 
         strict_mode : bool, default: True
             Whether to use strict mode. In strict mode, the generated grammar will not allow
@@ -187,11 +206,14 @@ class GrammarCompiler(XGRObject):
 
             - False: properties follow the schema's declared order, fully validated (required
               keys present, no duplicates).
-            - True: properties may appear in any order; only key validity and each key's value
-              schema are enforced. Key presence and uniqueness are not checked, so required keys
-              may be missing and keys may repeat. The entry count is bounded to
-              ``[max(minProperties, n_required), maxProperties]`` (unbounded when maxProperties
-              is unset).
+            - True: properties may appear in any order. Every entry must be a permitted key with a
+              value matching that key's schema. When the object has at most 8 required keys and no
+              ``maxProperties``, each required key must appear exactly once, while optional and
+              additional keys may repeat. In the other cases (more than 8 required keys,
+              ``maxProperties``, a ``minProperties`` above the number of required keys, or a
+              required key that is missing from ``properties``) only the number of entries is
+              bounded, to ``[max(minProperties, n_required), maxProperties]``: a required key may
+              then be missing and any key may repeat.
 
             Applies to every object, nested included.
 

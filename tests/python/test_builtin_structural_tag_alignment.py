@@ -75,7 +75,6 @@ PARALLEL_TOOL_SCENARIOS = [(2, "auto", 2), (2, "required", 2)]
 # (stag_key, model_id, reasoning, template_kwargs)
 # Excluded:
 #   - Llama-4: pythonic tool call format, needs separate structural tag
-#   - gemma_4: tool calls use <|"|> quoting, not JSON
 #   - deepseek_r1 thinking=True: template drops <think> in history rendering,
 #     prompt diff extraction doesn't work
 #   - Kimi-K2-Thinking thinking=False: model always outputs <think></think>,
@@ -124,11 +123,36 @@ MODEL_CONFIGS = [
         False,
         {"skip_think": True, "enable_thinking": False},
     ),
+    ("gemma_4", "google/gemma-4-E2B-it", True, {"enable_thinking": True}),
+    ("gemma_4", "google/gemma-4-E2B-it", False, {"enable_thinking": False}),
+    ("gemma_4", "google/gemma-4-31B-it", True, {"enable_thinking": True}),
+    ("gemma_4", "google/gemma-4-31B-it", False, {"enable_thinking": False}),
+    ("muse", "meta-models/Muse-Spark-Open-816B-A42B", True, {}),
+    ("muse", "meta-models/Muse-Spark-Open-816B-A42B", False, {}),
+    ("muse", "meta-models/Muse-Spark-Open-816B-A42B", "auto", {}),
+    ("inkling_2", "thinkingmachines/Inkling-2-Mini", True, {}),
+    ("inkling_2", "thinkingmachines/Inkling-2-Mini", False, {"reasoning_effort": "none"}),
+    ("inkling_2", "thinkingmachines/Inkling-2-Mini", "auto", {}),
 ]
 
 # Models whose renderer cannot produce a turn with an empty reasoning block: the DeepSeek
-# V3.2 encoder rejects it, the other templates drop the block entirely.
-SKIP_EMPTY_REASONING = {"ENCODER:dsv32", "MiniMaxAI/MiniMax-M2.5", "moonshotai/Kimi-K3"}
+# V3.2 encoder rejects it, the other templates (including Gemma-4's) drop the block entirely.
+SKIP_EMPTY_REASONING = {
+    "ENCODER:dsv32",
+    "MiniMaxAI/MiniMax-M2.5",
+    "moonshotai/Kimi-K3",
+    "google/gemma-4-E2B-it",
+    "google/gemma-4-31B-it",
+    # The template renders no to=self message for empty reasoning.
+    "meta-models/Muse-Spark-Open-816B-A42B",
+    # The template renders no thinking block for empty reasoning.
+    "thinkingmachines/Inkling-2-Mini",
+}
+
+# Templates that pre-render an empty thought block in the generation prompt when thinking
+# is disabled; history rendering omits it, so it is stripped before diffing.
+PRERENDERED_EMPTY_THOUGHT_MODELS = {"google/gemma-4-31B-it"}
+PRERENDERED_EMPTY_THOUGHT = "<|channel>thought\n<channel|>"
 
 # Models where tool call format in template doesn't match structural tag.
 SKIP_TOOLS = set()
@@ -168,6 +192,12 @@ EOS_SUFFIXES = {
     "deepseek_v4_1": ["<｜end▁of▁sentence｜>"],
     "cohere": ["<|END_OF_TURN_TOKEN|>"],
     "exaone": ["[|endofturn|]"],
+    # <|tool_response> is the halt signal the template appends after a tool call.
+    "gemma_4": ["<turn|>", "<|tool_response>"],
+    # <|eot|> is a stop token; the structural tag ends before it.
+    "muse": ["<|eot|>"],
+    # <|content_model_end_sampling|> is the stop token; the structural tag ends before it.
+    "inkling_2": ["<|content_model_end_sampling|>"],
 }
 
 
@@ -243,6 +273,9 @@ def extract_output_tokenizer(model_id, stag_key, assistant_msg, tools, template_
     full = tokenizer.apply_chat_template(
         [USER_MSG, assistant_msg], add_generation_prompt=False, **kwargs
     )
+
+    if model_id in PRERENDERED_EMPTY_THOUGHT_MODELS and not full.startswith(prompt):
+        prompt = prompt.removesuffix(PRERENDERED_EMPTY_THOUGHT)
 
     if model_id in STRIP_THINK_MODELS and assistant_msg.get("reasoning_content") is not None:
         if not full.startswith(prompt):
@@ -501,11 +534,103 @@ def test_reasoning_stag(case):
         template_kwargs,
         num_tool_calls,
     ) = case
+    if stag_key == "gemma_4":
+        pytest.importorskip("transformers", minversion="5.5")
     tools = make_tools(num_tools)
     tool_choice = make_tool_choice(tool_choice_str, tools or [])
     assistant_msg = make_assistant_msg(stag_key, reasoning_content, num_tool_calls)
     model_output = extract_model_output(stag_key, model_id, assistant_msg, tools, template_kwargs)
     validate_output(stag_key, tools, tool_choice, reasoning, model_output)
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize(
+    "policy,scenario",
+    [
+        pytest.param("required", "call", id="required-analysis-and-call"),
+        pytest.param("required", "analysis_only", id="required-analysis-only"),
+        pytest.param("forced", "call", id="forced-selected-tool"),
+        pytest.param("forced", "wrong_tool", id="forced-other-tool"),
+    ],
+)
+def test_harmony_tool_choice_tokenizer_roundtrip(policy, scenario):
+    """Check tool-choice enforcement on tokens produced by the official template."""
+    tokenizer = load_tokenizer("openai/gpt-oss-120b")
+    tools = [TOOL_A, TOOL_B]
+    choice = (
+        {"type": "function", "function": {"name": "get_weather"}}
+        if policy == "forced"
+        else "required"
+    )
+    wrong_tool = scenario == "wrong_tool"
+    message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_time" if wrong_tool else "get_weather",
+                    "arguments": (
+                        {"timezone": "Asia/Shanghai"} if wrong_tool else {"location": "Beijing"}
+                    ),
+                },
+            }
+        ],
+    }
+    if policy == "required":
+        message["thinking"] = REASONING_CONTENT
+    kwargs = {"tools": tools, "tokenize": False}
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template([USER_MSG, message], add_generation_prompt=False, **kwargs)
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    if scenario == "analysis_only":
+        # The template cannot render a standalone analysis turn: retain its rendered
+        # analysis prefix, stopping before the next assistant (tool-call) message.
+        output, separator, _ = output.partition("<|start|>assistant")
+        assert separator and output.endswith("<|end|>")
+
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert token_ids
+    assert (
+        tokenizer.decode(token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        == output
+    )
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+    tag = get_model_structural_tag(
+        "harmony", tools=tools, tool_choice=choice, reasoning=True, parallel_tool_calls=True
+    )
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+
+    def allowed(token_id):
+        return bool((int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1)
+
+    for index, token_id in enumerate(token_ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        if wrong_tool and not allowed(token_id):
+            assert not matcher.accept_token(token_id)
+            assert not matcher.is_completed()
+            return
+        assert allowed(token_id), (index, tokenizer.decode([token_id]))
+        assert matcher.accept_token(token_id), (index, token_id)
+
+    assert not wrong_tool, "The forced-tool grammar accepted a different available tool"
+    matcher.fill_next_token_bitmask(bitmask)
+    assert matcher.stop_token_ids
+    if scenario == "analysis_only":
+        assert not matcher.is_completed()
+        assert not matcher.is_terminated()
+        for stop_token in matcher.stop_token_ids:
+            assert not allowed(stop_token)
+            assert not matcher.accept_token(stop_token)
+    else:
+        assert matcher.is_completed()
+        stop_token = matcher.stop_token_ids[0]
+        assert allowed(stop_token)
+        assert matcher.accept_token(stop_token)
+        assert matcher.is_terminated()
 
 
 @pytest.mark.hf_token_required
@@ -687,5 +812,384 @@ def test_deepseek_v4_1_official_tokenizer_masks(reasoning, policy, schema_kind):
     assert matcher.is_terminated()
 
 
+_MIMO_CHECKPOINTS = [
+    ("XiaomiMiMo/MiMo-V2.6-Pro-RL", "54b10491b1811c76aa9681a9d0ff872396a4064c"),
+    ("XiaomiMiMo/MiMo-V2.6-Flash-RL", "3b38d063180c3e4aed9691fdc735f3d10b266ee4"),
+]
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("model_id,revision", _MIMO_CHECKPOINTS)
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
+@pytest.mark.parametrize("schema_kind", ["typed", "union", "ref", "unconstrained"])
+def test_mimo_official_tokenizer_masks(model_id, revision, reasoning, policy, schema_kind):
+    """Replay actual template completions, including tokens crossing XML boundaries."""
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=152576)
+    assert info.vocab_type == xgr.VocabType.BYTE_LEVEL
+    assert info.stop_token_ids == [151645]
+    assert len(tokenizer) == 151675
+    for text, token_id in [
+        ("<tool_call>", 151657),
+        ("</tool_call>", 151658),
+        ("<think>", 151667),
+        ("</think>", 151668),
+    ]:
+        assert tokenizer.encode(text, add_special_tokens=False) == [token_id]
+
+    arguments = {
+        "query": '\n北京 &amp; "quoted"\n',
+        "limit": 2,
+        "data": {"items": [True, None, "é"]},
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1},
+            "data": {
+                "type": "object",
+                "properties": {"items": {"type": "array"}},
+                "required": ["items"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["query", "limit", "data"],
+        "additionalProperties": False,
+    }
+    if schema_kind == "union":
+        schema["properties"]["limit"] = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        arguments["limit"] = None
+    elif schema_kind == "ref":
+        schema["$defs"] = {"Limit": schema["properties"]["limit"]}
+        schema["properties"]["limit"] = {"$ref": "#/$defs/Limit"}
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": schema,
+                "strict": schema_kind != "unconstrained",
+            },
+        }
+        for name in ("search", "other")
+    ]
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    tag = get_model_structural_tag("mimo", tools=tools, reasoning=reasoning, tool_choice=choice)
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    message = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Plan." if reasoning else "",
+        "tool_calls": [
+            {"type": "function", "function": {"name": name, "arguments": arguments}}
+            for name in (["search"] if policy == "forced" else ["search", "other"])
+        ],
+    }
+    kwargs = {"tools": tools, "tokenize": False, "enable_thinking": reasoning}
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template([USER_MSG, message], **kwargs)
+    assert prompt.endswith("assistant\n" if reasoning else "assistant\n<think></think>")
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert tokenizer.decode(token_ids) == output
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+    for index, token_id in enumerate(token_ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        if policy != "auto" and (index == 0 or token_ids[index - 1] != 151658):
+            assert not (int(bitmask[0, 151645 // 32]) >> (151645 % 32)) & 1
+        assert (int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1, (index, token_id)
+        assert matcher.accept_token(token_id), (index, token_id)
+    assert matcher.is_terminated()
+
+
 if __name__ == "__main__":
     pytest.main(["-v", __file__])
+
+
+_MUSE_SPARK = ("meta-models/Muse-Spark-Open-816B-A42B", "4c0e167c8b7a18e1dd5ca76763ecb5d53c6a9601")
+_MUSE_EOM, _MUSE_EOT, _MUSE_START, _MUSE_MESSAGE = 200007, 200008, 200022, 200023
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("token_markers", [False, True])
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
+@pytest.mark.parametrize("schema_kind", ["typed", "union", "ref", "unconstrained"])
+def test_muse_official_tokenizer_masks(token_markers, reasoning, policy, schema_kind):
+    """Replay actual template completions, including tokens crossing ATEM tag boundaries."""
+    model_id, revision = _MUSE_SPARK
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    # <|eot|> ends the turn; the tokenizer's own EOS is <|end_of_text|>.
+    info = xgr.TokenizerInfo.from_huggingface(
+        tokenizer, vocab_size=len(tokenizer), stop_token_ids=[_MUSE_EOT]
+    )
+    assert info.vocab_type == xgr.VocabType.BYTE_LEVEL
+    assert len(tokenizer) == 201818
+    for text, token_id in [
+        ("<|eom|>", _MUSE_EOM),
+        ("<|eot|>", _MUSE_EOT),
+        ("<|start|>", _MUSE_START),
+        ("<|message|>", _MUSE_MESSAGE),
+    ]:
+        assert tokenizer.encode(text, add_special_tokens=False) == [token_id]
+
+    arguments = {
+        "query": '\n北京 &amp; "quoted"\n',
+        "limit": 2,
+        "data": {"items": [True, None, "é"]},
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1},
+            "data": {
+                "type": "object",
+                "properties": {"items": {"type": "array"}},
+                "required": ["items"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["query", "limit", "data"],
+        "additionalProperties": False,
+    }
+    if schema_kind == "union":
+        schema["properties"]["limit"] = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        arguments["limit"] = None
+    elif schema_kind == "ref":
+        schema["$defs"] = {"Limit": schema["properties"]["limit"]}
+        schema["properties"]["limit"] = {"$ref": "#/$defs/Limit"}
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": "",
+                "parameters": schema,
+                "strict": schema_kind != "unconstrained",
+            },
+        }
+        for name in ("search", "web.find")
+    ]
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    tag = get_model_structural_tag(
+        "muse", tools=tools, reasoning=reasoning, tool_choice=choice, token_markers=token_markers
+    )
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    # The template renders content next to tool calls as a to=commentary message.
+    message = {
+        "role": "assistant",
+        "content": "Searching.",
+        "tool_calls": [
+            {"type": "function", "function": {"name": name, "arguments": arguments}}
+            for name in (["search"] if policy == "forced" else ["search", "web.find"])
+        ],
+    }
+    if reasoning:
+        message["reasoning_content"] = "Plan."
+    kwargs = {"tools": tools, "tokenize": False}
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template([USER_MSG, message], **kwargs)
+    assert prompt.endswith("<|start|>assistant")
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    assert " to=commentary<|message|>Searching.<|eom|>" in output
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert tokenizer.decode(token_ids) == output
+    assert token_ids[-1] == _MUSE_EOT
+
+    def allowed(bitmask, token_id):
+        return bool((int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1)
+
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+    calls_done = 0
+    for index, token_id in enumerate(token_ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        # The turn may stop only right after a complete tool call.
+        call_complete = tokenizer.decode(token_ids[:index]).endswith("</atem:function_calls>")
+        assert allowed(bitmask, _MUSE_EOT) == call_complete, (index, token_id)
+        if call_complete:
+            calls_done += 1
+            # Another call may follow unless the tool choice forces exactly one.
+            assert allowed(bitmask, _MUSE_EOM) == (policy != "forced")
+        assert allowed(bitmask, token_id), (index, token_id, tokenizer.decode([token_id]))
+        assert matcher.accept_token(token_id), (index, token_id)
+    assert calls_done == len(message["tool_calls"])
+    assert matcher.is_terminated()
+
+
+_INKLING_2_MINI = ("thinkingmachines/Inkling-2-Mini", "c9d028302cd0f035fdf8e7e91f089a4ce94d2195")
+_INKLING_2_MESSAGE, _INKLING_2_END_SAMPLING = 200001, 200006
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("token_markers", [False, True])
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
+@pytest.mark.parametrize("schema_kind", ["typed", "union", "unconstrained"])
+def test_inkling_2_official_tokenizer_masks(token_markers, reasoning, policy, schema_kind):
+    """Replay actual template completions, which the model opens without a generation prompt."""
+    model_id, revision = _INKLING_2_MINI
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    # The model's padded vocabulary is larger than the tokenizer's.
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=201024)
+    assert info.vocab_type == xgr.VocabType.BYTE_LEVEL
+    assert info.stop_token_ids == [_INKLING_2_END_SAMPLING]
+    for text, token_id in [
+        ("<|message_model|>", _INKLING_2_MESSAGE),
+        ("<|content_text|>", 200004),
+        ("<|content_model_end_sampling|>", _INKLING_2_END_SAMPLING),
+        ("<|content_thinking|>", 200008),
+        ("<|end_message|>", 200010),
+        ("<|content_invoke_tool_json|>", 200049),
+    ]:
+        assert tokenizer.encode(text, add_special_tokens=False) == [token_id]
+
+    arguments = {"query": '北京 "quoted"\n<b>', "limit": 2}
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1}},
+        "required": ["query", "limit"],
+        "additionalProperties": False,
+    }
+    if schema_kind == "union":
+        schema["properties"]["limit"] = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        arguments["limit"] = None
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": "",
+                "parameters": schema,
+                "strict": schema_kind != "unconstrained",
+            },
+        }
+        for name in ("search", "web.find")
+    ]
+    choice = {"type": "function", "function": {"name": "search"}} if policy == "forced" else policy
+    tag = get_model_structural_tag(
+        "inkling_2",
+        tools=tools,
+        reasoning=reasoning,
+        tool_choice=choice,
+        token_markers=token_markers,
+    )
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    message = {
+        "role": "assistant",
+        "content": "Searching.",
+        "tool_calls": [
+            {"type": "function", "function": {"name": name, "arguments": arguments}}
+            for name in (["search"] if policy == "forced" else ["search", "web.find"])
+        ],
+    }
+    if reasoning:
+        message["reasoning_content"] = "Plan."
+    kwargs = {"tools": tools, "tokenize": False}
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template([USER_MSG, message], **kwargs)
+    assert prompt.endswith("<|end_message|>")
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    # The template sorts the top-level argument keys, unlike the schema's declared order.
+    assert '"args":{"limit":' in output
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert tokenizer.decode(token_ids) == output
+    assert token_ids[-1] == _INKLING_2_END_SAMPLING
+
+    def allowed(bitmask, token_id):
+        return bool((int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1)
+
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+    calls_done = 0
+    for index, token_id in enumerate(token_ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        text = tokenizer.decode(token_ids[:index])
+        answer_complete = text.endswith("Searching.<|end_message|>")
+        call_complete = text.endswith("}<|end_message|>")
+        # The turn may stop after a complete tool call, or after the answer when calls are optional.
+        thinking_complete = text.endswith("Plan.<|end_message|>")
+        can_stop = call_complete or ((answer_complete or thinking_complete) and policy == "auto")
+        assert allowed(bitmask, _INKLING_2_END_SAMPLING) == can_stop, (index, token_id)
+        if call_complete:
+            calls_done += 1
+            # Another call may follow unless the tool choice forces exactly one.
+            assert allowed(bitmask, _INKLING_2_MESSAGE) == (policy != "forced")
+        assert allowed(bitmask, token_id), (index, token_id, tokenizer.decode([token_id]))
+        assert matcher.accept_token(token_id), (index, token_id)
+    assert calls_done == len(message["tool_calls"])
+    assert matcher.is_terminated()
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("token_markers", [False, True])
+@pytest.mark.parametrize("reasoning", ["enabled", "auto"])
+@pytest.mark.parametrize("multipart", [False, True])
+def test_inkling_2_thinking_only_and_multipart_template(token_markers, reasoning, multipart):
+    model_id, revision = _INKLING_2_MINI
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=201024)
+    tag = get_model_structural_tag("inkling_2", reasoning=reasoning, token_markers=token_markers)
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(info).compile_structural_tag(tag))
+    message = {
+        "role": "assistant",
+        "reasoning_content": "Plan.",
+        "content": (
+            [{"type": "text", "text": "First."}, {"type": "text", "text": "Second."}]
+            if multipart
+            else ""
+        ),
+    }
+    prompt = tokenizer.apply_chat_template([USER_MSG], tokenize=False, add_generation_prompt=True)
+    full = tokenizer.apply_chat_template([USER_MSG, message], tokenize=False)
+    assert full.startswith(prompt)
+    ids = tokenizer.encode(full[len(prompt) :], add_special_tokens=False)
+    assert ids[-1] == _INKLING_2_END_SAMPLING
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+    for index, token_id in enumerate(ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        text = tokenizer.decode(ids[:index])
+        can_stop = text.endswith("<|end_message|>")
+        allowed_stop = bool(
+            (int(bitmask[0, _INKLING_2_END_SAMPLING // 32]) >> (_INKLING_2_END_SAMPLING % 32)) & 1
+        )
+        assert allowed_stop == can_stop
+        assert (int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1
+        assert matcher.accept_token(token_id)
+    assert matcher.is_terminated()
+
+
+@pytest.mark.hf_token_required
+def test_inkling_2_recursive_arguments_match_template():
+    model_id, revision = _INKLING_2_MINI
+    tokenizer = load_tokenizer(model_id, revision=revision)
+    schema = {
+        "type": "object",
+        "properties": {"z": {"anyOf": [{"type": "null"}, {"$ref": "#"}]}, "a": {"type": "integer"}},
+        "required": ["z", "a"],
+        "additionalProperties": False,
+    }
+    tools = [{"type": "function", "function": {"name": "run", "parameters": schema}}]
+    message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {"name": "run", "arguments": {"z": {"z": None, "a": 2}, "a": 1}},
+            }
+        ],
+    }
+    prompt = tokenizer.apply_chat_template([USER_MSG], tools=tools, tokenize=False)
+    full = tokenizer.apply_chat_template([USER_MSG, message], tools=tools, tokenize=False)
+    assert full.startswith(prompt)
+    output = full[len(prompt) :].removesuffix("<|content_model_end_sampling|>")
+    assert '"args":{"a":1,"z":{"z":null,"a":2}}' in output
+    tag = get_model_structural_tag(
+        "inkling_2", tools=tools, reasoning="disabled", tool_choice="required"
+    )
+    assert _is_grammar_accept_string(xgr.Grammar.from_structural_tag(tag), output)

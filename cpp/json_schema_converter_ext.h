@@ -92,7 +92,8 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
       JSONFormat json_format = JSONFormat::kQwenXML,
-      bool any_order = false
+      bool any_order = false,
+      std::vector<std::string> excludes = {}
   );
 
   /*! \brief Convert SchemaSpec to grammar with XML format for root object. Note that this function
@@ -184,6 +185,13 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   // Parameter suffix rules are independent of the key, so references can be shared across
   // named and dynamic parameters. Allocate them before resolving refs to handle cycles.
   std::unordered_map<std::string, int32_t> deepseek_param_ref_rules_;
+
+  // GLM-specific string bounds and value formatting, implemented in converter_ext/glm.cc.
+  int32_t GenerateGLMBoundedString(const StringSpec& spec, const std::string& rule_name);
+  int32_t FormatGLMValue(
+      const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
+  );
+  std::unordered_map<int32_t, int32_t> glm_formatted_value_rules_;
 
   JSONFormat json_format_;
   // Root parameter lists, raw parameter values, and nested JSON have distinct grammars.
@@ -298,6 +306,80 @@ class CohereXMLToolCallingConverter : public XMLToolCallingConverter {
   int cohere_array_level_ = 0;
 };
 
+/*!
+ * \brief Converter for the Gemma tool-calling argument format.
+ *
+ * Every nesting level uses Gemma's spelling instead of JSON:
+ * - Object keys are unquoted: {key:value,key2:value2}
+ * - Strings are delimited by the <|"|> token instead of double quotes and have no escape
+ *   sequences: <|"|>any text<|"|>
+ * - Numbers, booleans, null, arrays and objects otherwise follow JSON syntax.
+ * - Object keys appear in the order of Jinja's `dictsort`, which the Gemma 4 chat template
+ *   applies to the arguments at every nesting level: sorted case-insensitively, with ties kept
+ *   in schema order. Keys allowed only by additionalProperties or patternProperties follow the
+ *   declared ones; set any_order to accept them in sorted position too.
+ */
+class GemmaToolCallingConverter : public JSONSchemaConverter {
+ public:
+  GemmaToolCallingConverter(
+      std::optional<int> indent,
+      std::optional<std::pair<std::string, std::string>> separators,
+      bool any_whitespace,
+      std::optional<int> max_whitespace_cnt,
+      RefResolver ref_resolver = nullptr,
+      bool any_order = false,
+      std::vector<std::string> excludes = {}
+  );
+
+  // The Gemma string delimiter that replaces the JSON double quote.
+  static const std::string kGemmaStringDelim;
+
+ protected:
+  int32_t GenerateString(const StringSpec& spec, const std::string& rule_name) override;
+  int32_t GenerateConst(const ConstSpec& spec, const std::string& rule_name) override;
+  int32_t GenerateEnum(const EnumSpec& spec, const std::string& rule_name) override;
+  int32_t GenerateObject(
+      const ObjectSpec& spec, const std::string& rule_name, bool need_brace = true
+  ) override;
+
+  int32_t FormatPropertyKey(const std::string& key, const SchemaSpecPtr& schema) override;
+  std::string GetKeyPattern() const override;
+  int32_t GetKeyPatternExcluding(
+      const std::vector<ObjectSpec::Property>& properties, const std::string& rule_name
+  ) override;
+  int32_t CreatePatternKeyRule(const std::string& pattern, const std::string& rule_name_hint)
+      override;
+  int32_t CreatePropertyNamesKeyRule(
+      const SchemaSpecPtr& property_names, const std::string& rule_name_hint
+  ) override;
+
+  void AddBasicRules() override;
+
+ private:
+  // Rule matching any text that does not contain the string delimiter.
+  static const std::string kGemmaStringContent;
+  // Rule matching an unquoted property key.
+  static const std::string kGemmaVariableName;
+
+  /*! \brief Wrap a string body expression in the delimiters. */
+  int32_t GemmaString(int32_t body);
+  /*! \brief A regex string body that cannot contain the delimiter, when the FSM engine allows. */
+  int32_t GemmaRegexBody(const std::string& regex, const std::string& rule_name);
+  /*! \brief A choice of the bare keys spelled by the JSON string literals, or Unsatisfiable. */
+  int32_t GemmaKeyLiterals(const std::vector<std::string>& json_values);
+  /*! \brief Whether no raw string or key inside the value contains an exclusion. */
+  bool IsAllowedGemmaValue(const picojson::value& value) const;
+  /*! \brief Whether `lhs` sorts before `rhs` under Jinja's case-insensitive `dictsort`. */
+  static bool DictsortLess(const std::string& lhs, const std::string& rhs);
+  /*! \brief Serialize a JSON value into Gemma's argument spelling. */
+  static std::string SerializeGemma(const picojson::value& value);
+  /*! \brief The Gemma spelling of a JSON literal as a byte string, or Unsatisfiable. */
+  int32_t GemmaLiteral(const std::string& json_value);
+
+  // Whether the caller supplied JSONSchemaFormat.excludes beyond the delimiter.
+  bool has_user_excludes_;
+};
+
 namespace converter_ext {
 
 XMLWrapper GetQwenXMLWrapper();
@@ -307,6 +389,19 @@ XMLWrapper GetDeepSeekV41XMLWrapper();
 XMLWrapper GetGLMXMLWrapper();
 XMLWrapper GetCohereXMLWrapper();
 XMLWrapper GetKimiK3XMLWrapper();
+XMLWrapper GetMuseXMLWrapper();
+
+/*!
+ * \brief Model-specific attribute escaping for parameter names, as each chat template renders
+ * them. XMLToolCallingConverter::EscapeAttrValue dispatches to these by format.
+ */
+/*! \brief Kimi-K3: & -> &amp; and " -> &quot;. */
+std::string EscapeKimiK3AttrValue(const std::string& value);
+/*!
+ * \brief Muse: the chat template's esc_attr. Break "<|" and media placeholders, turn line breaks
+ * into spaces, then XML-escape & " ' < >.
+ */
+std::string EscapeMuseAttrValue(const std::string& value);
 
 struct XMLKeySuffix {
   const char* prefix;

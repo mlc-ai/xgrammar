@@ -20,6 +20,7 @@
 #include "grammar_functor.h"
 #include "grammar_impl.h"
 #include "json_schema_converter.h"
+#include "support/encoding.h"
 #include "support/json_parse.h"
 #include "support/logging.h"
 #include "support/recursion_guard.h"
@@ -102,6 +103,9 @@ picojson::value JSONSchemaFormat::ToJSON() const {
   }
   obj["style"] = picojson::value(style);
   obj["any_order"] = picojson::value(any_order);
+  if (!excludes.empty()) {
+    obj["excludes"] = StringVectorToJSONArray(excludes);
+  }
   if (max_whitespace_cnt.has_value()) {
     obj["max_whitespace_cnt"] = picojson::value(static_cast<int64_t>(*max_whitespace_cnt));
   } else {
@@ -114,6 +118,7 @@ picojson::value GrammarFormat::ToJSON() const {
   picojson::object obj;
   obj["type"] = picojson::value(type);
   obj["grammar"] = picojson::value(grammar);
+  obj["syntax"] = picojson::value(syntax);
   return picojson::value(std::move(obj));
 }
 
@@ -563,11 +568,12 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
       style = it->second.get<std::string>();
       if (style != "json" && style != "qwen_xml" && style != "minimax_xml" &&
           style != "minimax_m3_xml" && style != "deepseek_xml" && style != "glm_xml" &&
-          style != "cohere_xml" && style != "kimi_k3_xml" && style != "deepseek_v4_1_xml") {
+          style != "cohere_xml" && style != "kimi_k3_xml" && style != "deepseek_v4_1_xml" &&
+          style != "gemma" && style != "muse_xml") {
         return ResultErr<ISTError>(
             "style must be \"json\", \"qwen_xml\", \"minimax_xml\", \"minimax_m3_xml\", "
-            "\"deepseek_xml\", \"glm_xml\", \"cohere_xml\", \"kimi_k3_xml\", or "
-            "\"deepseek_v4_1_xml\""
+            "\"deepseek_xml\", \"glm_xml\", \"cohere_xml\", \"kimi_k3_xml\", "
+            "\"deepseek_v4_1_xml\", \"gemma\", or \"muse_xml\""
         );
       }
     }
@@ -588,9 +594,31 @@ Result<JSONSchemaFormat, ISTError> StructuralTagParser::ParseJSONSchemaFormat(
     }
     max_whitespace_cnt = static_cast<int>(max_whitespace_cnt_it->second.get<int64_t>());
   }
+  std::vector<std::string> excludes;
+  if (auto it = obj.find("excludes"); it != obj.end()) {
+    if (!it->second.is<picojson::array>()) {
+      return ResultErr<ISTError>(
+          "JSONSchema format's excludes must be an array of non-empty strings"
+      );
+    }
+    for (const auto& value : it->second.get<picojson::array>()) {
+      if (!value.is<std::string>() || value.get<std::string>().empty()) {
+        return ResultErr<ISTError>(
+            "JSONSchema format's excludes must be an array of non-empty strings"
+        );
+      }
+      excludes.push_back(value.get<std::string>());
+    }
+    std::sort(excludes.begin(), excludes.end());
+    excludes.erase(std::unique(excludes.begin(), excludes.end()), excludes.end());
+  }
   // here introduces a serialization/deserialization overhead; try to avoid it in the future.
   return ResultOk<JSONSchemaFormat>(
-      json_schema_it->second.serialize(false), style, any_order, max_whitespace_cnt
+      json_schema_it->second.serialize(false),
+      style,
+      any_order,
+      max_whitespace_cnt,
+      std::move(excludes)
   );
 }
 
@@ -658,7 +686,15 @@ Result<GrammarFormat, ISTError> StructuralTagParser::ParseGrammarFormat(const pi
       grammar_it->second.get<std::string>().empty()) {
     return ResultErr<ISTError>("Grammar format must have a grammar field with a non-empty string");
   }
-  return ResultOk<GrammarFormat>(grammar_it->second.get<std::string>());
+  std::string syntax = "ebnf";
+  if (auto it = obj.find("syntax"); it != obj.end()) {
+    if (!it->second.is<std::string>() ||
+        (it->second.get<std::string>() != "ebnf" && it->second.get<std::string>() != "lark")) {
+      return ResultErr<ISTError>("Grammar format's syntax must be \"ebnf\" or \"lark\"");
+    }
+    syntax = it->second.get<std::string>();
+  }
+  return ResultOk<GrammarFormat>(grammar_it->second.get<std::string>(), syntax);
 }
 
 Result<RegexFormat, ISTError> StructuralTagParser::ParseRegexFormat(const picojson::object& obj) {
@@ -1806,10 +1842,18 @@ std::optional<ISTError> StructuralTagAnalyzer::VisitSub(RepeatFormat* format) {
 
 class StructuralTagGrammarConverter {
  public:
-  static Result<Grammar, ISTError> Convert(const StructuralTag& structural_tag);
+  /*!
+   * \brief Convert a structural tag to a grammar.
+   * \param tokenizer_info Tokenizer metadata used to resolve named special tokens in Lark
+   * grammar formats.
+   */
+  static Result<Grammar, ISTError> Convert(
+      const StructuralTag& structural_tag, const std::optional<TokenizerInfo>& tokenizer_info
+  );
 
  private:
-  StructuralTagGrammarConverter() = default;
+  explicit StructuralTagGrammarConverter(const std::optional<TokenizerInfo>& tokenizer_info)
+      : tokenizer_info_(tokenizer_info) {}
 
   /*!
    * \brief Visit a Format and return the rule id of the added rule.
@@ -1847,6 +1891,8 @@ class StructuralTagGrammarConverter {
   int BuildBeginExpr(const TagFormat& tag);
   int BuildEndExpr(const TagFormat& tag);
 
+  const std::optional<TokenizerInfo>& tokenizer_info_;
+
   GrammarBuilder grammar_builder_;
 
   /*!
@@ -1863,9 +1909,10 @@ bool StructuralTagGrammarConverter::IsPrefix(
          std::string_view(full_str).substr(0, prefix.size()) == prefix;
 }
 
-Result<Grammar, ISTError> StructuralTagGrammarConverter::Convert(const StructuralTag& structural_tag
+Result<Grammar, ISTError> StructuralTagGrammarConverter::Convert(
+    const StructuralTag& structural_tag, const std::optional<TokenizerInfo>& tokenizer_info
 ) {
-  StructuralTagGrammarConverter converter;
+  StructuralTagGrammarConverter converter(tokenizer_info);
   auto result = converter.Visit(structural_tag.format);
   if (result.IsErr()) {
     return ResultErr(std::move(result).UnwrapErr());
@@ -1942,14 +1989,16 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const JSONSchemaFo
       /*strict_mode=*/true,
       /*max_whitespace_cnt=*/format.max_whitespace_cnt,
       /*any_order=*/format.any_order,
-      /*json_format=*/*json_format
+      /*json_format=*/*json_format,
+      /*excludes=*/format.excludes
   ));
   auto added_root_rule_id = SubGrammarAdder().Apply(&grammar_builder_, sub_grammar);
   return ResultOk(added_root_rule_id);
 }
 
 Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const GrammarFormat& format) {
-  auto sub_grammar = Grammar::FromEBNF(format.grammar);
+  auto sub_grammar = format.syntax == "lark" ? Grammar::FromLark(format.grammar, tokenizer_info_)
+                                             : Grammar::FromEBNF(format.grammar);
   auto added_root_rule_id = SubGrammarAdder().Apply(&grammar_builder_, sub_grammar);
   return ResultOk(added_root_rule_id);
 }
@@ -2172,8 +2221,13 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const TriggeredTag
 Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const TagsWithSeparatorFormat& format
 ) {
   // The grammar:
-  // Step 1. tags_rule: call tags
-  //   tags_rule ::= tag1 | tag2 | ... | tagN
+  // Step 1. tags_rule: call tags. When all begins are strings sharing a
+  //   common prefix P (truncated to a UTF-8 boundary), factor it out:
+  //     tags_rule ::= P tags_suffixes
+  //     tags_suffixes ::= tag1_suffix | tag2_suffix | ... | tagN_suffix
+  //   so preceding free text predicts one literal instead of N alternatives.
+  //   Otherwise:
+  //     tags_rule ::= tag1 | tag2 | ... | tagN
   // Step 2. Special handling (stop_after_first is true):
   //   if at_least_one is false:
   //     root ::= tags_rule | ""
@@ -2186,10 +2240,40 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const TagsWithSepa
   //     root ::= tags_rule tags_rule_sub
   //   tags_rule_sub ::= sep tags_rule tags_rule_sub | ""
 
-  // Step 1. Construct a rule representing any tag
+  // Step 1. Construct a rule representing any tag.
+  // Match the shared begin prefix of tags before expanding the alternatives,
+  // so text preceding the tags does not predict every tag rule.
+
+  std::string common_prefix;
+  if (format.tags.size() > 1 && std::holds_alternative<std::string>(format.tags[0].begin)) {
+    common_prefix = std::get<std::string>(format.tags[0].begin);
+    for (size_t i = 1; i < format.tags.size() && !common_prefix.empty(); ++i) {
+      if (!std::holds_alternative<std::string>(format.tags[i].begin)) {
+        common_prefix.clear();
+        break;
+      }
+      const auto& begin = std::get<std::string>(format.tags[i].begin);
+      size_t prefix_size = 0;
+      while (prefix_size < common_prefix.size() && prefix_size < begin.size() &&
+             common_prefix[prefix_size] == begin[prefix_size]) {
+        ++prefix_size;
+      }
+      common_prefix.resize(prefix_size);
+    }
+    // Keep each literal valid UTF-8: the EBNF printer/parser roundtrip interprets escapes
+    // as codepoints, so a literal containing only part of a codepoint would change its bytes.
+    common_prefix.resize(ValidUTF8PrefixLength(common_prefix));
+  }
+
   std::vector<int> choice_ids;
+  choice_ids.reserve(format.tags.size());
   for (int it_tag = 0; it_tag < static_cast<int>(format.tags.size()); ++it_tag) {
-    auto tag_rule_id = Visit(format.tags[it_tag]);
+    // Keep the analyzed format intact: its full begin may be used elsewhere in the grammar.
+    auto tag = format.tags[it_tag];
+    if (!common_prefix.empty()) {
+      std::get<std::string>(tag.begin).erase(0, common_prefix.size());
+    }
+    auto tag_rule_id = Visit(std::move(tag));
     if (tag_rule_id.IsErr()) {
       return tag_rule_id;
     }
@@ -2198,6 +2282,13 @@ Result<int, ISTError> StructuralTagGrammarConverter::VisitSub(const TagsWithSepa
     choice_ids.push_back(sequence_expr_id);
   }
   auto choice_expr_id = grammar_builder_.AddChoices(choice_ids);
+  if (!common_prefix.empty()) {
+    auto suffix_rule_id =
+        grammar_builder_.AddRuleWithHint("tags_with_separator_suffixes", choice_expr_id);
+    choice_expr_id = grammar_builder_.AddChoices({grammar_builder_.AddSequence(
+        {grammar_builder_.AddByteString(common_prefix), grammar_builder_.AddRuleRef(suffix_rule_id)}
+    )});
+  }
   auto all_tags_rule_id =
       grammar_builder_.AddRuleWithHint("tags_with_separator_tags", choice_expr_id);
 
@@ -2510,7 +2601,7 @@ Result<Grammar, StructuralTagError> StructuralTagToGrammar(
     return ResultErr(std::move(err).value());
   }
 
-  auto result = StructuralTagGrammarConverter::Convert(structural_tag);
+  auto result = StructuralTagGrammarConverter::Convert(structural_tag, tokenizer_info);
   if (result.IsErr()) {
     return ResultErr(std::move(result).UnwrapErr());
   }

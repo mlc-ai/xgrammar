@@ -9,15 +9,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,6 +28,7 @@
 #include <variant>
 #include <vector>
 
+#include "fsm_builder.h"
 #include "grammar_builder.h"
 #include "grammar_functor.h"
 #include "json_schema_converter_ext.h"
@@ -336,6 +340,28 @@ bool ValueMatchesType(const picojson::value& value, const std::string& type) {
     return value.is<picojson::object>();
   }
   return false;
+}
+
+Result<std::unordered_set<std::string>, SchemaError> ParseLiteralTypes(
+    const picojson::object& schema
+) {
+  std::unordered_set<std::string> types;
+  if (schema.count("type") && !NormalizeTypeSet(schema.at("type"), &types)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kInvalidSchema,
+        "type must be a supported JSON type or a nonempty array of supported JSON types"
+    );
+  }
+  return ResultOk(std::move(types));
+}
+
+bool ValueMatchesLiteralTypes(
+    const picojson::value& value, const std::unordered_set<std::string>& types
+) {
+  // An empty set here means no explicit type constraint was provided.
+  return types.empty() || std::any_of(types.begin(), types.end(), [&](const auto& type) {
+           return ValueMatchesType(value, type);
+         });
 }
 
 bool IsRangeWidthOverCap(int64_t start, int64_t end, int64_t cap) {
@@ -719,25 +745,43 @@ std::string SchemaParser::ComputeCacheKey(const picojson::value& schema) {
       "$comment",
       "$schema",
   };
+  static const std::unordered_set<std::string> kSchemaMapKeys = {
+      "properties",
+      "patternProperties",
+      "$defs",
+      "definitions",
+      "dependentSchemas",
+      "dependencies",
+  };
 
   if (schema.is<picojson::object>()) {
     std::string result = "{";
-    std::vector<std::pair<std::string, picojson::value>> sorted_kv;
-    for (const auto& kv : schema.get<picojson::object>()) {
-      if (kSkippedKeys.count(kv.first) == 0) {
-        sorted_kv.push_back(kv);
+    const auto& object = schema.get<picojson::object>();
+    auto keys = object.ordered_keys();
+    std::sort(keys.begin(), keys.end());
+    for (const auto& key : keys) {
+      if (kSkippedKeys.count(key)) continue;
+      const auto& value = object.at(key);
+      if (result.size() > 1) result += ",";
+      result += picojson::value(key).serialize(false) + ":";
+      if (kSchemaMapKeys.count(key) && value.is<picojson::object>()) {
+        // Map keys are names, not schema keywords. Keep their order: property
+        // order affects the generated grammar when any_order is false.
+        result += "{";
+        const auto& schemas = value.get<picojson::object>();
+        std::string separator;
+        for (const auto& name : schemas.ordered_keys()) {
+          result += separator + picojson::value(name).serialize(false) + ":" +
+                    ComputeCacheKey(schemas.at(name));
+          separator = ",";
+        }
+        result += "}";
+      } else if (key == "const" || key == "enum") {
+        // Literal data must retain annotation-like names and member order.
+        result += value.serialize(false);
+      } else {
+        result += ComputeCacheKey(value);
       }
-    }
-    std::sort(sorted_kv.begin(), sorted_kv.end(), [](const auto& lhs, const auto& rhs) {
-      return lhs.first < rhs.first;
-    });
-    int64_t idx = 0;
-    for (const auto& [key, value] : sorted_kv) {
-      if (idx != 0) {
-        result += ",";
-      }
-      ++idx;
-      result += "\"" + key + "\":" + ComputeCacheKey(value);
     }
     return result + "}";
   } else if (schema.is<picojson::array>()) {
@@ -774,6 +818,17 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     std::optional<std::string> default_type
 ) {
   std::string cache_key = ComputeCacheKey(schema);
+  if (default_type.has_value() && schema.is<picojson::object>()) {
+    const auto& schema_obj = schema.get<picojson::object>();
+    // These branches determine interpretation without using default_type.
+    const bool has_explicit_interpretation =
+        schema_obj.count("$ref") || schema_obj.count("const") || schema_obj.count("enum") ||
+        schema_obj.count("anyOf") || schema_obj.count("oneOf") || schema_obj.count("allOf") ||
+        schema_obj.count("type");
+    if (!has_explicit_interpretation) {
+      cache_key = default_type.value() + ":" + cache_key;
+    }
+  }
   if (schema_cache_.count(cache_key)) {
     return ResultOk(schema_cache_[cache_key]);
   }
@@ -893,7 +948,20 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     if (array_result.IsErr()) return ResultErr(std::move(array_result).UnwrapErr());
     result = SchemaSpec::Make(std::move(array_result).Unwrap(), cache_key, rule_name_hint);
   } else {
-    result = SchemaSpec::Make(AnySpec{}, cache_key, rule_name_hint);
+    AnySpec spec;
+    if (schema_obj.count("minimum") || schema_obj.count("maximum") ||
+        schema_obj.count("exclusiveMinimum") || schema_obj.count("exclusiveMaximum")) {
+      spec.constrain_number = true;
+      auto number_result = ParseNumber(schema_obj);
+      if (number_result.IsOk()) {
+        spec.numeric_schema =
+            SchemaSpec::Make(std::move(number_result).Unwrap(), "", rule_name_hint + "_number");
+      } else if (number_result.ErrRef().Type() != SchemaErrorType::kUnsatisfiableSchema) {
+        return ResultErr(std::move(number_result).UnwrapErr());
+      }
+      // An empty numeric range still permits strings, objects and other non-numbers.
+    }
+    result = SchemaSpec::Make(std::move(spec), cache_key, rule_name_hint);
   }
 
   schema_cache_[cache_key] = result;
@@ -1144,6 +1212,12 @@ Result<StringSpec, SchemaError> SchemaParser::ParseString(const picojson::object
             std::to_string(spec.max_length)
     );
   }
+  // Only the built-in formats compile to a regex; any other format is an annotation that
+  // GenerateString skips, so the string is unconstrained by it (issue #967). Warn so the dropped
+  // keyword is observable, as for the bounds below.
+  if (spec.format.has_value() && !JSONSchemaConverter::IsBuiltinFormat(*spec.format)) {
+    XGRAMMAR_LOG(WARNING) << "format \"" << *spec.format << "\" is not supported; ignoring format";
+  }
   // A pattern or built-in format takes the whole GenerateString branch, so minLength/maxLength
   // would be dropped silently (issue #749). Warn here rather than in GenerateString: the XML
   // tool-calling converter overrides that method, but every converter goes through ParseString.
@@ -1313,7 +1387,7 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
           SchemaErrorType::kInvalidSchema, "properties must be an object"
       );
     }
-    auto properties_obj = schema.at("properties").get<picojson::object>();
+    const auto& properties_obj = schema.at("properties").get<picojson::object>();
     for (const auto& key : properties_obj.ordered_keys()) {
       auto prop_result = Parse(properties_obj.at(key), key);
       if (prop_result.IsErr()) return ResultErr(std::move(prop_result).UnwrapErr());
@@ -1444,10 +1518,51 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
             std::to_string(spec.min_properties) + " > " + std::to_string(spec.properties.size())
     );
   }
+
+  // Reject closed objects whose required keys are not declared properties (issue #1029).
+  // Trigger only when the schema *explicitly* closes the object: additionalProperties: false, or
+  // unevaluatedProperties: false with no additionalProperties keyword. Do not use the strict_mode
+  // default (allow_additional_properties=false) — that would break sloppy tool schemas. Skip when
+  // patternProperties is present (a pattern might match the required key). allOf is not merged, so
+  // this check applies to each object schema independently, like the other unsatisfiability checks.
+  const bool additional_properties_explicitly_false =
+      schema.count("additionalProperties") && schema.at("additionalProperties").is<bool>() &&
+      !schema.at("additionalProperties").get<bool>();
+  const bool unevaluated_properties_closes_object = !schema.count("additionalProperties") &&
+                                                    schema.count("unevaluatedProperties") &&
+                                                    schema.at("unevaluatedProperties").is<bool>() &&
+                                                    !schema.at("unevaluatedProperties").get<bool>();
+  if ((additional_properties_explicitly_false || unevaluated_properties_closes_object) &&
+      !schema.count("patternProperties") && schema.count("required")) {
+    std::unordered_set<std::string> property_names;
+    property_names.reserve(spec.properties.size());
+    for (const auto& prop : spec.properties) {
+      property_names.insert(prop.name);
+    }
+    // spec.required is an unordered_set; iterate the original JSON array for a stable message.
+    for (const auto& req : schema.at("required").get<picojson::array>()) {
+      const std::string& key = req.get<std::string>();
+      if (!property_names.count(key)) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsatisfiableSchema,
+            "required property '" + key +
+                "' is not in properties, but additional properties aren't allowed"
+        );
+      }
+    }
+  }
   return ResultOk(std::move(spec));
 }
 
 Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& schema) {
+  auto types_result = ParseLiteralTypes(schema);
+  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+  const auto types = std::move(types_result).Unwrap();
+  if (!ValueMatchesLiteralTypes(schema.at("const"), types)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
+    );
+  }
   ConstSpec spec;
   spec.json_value = schema.at("const").serialize();
   return ResultOk(std::move(spec));
@@ -1462,8 +1577,18 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   if (enum_array.empty()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "enum array must not be empty");
   }
+  auto types_result = ParseLiteralTypes(schema);
+  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
+  const auto types = std::move(types_result).Unwrap();
   for (const auto& value : enum_array) {
-    spec.json_values.push_back(value.serialize());
+    if (ValueMatchesLiteralTypes(value, types)) {
+      spec.json_values.push_back(value.serialize());
+    }
+  }
+  if (spec.json_values.empty()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+    );
   }
   return ResultOk(std::move(spec));
 }
@@ -1475,6 +1600,32 @@ Result<RefSpec, SchemaError> SchemaParser::ParseRef(const picojson::object& sche
   RefSpec spec;
   spec.uri = schema.at("$ref").get<std::string>();
   return ResultOk(std::move(spec));
+}
+
+/*! \brief Decode URI percent-encoding ("%2F" -> "/"); malformed sequences are kept verbatim. */
+static std::string PercentDecode(const std::string& str) {
+  std::string result;
+  for (size_t i = 0; i < str.size(); ++i) {
+    if (str[i] == '%' && i + 2 < str.size() &&
+        std::isxdigit(static_cast<unsigned char>(str[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(str[i + 2]))) {
+      result += static_cast<char>(std::stoi(str.substr(i + 1, 2), nullptr, 16));
+      i += 2;
+    } else {
+      result += str[i];
+    }
+  }
+  return result;
+}
+
+/*! \brief Decode the RFC 6901 escapes of one JSON Pointer token: "~1" -> "/", then "~0" -> "~". */
+static std::string UnescapeJSONPointerToken(std::string token) {
+  for (const auto& [from, to] : {std::pair{"~1", "/"}, std::pair{"~0", "~"}}) {
+    for (size_t pos = 0; (pos = token.find(from, pos)) != std::string::npos; ++pos) {
+      token.replace(pos, 2, to);
+    }
+  }
+  return token;
 }
 
 Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
@@ -1497,26 +1648,53 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
     return ResultOk(SchemaSpec::Make(AnySpec{}, "", "any"));
   }
 
+  // The fragment is a JSON Pointer (RFC 6901 section 6): undo the URI percent-encoding first,
+  // then split on '/', then decode the per-token escapes "~1" -> "/" and "~0" -> "~". An empty
+  // token is a valid token (the object key ""), so every token is kept, including a trailing
+  // one (std::getline would drop it); the array branch below rejects it as an index.
   std::vector<std::string> parts;
-  std::stringstream ss(uri.substr(2));
-  std::string part;
+  std::string pointer = PercentDecode(uri.substr(2));
   std::string new_rule_name_prefix;
-  while (std::getline(ss, part, '/')) {
-    if (!part.empty()) parts.push_back(part);
+  for (size_t start = 0;;) {
+    size_t end = pointer.find('/', start);
+    std::string part =
+        pointer.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    parts.push_back(UnescapeJSONPointerToken(part));
     if (!new_rule_name_prefix.empty()) new_rule_name_prefix += "_";
     for (const auto& c : part) {
-      if (std::isalpha(c) || c == '_' || c == '-' || c == '.') new_rule_name_prefix += c;
+      if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.') {
+        new_rule_name_prefix += c;
+      }
     }
+    if (end == std::string::npos) break;
+    start = end + 1;
   }
 
   auto current = std::cref(root_schema_);
   for (const auto& p : parts) {
-    if (!current.get().is<picojson::object>() || !current.get().contains(p)) {
+    if (current.get().is<picojson::object>()) {
+      if (!current.get().contains(p)) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kInvalidSchema, "Cannot find field '" + p + "' in " + uri
+        );
+      }
+      current = current.get().get(p);
+    } else if (current.get().is<picojson::array>()) {
+      const auto& array = current.get().get<picojson::array>();
+      size_t index = 0;
+      const auto [end, error] = std::from_chars(p.data(), p.data() + p.size(), index);
+      if (p.empty() || (p.size() > 1 && p[0] == '0') || error != std::errc{} ||
+          end != p.data() + p.size() || index >= array.size()) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kInvalidSchema, "Cannot find array index '" + p + "' in " + uri
+        );
+      }
+      current = std::cref(array[index]);
+    } else {
       return ResultErr<SchemaError>(
-          SchemaErrorType::kInvalidSchema, "Cannot find field " + p + " in " + uri
+          SchemaErrorType::kInvalidSchema, "Cannot find field '" + p + "' in " + uri
       );
     }
-    current = current.get().get(p);
   }
 
   auto result = Parse(current, new_rule_name_prefix);
@@ -1524,6 +1702,54 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
   auto resolved = std::move(result).Unwrap();
   ref_cache_[uri] = resolved;
   return ResultOk(resolved);
+}
+
+static bool IsPartialObjectArm(const picojson::value& arm, const picojson::object& fields) {
+  static const std::unordered_set<std::string> keys = {"type", "properties", "required", "not"};
+  if (!arm.is<picojson::object>() || !HasOnlyKeys(arm.get<picojson::object>(), keys) ||
+      (arm.contains("type") && arm.get("type") != picojson::value("object"))) {
+    return false;
+  }
+  if (!arm.contains("properties")) return arm.contains("required") && !fields.empty();
+  const auto& props = arm.get("properties");
+  return props.is<picojson::object>() &&
+         std::any_of(fields.begin(), fields.end(), [&](const auto& f) {
+           return !props.contains(f.first);
+         });
+}
+
+// Keep declared field shapes on the additional path. The original choice still handles
+// references, string predicates, and the other branch-specific constraints.
+static picojson::value QwenChoiceField(const picojson::value& schema) {
+  picojson::object shape;
+  if (!schema.is<picojson::object>()) return picojson::value(std::move(shape));
+  for (const char* key : {"enum", "const"}) {
+    if (schema.contains(key)) shape[key] = schema.get(key);
+  }
+  const auto& type = schema.get("type");
+  if (type.is<std::string>()) shape["type"] = type;
+  if (type == picojson::value("object")) {
+    if (schema.get("properties").is<picojson::object>()) {
+      picojson::object properties;
+      const auto& fields = schema.get("properties").get<picojson::object>();
+      for (const auto& key : fields.ordered_keys())
+        properties[key] = QwenChoiceField(fields.at(key));
+      shape["properties"] = picojson::value(std::move(properties));
+    }
+    const auto& additional = schema.get("additionalProperties");
+    shape["additionalProperties"] = additional.is<bool>() ? additional : picojson::value(true);
+    const auto& required = schema.get("required");
+    if (required.is<picojson::array>() &&
+        std::all_of(
+            required.get<picojson::array>().begin(),
+            required.get<picojson::array>().end(),
+            [](const auto& key) { return key.template is<std::string>(); }
+        ))
+      shape["required"] = required;
+  } else if (type == picojson::value("array")) {
+    shape["items"] = QwenChoiceField(schema.get("items"));
+  }
+  return picojson::value(std::move(shape));
 }
 
 Result<AnyOfSpec, SchemaError> SchemaParser::ParseAnyOf(
@@ -1540,33 +1766,62 @@ Result<AnyOfSpec, SchemaError> SchemaParser::ParseAnyOf(
     spec.options.push_back(std::move(option_result).Unwrap());
     ++idx;
   }
+  if (config_.json_format != JSONFormat::kQwenXML || !schema.count("type") ||
+      schema.at("type") != picojson::value("object") || !schema.count("properties") ||
+      !schema.at("properties").is<picojson::object>())
+    return ResultOk(std::move(spec));
+
+  const auto& arms = schema.at(keyword).get<picojson::array>();
+  const auto& fields = schema.at("properties").get<picojson::object>();
+  std::vector<size_t> partial;
+  for (size_t i = 0; i < arms.size(); ++i) {
+    if (std::holds_alternative<AnySpec>(spec.options[i]->spec)) return ResultOk(std::move(spec));
+    if (IsPartialObjectArm(arms[i], fields)) partial.push_back(i);
+  }
+  if (partial.empty()) return ResultOk(std::move(spec));
+  // TODO: Remove this widening once Qwen XML applies parent object constraints to each arm.
+  auto shape = QwenChoiceField(picojson::value(schema));
+  auto parsed = ParseObject(shape.get<picojson::object>());
+  if (parsed.IsErr()) {
+    XGRAMMAR_LOG(WARNING) << "Qwen XML " << keyword
+                          << " adds an open object fallback: " << parsed.ErrRef().what();
+    ObjectSpec open;
+    open.allow_additional_properties = true;
+    spec.options.push_back(SchemaSpec::Make(std::move(open)));
+  } else if (partial.size() == arms.size()) {
+    spec.options.push_back(SchemaSpec::Make(std::move(parsed).Unwrap()));
+  } else {
+    for (size_t i : partial) {
+      auto branch = parsed.ValueRef();
+      const auto& arm = std::get<ObjectSpec>(spec.options[i]->spec);
+      branch.required.insert(arm.required.begin(), arm.required.end());
+      for (const auto& field : arm.properties) {
+        auto it =
+            std::find_if(branch.properties.begin(), branch.properties.end(), [&](const auto& f) {
+              return f.name == field.name;
+            });
+        if (it != branch.properties.end())
+          *it = field;
+        else if (branch.allow_additional_properties)
+          branch.properties.push_back(field);
+      }
+      spec.options.push_back(SchemaSpec::Make(std::move(branch)));
+    }
+  }
   return ResultOk(std::move(spec));
 }
 
 Result<OneOfSpec, SchemaError> SchemaParser::ParseOneOf(const picojson::object& schema) {
-  OneOfSpec spec;
   if (!schema.at("oneOf").is<picojson::array>()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "oneOf must be an array");
   }
-
   const auto& options = schema.at("oneOf").get<picojson::array>();
-  if (options.empty()) {
+  if (options.empty() || !TryProvePairwiseDisjointOneOf(options)) {
     return ResultErr<SchemaError>(SchemaErrorType::kUnsupportedSchema, kUnsupportedOneOfMessage);
   }
-
-  int idx = 0;
-  for (const auto& option : options) {
-    auto option_result = Parse(option, "case_" + std::to_string(idx));
-    if (option_result.IsErr()) return ResultErr(std::move(option_result).UnwrapErr());
-    spec.options.push_back(std::move(option_result).Unwrap());
-    ++idx;
-  }
-
-  if (!TryProvePairwiseDisjointOneOf(options)) {
-    return ResultErr<SchemaError>(SchemaErrorType::kUnsupportedSchema, kUnsupportedOneOfMessage);
-  }
-
-  return ResultOk(std::move(spec));
+  auto parsed = ParseAnyOf(schema, "oneOf");
+  if (parsed.IsErr()) return ResultErr(std::move(parsed).UnwrapErr());
+  return ResultOk(OneOfSpec{std::move(parsed).Unwrap().options});
 }
 
 Result<AllOfSpec, SchemaError> SchemaParser::ParseAllOf(const picojson::object& schema) {
@@ -1759,7 +2014,8 @@ JSONSchemaConverter::JSONSchemaConverter(
     bool any_whitespace,
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
-    bool any_order
+    bool any_order,
+    std::vector<std::string> excludes
 )
     : indent_manager_(
           indent,
@@ -1770,7 +2026,11 @@ JSONSchemaConverter::JSONSchemaConverter(
       ),
       any_whitespace_(any_whitespace),
       max_whitespace_cnt_(max_whitespace_cnt),
+      compact_separator_(
+          separators.has_value() ? separators->first : (any_whitespace ? "," : ", ")
+      ),
       any_order_(any_order),
+      excludes_(std::move(excludes)),
       ref_resolver_(std::move(ref_resolver)) {
   std::string colon_sep =
       separators.has_value() ? separators->second : (any_whitespace ? ":" : ": ");
@@ -1788,6 +2048,9 @@ Grammar JSONSchemaConverter::Convert(const SchemaSpecPtr& spec) {
   int32_t root_rule_id = builder_.AddEmptyRuleWithHint("root");
   std::string root_rule_name = builder_.GetRule(root_rule_id).name;
   uri_to_rule_id_[RefCacheKey("#")] = root_rule_id;
+  if (const auto* root_ref = std::get_if<RefSpec>(&spec->spec)) {
+    ResolveRefRejectingCycles(*root_ref, root_rule_name);
+  }
 
   // Check if the spec can be directly mapped to an existing rule
   auto cached_rule = GetCache(spec->cache_key);
@@ -1831,7 +2094,7 @@ void JSONSchemaConverter::AddBasicRules(const std::vector<std::string>& addition
   auto saved_indent_manager = indent_manager_;
   indent_manager_ = IndentManager(
       std::nullopt,
-      any_whitespace_ ? "," : ", ",
+      compact_separator_,
       any_whitespace_,
       any_whitespace_ ? max_whitespace_cnt_ : std::nullopt
   );
@@ -1884,6 +2147,10 @@ void JSONSchemaConverter::AddBasicRules(const std::vector<std::string>& addition
   indent_manager_ = saved_indent_manager;
 }
 
+// The content of a JSON string, escapes included, as RegexExpression parses it.
+static constexpr const char kJSONStringBodyRegex[] =
+    R"(([^"\\\x00-\x1f]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*)";
+
 void JSONSchemaConverter::AddHelperRules() {
   if (max_whitespace_cnt_.has_value()) {
     // Preserve historical helper-rule numbering after grammar optimization. The text parser
@@ -1920,6 +2187,11 @@ void JSONSchemaConverter::AddHelperRules() {
        Sequence({ByteString("\\"), RuleRef(kBasicEscape), string_sub_ref})}
   );
   builder_.UpdateRuleBody(kBasicStringSub, string_sub_body);
+  if (!excludes_.empty()) {
+    builder_.UpdateRuleBody(
+        kBasicStringSub, ExcludingString(kJSONStringBodyRegex, kBasicStringSub, true)
+    );
+  }
   int32_t closing_context =
       builder_.AddCharacterClass({{',', ','}, {'}', '}'}, {']', ']'}, {':', ':'}});
   builder_.UpdateLookaheadAssertion(
@@ -1933,6 +2205,13 @@ int32_t JSONSchemaConverter::Empty() {
     empty_expr_id_ = builder_.AddEmptyStr();
   }
   return *empty_expr_id_;
+}
+
+int32_t JSONSchemaConverter::Unsatisfiable() {
+  if (!unsatisfiable_expr_id_.has_value()) {
+    unsatisfiable_expr_id_ = builder_.AddCharacterClass({{0, 0x10ffff}}, true);
+  }
+  return *unsatisfiable_expr_id_;
 }
 
 int32_t JSONSchemaConverter::ByteString(const std::string& value) {
@@ -2116,6 +2395,17 @@ int32_t JSONSchemaConverter::GetKeyPatternExcluding(
   if (properties.empty()) {
     return KeyPatternExpression();
   }
+  if (!excludes_.empty()) {
+    std::vector<std::string> keys;
+    for (const auto& property : properties) {
+      auto encoded = picojson::value(property.name).serialize(false);
+      keys.push_back(encoded.substr(1, encoded.size() - 2));
+    }
+    return Sequence(
+        {ByteString("\""),
+         ExcludingString(kJSONStringBodyRegex, rule_name + "_addl_key", true, keys)}
+    );
+  }
 
   // Build trie from property names
   // TODO(linzhang): The trie only excludes the literal unescaped spelling of each property name.
@@ -2261,6 +2551,238 @@ int32_t JSONSchemaConverter::RegexExpression(
 
 // ==================== Generate Methods ====================
 
+void JSONSchemaConverter::WarnDroppedLengthConstraints(
+    const StringSpec& spec, const std::string& rule_name
+) const {
+  XGRAMMAR_LOG(WARNING) << "Ignoring the length constraints of string " << rule_name
+                        << " (minLength=" << spec.min_length << ", maxLength=" << spec.max_length
+                        << "): they are not applied together with JSONSchemaFormat.excludes";
+}
+
+bool JSONSchemaConverter::IsAllowedString(const std::string& text) const {
+  return std::none_of(excludes_.begin(), excludes_.end(), [&](const auto& excluded) {
+    return text.find(excluded) != std::string::npos;
+  });
+}
+
+bool JSONSchemaConverter::IsAllowedLiteral(const picojson::value& value, bool raw_string) const {
+  if (excludes_.empty()) return true;
+  if (value.is<std::string>()) {
+    if (raw_string) return IsAllowedString(value.get<std::string>());
+    auto encoded = value.serialize(false);
+    return IsAllowedString(encoded.substr(1, encoded.size() - 2));
+  }
+  if (value.is<picojson::array>()) {
+    for (const auto& item : value.get<picojson::array>()) {
+      if (!IsAllowedLiteral(item)) return false;
+    }
+  }
+  if (value.is<picojson::object>()) {
+    for (const auto& [key, item] : value.get<picojson::object>()) {
+      if (!IsAllowedLiteral(picojson::value(key)) || !IsAllowedLiteral(item)) return false;
+    }
+  }
+  return true;
+}
+
+bool JSONSchemaConverter::IsAllowedJSONLiteral(const std::string& json_value, bool raw_string)
+    const {
+  if (excludes_.empty()) return true;
+  picojson::value value;
+  XGRAMMAR_CHECK(picojson::parse(value, json_value).empty());
+  return IsAllowedLiteral(value, raw_string);
+}
+
+int32_t JSONSchemaConverter::ExcludingString(
+    const std::string& regex,
+    const std::string& rule_name,
+    bool close_json_string,
+    const std::vector<std::string>& excluded_keys
+) {
+  auto parsed = GrammarFSMBuilder::Regex(regex, false);
+  XGRAMMAR_CHECK(parsed.IsOk()) << "Cannot build the FSM of " << regex << ": "
+                                << std::move(parsed).UnwrapErr().what();
+  auto exclusion = GrammarFSMBuilder::TagDispatch({{}, false, excludes_});
+  XGRAMMAR_CHECK(exclusion.has_value()) << "Invalid JSONSchemaFormat.excludes";
+  auto intersected = FSMWithStartEnd::Intersect(std::move(parsed).Unwrap(), *exclusion);
+  XGRAMMAR_CHECK(intersected.IsOk()) << "Cannot intersect JSONSchemaFormat.excludes: "
+                                     << std::move(intersected).UnwrapErr().what();
+  auto fsm = std::move(intersected).Unwrap();
+  if (!excluded_keys.empty()) {
+    auto keys = TrieFSMBuilder::Build(excluded_keys, {});
+    XGRAMMAR_CHECK(keys.has_value());
+    auto other_keys = keys->Not();
+    XGRAMMAR_CHECK(other_keys.IsOk());
+    auto filtered = FSMWithStartEnd::Intersect(fsm, std::move(other_keys).Unwrap());
+    XGRAMMAR_CHECK(filtered.IsOk());
+    fsm = std::move(filtered).Unwrap();
+  }
+  // Do not emit paths that can never complete after exclusions. Otherwise a matcher
+  // could accept a forbidden alternative's prefix and reach an all-rejected mask later.
+  std::vector<std::vector<int>> predecessors(fsm.NumStates());
+  for (int state = 0; state < fsm.NumStates(); ++state) {
+    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+      predecessors[edge.target].push_back(state);
+    }
+  }
+  std::vector<bool> productive(fsm.NumStates(), false);
+  std::vector<int> worklist(fsm.GetEnds().begin(), fsm.GetEnds().end());
+  for (int state : worklist) productive[state] = true;
+  for (size_t index = 0; index < worklist.size(); ++index) {
+    for (int state : predecessors[worklist[index]]) {
+      if (!productive[state]) {
+        productive[state] = true;
+        worklist.push_back(state);
+      }
+    }
+  }
+  if (!productive[fsm.GetStart()]) {
+    return Unsatisfiable();
+  }
+
+  // Collapse UTF-8 paths into codepoint transitions before emitting character classes.
+  // Emitting individual continuation bytes as string literals would not round-trip through
+  // EBNF, whose escaped string literals represent Unicode codepoints rather than raw bytes.
+  struct CodepointRange {
+    int min, max, target;
+  };
+  using Ranges = std::vector<CodepointRange>;
+  auto merge_ranges = [](Ranges ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+      return std::tie(a.target, a.min, a.max) < std::tie(b.target, b.min, b.max);
+    });
+    Ranges merged;
+    for (const auto& range : ranges) {
+      if (!merged.empty() && merged.back().target == range.target &&
+          range.min <= merged.back().max + 1) {
+        merged.back().max = std::max(merged.back().max, range.max);
+      } else {
+        merged.push_back(range);
+      }
+    }
+    return merged;
+  };
+  auto append_ranges = [](Ranges* ranges, int min, int max, int shift, const CodepointRange& suffix
+                       ) {
+    if (suffix.min == 0 && suffix.max == (1 << shift) - 1) {
+      ranges->push_back({min << shift, (max << shift) | suffix.max, suffix.target});
+    } else {
+      for (int prefix = min; prefix <= max; ++prefix) {
+        ranges->push_back(
+            {(prefix << shift) | suffix.min, (prefix << shift) | suffix.max, suffix.target}
+        );
+      }
+    }
+  };
+  // Memoize suffixes so wide Unicode classes do not enumerate every codepoint.
+  std::map<std::pair<int, int>, Ranges> suffix_cache;
+  std::function<const Ranges&(int, int)> suffix_ranges = [&](int state,
+                                                             int remaining) -> const Ranges& {
+    auto [it, inserted] = suffix_cache.emplace(std::make_pair(state, remaining), Ranges{});
+    if (!inserted) return it->second;
+    Ranges ranges;
+    if (remaining == 0) {
+      ranges.push_back({0, 0, state});
+    } else {
+      for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+        if (!productive[edge.target]) continue;
+        XGRAMMAR_CHECK(edge.IsCharRange());
+        int min = std::max(edge.min, 0x80), max = std::min(edge.max, 0xbf);
+        if (min > max) continue;
+        for (const auto& suffix : suffix_ranges(edge.target, remaining - 1)) {
+          append_ranges(&ranges, min & 0x3f, max & 0x3f, 6 * (remaining - 1), suffix);
+        }
+      }
+    }
+    it->second = merge_ranges(std::move(ranges));
+    return it->second;
+  };
+
+  std::vector<int32_t> rules(fsm.NumStates(), -1);
+  std::vector<int> pending{fsm.GetStart()};
+  // Share complete fallback branches across key prefixes to reuse their token masks.
+  // The key contains the target state followed by every codepoint interval.
+  std::map<std::vector<int32_t>, int32_t> shared_key_continuations;
+  rules[fsm.GetStart()] = builder_.AddEmptyRuleWithHint(rule_name + "_exclude");
+  for (size_t index = 0; index < pending.size(); ++index) {
+    int state = pending[index];
+    Ranges ranges;
+    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+      if (!productive[edge.target]) continue;
+      XGRAMMAR_CHECK(edge.IsCharRange());
+      if (edge.min < 128) {
+        ranges.push_back({edge.min, std::min(edge.max, 127), edge.target});
+      }
+      const int leading_min[] = {0, 0xc2, 0xe0, 0xf0};
+      const int leading_max[] = {0, 0xdf, 0xef, 0xf4};
+      for (int remaining = 1; remaining <= 3; ++remaining) {
+        int min = std::max(edge.min, leading_min[remaining]);
+        int max = std::min(edge.max, leading_max[remaining]);
+        if (min > max) continue;
+        int mask = (1 << (6 - remaining)) - 1;
+        Ranges unicode_ranges;
+        for (const auto& suffix : suffix_ranges(edge.target, remaining)) {
+          append_ranges(&unicode_ranges, min & mask, max & mask, 6 * remaining, suffix);
+        }
+        // The byte FSM can contain non-canonical UTF-8 paths. Never turn an overlong
+        // encoding into a second transition for an ASCII character (bypassing exclusions).
+        const int codepoint_min[] = {0, 0x80, 0x800, 0x10000};
+        const int codepoint_max[] = {0, 0x7ff, 0xffff, 0x10ffff};
+        for (auto range : unicode_ranges) {
+          range.min = std::max(range.min, codepoint_min[remaining]);
+          range.max = std::min(range.max, codepoint_max[remaining]);
+          if (range.min <= range.max) ranges.push_back(range);
+        }
+      }
+    }
+    std::map<int, std::vector<GrammarBuilder::CharacterClassElement>> transitions;
+    for (const auto& range : merge_ranges(std::move(ranges))) {
+      transitions[range.target].push_back({range.min, range.max});
+    }
+    std::vector<int32_t> choices;
+    // Keep the closing quote on the accepting body states. A nullable body rule
+    // would otherwise finish at every character and force token masks to speculate
+    // across its parent rules. The quote is appended AFTER the exclusion intersection:
+    // it is JSON syntax, not string content subject to excludes.
+    if (fsm.IsEndState(state)) {
+      choices.push_back(close_json_string ? ByteString("\"") : Empty());
+    }
+    for (const auto& [target, codepoints] : transitions) {
+      if (rules[target] == -1) {
+        rules[target] = builder_.AddEmptyRuleWithHint(rule_name + "_exclude");
+        pending.push_back(target);
+      }
+      bool single_ascii = codepoints.size() == 1 && codepoints[0].lower == codepoints[0].upper &&
+                          codepoints[0].upper <= 0x7f;
+      // Keep self-loops local for the compiler's speculative string-mask fast path.
+      if (!excluded_keys.empty() && !single_ascii && target != state) {
+        std::vector<int32_t> key{target};
+        key.reserve(1 + codepoints.size() * 2);
+        for (const auto& range : codepoints) {
+          key.push_back(range.lower);
+          key.push_back(range.upper);
+        }
+        auto [it, inserted] = shared_key_continuations.emplace(std::move(key), -1);
+        if (inserted) {
+          it->second = builder_.AddRuleWithHint(
+              rule_name + "_exclude_continuation",
+              Sequence({builder_.AddCharacterClass(codepoints), RuleRef(rules[target])})
+          );
+        }
+        choices.push_back(RuleRef(it->second));
+      } else {
+        choices.push_back(Sequence({builder_.AddCharacterClass(codepoints), RuleRef(rules[target])})
+        );
+      }
+    }
+    if (choices.empty()) {
+      choices.push_back(Unsatisfiable());
+    }
+    builder_.UpdateRuleBody(rules[state], Choice(choices));
+  }
+  return RuleRef(rules[fsm.GetStart()]);
+}
+
 int32_t JSONSchemaConverter::GenerateInteger(
     const IntegerSpec& spec, const std::string& rule_name
 ) {
@@ -2403,12 +2925,20 @@ int32_t JSONSchemaConverter::GenerateString(const StringSpec& spec, const std::s
         {ByteString("\""), RegexExpression(*spec.pattern, /*json_string=*/true), ByteString("\"")}
     );
   }
-  // Check for length constraints
+  // Check for length constraints. They are dropped when there are exclusions: intersecting the
+  // unrolled bound with the exclusion automaton emits one rule per position and automaton state
+  // (about 18 rules per character for three markers), so the string keeps only the exclusions.
+  // Exclusions apply only to the strings without pattern and format above: those constraints
+  // are the schema's own contract for the string.
   if (spec.min_length != 0 || spec.max_length != -1) {
-    int32_t character =
-        builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
-    int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
-    return Sequence({ByteString("\""), body, ByteString("\"")});
+    if (!excludes_.empty()) {
+      WarnDroppedLengthConstraints(spec, rule_name);
+    } else {
+      int32_t character =
+          builder_.AddCharacterClass({{'"', '"'}, {'\\', '\\'}, {'\r', '\r'}, {'\n', '\n'}}, true);
+      int32_t body = Repeat(rule_name + "_characters", character, spec.min_length, spec.max_length);
+      return Sequence({ByteString("\""), body, ByteString("\"")});
+    }
   }
   // Default string
   return Sequence({ByteString("\""), RuleRef(kBasicStringSub)});
@@ -2522,6 +3052,9 @@ int32_t JSONSchemaConverter::GenerateArray(const ArraySpec& spec, const std::str
 int32_t JSONSchemaConverter::FormatPropertyKey(
     const std::string& key, const SchemaSpecPtr& schema
 ) {
+  if (!IsAllowedLiteral(picojson::value(key))) {
+    return Unsatisfiable();
+  }
   return ByteString(picojson::value(key).serialize());
 }
 
@@ -2543,6 +3076,25 @@ int32_t JSONSchemaConverter::FormatOtherProperty(
     const SchemaSpecPtr& schema
 ) {
   return Sequence({key_pattern_expr, colon_expr_id_, RuleRef(value_rule_id)});
+}
+
+int32_t JSONSchemaConverter::CreatePatternKeyRule(
+    const std::string& pattern, const std::string& rule_name_hint
+) {
+  // Build a key rule through GenerateString rather than spelling out a JSON string here. At the
+  // JSON root this still produces `"key"`, while XML-style converters override GenerateString to
+  // produce the unquoted key body expected inside their parameter wrappers.
+  StringSpec key_spec;
+  key_spec.pattern = pattern;
+  return CreateRule(
+      SchemaSpec::Make(std::move(key_spec), /*cache_key=*/"", rule_name_hint), rule_name_hint
+  );
+}
+
+int32_t JSONSchemaConverter::CreatePropertyNamesKeyRule(
+    const SchemaSpecPtr& property_names, const std::string& rule_name_hint
+) {
+  return CreateRule(property_names, rule_name_hint);
 }
 
 int32_t JSONSchemaConverter::GetPropertyWithNumberConstraints(
@@ -2599,6 +3151,23 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
     }
   }
 
+  // Track the required keys when there are few enough of them and the object has no bound on its
+  // number of entries. Otherwise only the number of entries is held.
+  std::vector<int32_t> required_items;
+  std::vector<int32_t> other_items;
+  for (size_t index = 0; index < items.size(); ++index) {
+    bool is_required = index < properties.size() && required.count(properties[index].name) != 0;
+    (is_required ? required_items : other_items).push_back(items[index]);
+  }
+  int num_required = static_cast<int>(required_items.size());
+  if (num_required > 0 && num_required <= kMaxTrackedRequiredKeys &&
+      required_items.size() == required.size() && max_properties == -1 &&
+      min_properties <= num_required) {
+    return GetAnyOrderRuleTrackingRequired(
+        required_items, other_items, rule_name, first_separator, middle_separator, last_separator
+    );
+  }
+
   int32_t item_rule_id = builder_.AddRuleWithHint(rule_name + "_item", Choice(items));
 
   // Repeat `item` between n = max(minProperties, #required) and m = maxProperties times; only the
@@ -2612,6 +3181,66 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
       rule_name
   );
   return Sequence({first_separator, RuleRef(item_rule_id), repeated_items, last_separator});
+}
+
+int32_t JSONSchemaConverter::GetAnyOrderRuleTrackingRequired(
+    const std::vector<int32_t>& required_items,
+    const std::vector<int32_t>& other_items,
+    const std::string& rule_name,
+    int32_t first_separator,
+    int32_t middle_separator,
+    int32_t last_separator
+) {
+  // The other entries may come anywhere and any number of times.
+  std::optional<int32_t> other_ref;
+  int32_t trailing_others = Empty();
+  if (!other_items.empty()) {
+    other_ref = RuleRef(builder_.AddRuleWithHint(rule_name + "_item", Choice(other_items)));
+    trailing_others =
+        Repeat(rule_name + "_properties", Sequence({middle_separator, *other_ref}), 0, -1);
+  }
+  // A required entry is a rule of its own, shared by every rule below that refers to it. Inlined
+  // into each of those rules it would be compiled once per rule.
+  std::vector<int32_t> required_refs;
+  for (size_t position = 0; position < required_items.size(); ++position) {
+    required_refs.push_back(RuleRef(builder_.AddRuleWithHint(
+        rule_name + "_required_" + std::to_string(position), required_items[position]
+    )));
+  }
+
+  // Two rules for each non-empty set of required keys still to come (a bit mask): missing[mask]
+  // is the next entry followed by the rest of the object, and next[mask] is the separator
+  // followed by missing[mask]. The separator has a rule of its own rather than starting every
+  // alternative of missing[mask], because alternatives only share their leading characters when
+  // those are plain text: with whitespace in the separator, every alternative would keep its own
+  // copy of the separator's states and token masks.
+  const uint32_t all = (1u << required_refs.size()) - 1;
+  std::vector<int32_t> missing(all + 1, -1);
+  std::vector<int32_t> next(all + 1, -1);
+  for (uint32_t mask = 1; mask <= all; ++mask) {
+    missing[mask] = builder_.AddEmptyRuleWithHint(rule_name + "_missing_" + std::to_string(mask));
+    next[mask] = builder_.AddRuleWithHint(
+        rule_name + "_next_" + std::to_string(mask),
+        Sequence({middle_separator, RuleRef(missing[mask])})
+    );
+  }
+  for (uint32_t mask = 1; mask <= all; ++mask) {
+    std::vector<int32_t> choices;
+    for (size_t position = 0; position < required_refs.size(); ++position) {
+      if (mask & (1u << position)) {
+        uint32_t still_missing = mask & ~(1u << position);
+        choices.push_back(Sequence(
+            {required_refs[position],
+             still_missing == 0 ? trailing_others : RuleRef(next[still_missing])}
+        ));
+      }
+    }
+    if (other_ref.has_value()) {
+      choices.push_back(Sequence({*other_ref, RuleRef(next[mask])}));
+    }
+    builder_.UpdateRuleBody(missing[mask], Choice(choices));
+  }
+  return Sequence({first_separator, RuleRef(missing[all]), last_separator});
 }
 
 int32_t JSONSchemaConverter::GetPartialRuleForProperties(
@@ -2927,18 +3556,6 @@ int32_t JSONSchemaConverter::GenerateObject(
   bool could_be_empty = false;
   int32_t content = Empty();
 
-  // Build a key rule through GenerateString rather than spelling out a JSON string here. At the
-  // JSON root this still produces `"key"`, while XML-style converters override GenerateString to
-  // produce the unquoted key body expected inside their parameter wrappers.
-  auto create_pattern_key_rule = [&](const std::string& pattern,
-                                     const std::string& rule_name_hint) -> int32_t {
-    StringSpec key_spec;
-    key_spec.pattern = pattern;
-    return CreateRule(
-        SchemaSpec::Make(std::move(key_spec), /*cache_key=*/"", rule_name_hint), rule_name_hint
-    );
-  };
-
   if (!spec.properties.empty() && (!spec.pattern_properties.empty() || spec.property_names)) {
     // Case 1a: properties coexist with patternProperties and/or propertyNames.
     // Use GetPartialRuleForProperties for named properties, and build
@@ -2953,7 +3570,7 @@ int32_t JSONSchemaConverter::GenerateObject(
       for (size_t index = 0; index < spec.pattern_properties.size(); ++index) {
         const auto& pattern_property = spec.pattern_properties[index];
         std::string pattern_suffix = "pp_" + std::to_string(index);
-        int32_t key_rule_id = create_pattern_key_rule(
+        int32_t key_rule_id = CreatePatternKeyRule(
             pattern_property.pattern, rule_name + "_" + pattern_suffix + "_key"
         );
         int32_t value_rule_id =
@@ -2979,7 +3596,7 @@ int32_t JSONSchemaConverter::GenerateObject(
       // propertyNames constrains keys of additional properties.
       // Only apply when additional properties are allowed - when additionalProperties
       // is false, no extra keys beyond named properties should be permitted.
-      int32_t key_rule_id = CreateRule(spec.property_names, rule_name + "_name");
+      int32_t key_rule_id = CreatePropertyNamesKeyRule(spec.property_names, rule_name + "_name");
       int32_t value_rule_id = CreateRule(effective_additional, rule_name + "_" + effective_suffix);
       additional_override = FormatOtherProperty(
           RuleRef(key_rule_id),
@@ -3012,7 +3629,7 @@ int32_t JSONSchemaConverter::GenerateObject(
         for (size_t index = 0; index < spec.pattern_properties.size(); ++index) {
           const auto& pattern_property = spec.pattern_properties[index];
           std::string pattern_suffix = "prop_" + std::to_string(index);
-          int32_t key_rule_id = create_pattern_key_rule(
+          int32_t key_rule_id = CreatePatternKeyRule(
               pattern_property.pattern, rule_name + "_" + pattern_suffix + "_key"
           );
           int32_t value_rule_id =
@@ -3029,7 +3646,7 @@ int32_t JSONSchemaConverter::GenerateObject(
           ));
         }
       } else {
-        int32_t key_rule_id = CreateRule(spec.property_names, rule_name + "_name");
+        int32_t key_rule_id = CreatePropertyNamesKeyRule(spec.property_names, rule_name + "_name");
         // propertyNames constrains only the key, so a typed additionalProperties
         // schema still applies to the value (issue #826).
         int32_t value_rule_id;
@@ -3125,17 +3742,27 @@ int32_t JSONSchemaConverter::EmptyObjectContentExpression(bool) {
 }
 
 int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string& rule_name) {
-  return Choice(
-      {RuleRef(kBasicNumber),
-       RuleRef(kBasicString),
-       RuleRef(kBasicBoolean),
-       RuleRef(kBasicNull),
-       RuleRef(kBasicArray),
-       RuleRef(kBasicObject)}
-  );
+  std::vector<int32_t> choices = {
+      RuleRef(kBasicString),
+      RuleRef(kBasicBoolean),
+      RuleRef(kBasicNull),
+      RuleRef(kBasicArray),
+      RuleRef(kBasicObject)
+  };
+  if (!spec.constrain_number) {
+    choices.insert(choices.begin(), RuleRef(kBasicNumber));
+  } else if (spec.numeric_schema) {
+    choices.insert(
+        choices.begin(), RuleRef(CreateRule(spec.numeric_schema, rule_name + "_number"))
+    );
+  }
+  return Choice(choices);
 }
 
 int32_t JSONSchemaConverter::GenerateConst(const ConstSpec& spec, const std::string& rule_name) {
+  if (!IsAllowedJSONLiteral(spec.json_value)) {
+    return Unsatisfiable();
+  }
   return ByteString(spec.json_value);
 }
 
@@ -3145,7 +3772,12 @@ int32_t JSONSchemaConverter::GenerateEnum(const EnumSpec& spec, const std::strin
   std::vector<int32_t> values;
   values.reserve(spec.json_values.size());
   for (const auto& value : spec.json_values) {
-    values.push_back(ByteString(value));
+    if (IsAllowedJSONLiteral(value)) {
+      values.push_back(ByteString(value));
+    }
+  }
+  if (values.empty()) {
+    return Unsatisfiable();
   }
   return Choice(values);
 }
@@ -3161,16 +3793,43 @@ SchemaSpecPtr JSONSchemaConverter::ResolveRefSchema(
 
 std::string JSONSchemaConverter::RefCacheKey(const std::string& uri) const { return uri; }
 
+SchemaSpecPtr JSONSchemaConverter::ResolveRefRejectingCycles(
+    const RefSpec& spec, const std::string& rule_name
+) {
+  // Resolve `spec`, then follow any further pure $ref hops. A chain that returns to a $ref
+  // already on it without passing through any schema content would only yield self-referencing
+  // rules (R ::= R), i.e. a grammar that accepts nothing, so reject it as a schema error instead.
+  SchemaSpecPtr resolved = ResolveRefSchema(spec, rule_name);
+  std::vector<std::string> chain{spec.uri};
+  std::unordered_set<std::string> on_chain{spec.uri};
+  SchemaSpecPtr target = resolved;
+  while (const auto* next_ref = std::get_if<RefSpec>(&target->spec)) {
+    // The rest of the chain was walked before and ends in schema content.
+    if (acyclic_ref_uris_.count(next_ref->uri)) break;
+    bool seen = !on_chain.insert(next_ref->uri).second;
+    chain.push_back(next_ref->uri);
+    if (seen) {
+      std::string chain_str;
+      for (const auto& uri : chain) chain_str += (chain_str.empty() ? "" : " -> ") + uri;
+      XGRAMMAR_LOG(FATAL) << "Circular $ref chain with no schema content: " << chain_str;
+    }
+    target = ResolveRefSchema(*next_ref, rule_name);
+  }
+  acyclic_ref_uris_.insert(chain.begin(), chain.end());
+  return resolved;
+}
+
 int32_t JSONSchemaConverter::GenerateRef(const RefSpec& spec, const std::string& rule_name) {
   const std::string cache_key = RefCacheKey(spec.uri);
   // First check if we have a direct URI mapping (for circular references)
   if (uri_to_rule_id_.count(cache_key)) {
     return RuleRef(uri_to_rule_id_[cache_key]);
   }
+  SchemaSpecPtr resolved = ResolveRefRejectingCycles(spec, rule_name);
 
   // Derive rule name from URI path (like original URIToRule) so that the same
-  // $ref always gets the same rule name, and allocate before resolving to prevent
-  // dead recursion when the ref target contains a ref back.
+  // $ref always gets the same rule name, and allocate before generating the body
+  // so that a ref back to this one inside the target resolves to the allocated rule.
   std::string rule_name_hint = "ref";
   if (spec.uri.size() >= 2 && spec.uri[0] == '#' && spec.uri[1] == '/') {
     std::string new_rule_name_prefix;
@@ -3196,7 +3855,6 @@ int32_t JSONSchemaConverter::GenerateRef(const RefSpec& spec, const std::string&
   int32_t allocated_rule_id = builder_.AddEmptyRuleWithHint(rule_name_hint);
   std::string allocated_rule_name = builder_.GetRule(allocated_rule_id).name;
   uri_to_rule_id_[cache_key] = allocated_rule_id;
-  SchemaSpecPtr resolved = ResolveRefSchema(spec, allocated_rule_name);
   builder_.UpdateRuleBody(allocated_rule_id, GenerateFromSpec(resolved, allocated_rule_name));
   if (!resolved->cache_key.empty()) {
     AddCache(resolved->cache_key, allocated_rule_id);
@@ -3246,15 +3904,20 @@ int32_t JSONSchemaConverter::GenerateTypeArray(
 
 // ==================== Static Helper Methods ====================
 
-std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(const std::string& format
+std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(
+    const std::string& format, bool raw_string
 ) {
-  static const auto regex_map = []() -> std::unordered_map<std::string, std::string> {
+  static const auto build_regex_map = [](bool raw_string
+                                      ) -> std::unordered_map<std::string, std::string> {
     std::unordered_map<std::string, std::string> m;
 
     std::string atext = "[\\w!#$%&'*+/=?^`{|}~-]";
     std::string dot_string = "(" + atext + "+(\\." + atext + "+)*)";
+    std::string quote = raw_string ? "\"" : "\\\\\"";
+    std::string quoted_pair =
+        raw_string ? R"(\\[\x20-\x7E])" : R"(\\\\([\x20-\x21\x23-\x5B\x5D-\x7E]|\\\"|\\\\))";
     std::string quoted_string =
-        "\\\\\"(\\\\[\\x20-\\x7E]|[\\x20\\x21\\x23-\\x5B\\x5D-\\x7E])*\\\\\"";
+        quote + "(" + quoted_pair + "|[\\x20\\x21\\x23-\\x5B\\x5D-\\x7E])*" + quote;
     std::string domain =
         "([A-Za-z0-9]([\\-A-Za-z0-9]*[A-Za-z0-9])?)((\\.[A-Za-z0-9][\\-A-Za-z0-9]*[A-Za-z0-9])*"
         ")";
@@ -3336,13 +3999,19 @@ std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(const s
     std::string expression = "\\{(" + op + ")?" + variable_list + "\\}";
     m["uri-template"] = "^(" + literals + "|" + expression + ")*$";
 
-    m["json-pointer"] = "^(/([\\x00-\\x2E]|[\\x30-\\x7D]|[\\x7F-\\U0010FFFF]|~[01])*)*$";
-    m["relative-json-pointer"] =
-        "^(0|[1-9][0-9]*)(#|(/([\\x00-\\x2E]|[\\x30-\\x7D]|[\\x7F-\\U0010FFFF]|~[01])*)*)$";
+    std::string pointer_char =
+        raw_string
+            ? R"(([\x00-\x2E]|[\x30-\x7D]|[\x7F-\U0010FFFF]|~[01]))"
+            : R"(([\x20-\x21\x23-\x2E]|[\x30-\x5B\x5D-\x7D]|[\x7F-\U0010FFFF]|\\[\"\\/bfnrt]|\\u00[01][0-9A-Fa-f]|~[01]))";
+    m["json-pointer"] = "^(/" + pointer_char + "*)*$";
+    m["relative-json-pointer"] = "^(0|[1-9][0-9]*)(#|(/" + pointer_char + "*)*)$";
 
     return m;
-  }();
+  };
 
+  static const auto json_regex_map = build_regex_map(false);
+  static const auto raw_regex_map = build_regex_map(true);
+  const auto& regex_map = raw_string ? raw_regex_map : json_regex_map;
   auto it = regex_map.find(format);
   if (it == regex_map.end()) {
     return std::nullopt;
@@ -3373,6 +4042,7 @@ const std::unordered_map<JSONFormat, XMLToolCallingConverter::XMLWrapper>
         {JSONFormat::kGlmXML, converter_ext::GetGLMXMLWrapper()},
         {JSONFormat::kCohereXML, converter_ext::GetCohereXMLWrapper()},
         {JSONFormat::kKimiK3XML, converter_ext::GetKimiK3XMLWrapper()},
+        {JSONFormat::kMuseXML, converter_ext::GetMuseXMLWrapper()},
 };
 
 XMLToolCallingConverter::XMLToolCallingConverter(
@@ -3382,14 +4052,30 @@ XMLToolCallingConverter::XMLToolCallingConverter(
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
     JSONFormat json_format,
-    bool any_order
+    bool any_order,
+    std::vector<std::string> excludes
 )
     : JSONSchemaConverter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          std::move(excludes)
       ),
       json_format_(json_format),
       nested_object_level_(0),
-      xml_wrapper_(kKeyWrapperMap.at(json_format)) {}
+      xml_wrapper_(kKeyWrapperMap.at(json_format)) {
+  // XML formatting can add whitespace outside a constrained raw string's rule.
+  // Reject exclusions that could straddle that boundary instead of silently bypassing them.
+  auto is_padding = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  for (const auto& excluded : excludes_) {
+    XGRAMMAR_CHECK(
+        excluded.empty() || (!is_padding(excluded.front()) && !is_padding(excluded.back()))
+    ) << "XML JSONSchemaFormat.excludes must not start or end with formatting whitespace";
+  }
+}
 
 Grammar XMLToolCallingConverter::Convert(const SchemaSpecPtr& spec) {
   nested_object_level_ = 0;
@@ -3495,8 +4181,11 @@ void XMLToolCallingConverter::AddBasicRules() {
 
   // The outer part, xml format, is at level 1.
   nested_object_level_ = 1;
-  // Add XML string rule
-  builder_.UpdateRuleBody(kXMLString, TagDispatch(false, {xml_wrapper_.parameter_suffix}));
+  // Keep the unrestricted raw body as a single TagDispatch. The argument suffix is matched
+  // by the enclosing property rule, outside this body's exclusion scope.
+  auto string_excludes = excludes_;
+  string_excludes.push_back(xml_wrapper_.parameter_suffix);
+  builder_.UpdateRuleBody(kXMLString, TagDispatch(false, std::move(string_excludes)));
   AddCache(kStringCacheKey, builder_.GetRuleId(kXMLString));
 
   // Add XML any rule
@@ -3516,10 +4205,12 @@ void XMLToolCallingConverter::AddBasicRules() {
   // Add XML variable name rule
   builder_.UpdateRuleBody(
       kXMLVariableName,
-      Sequence(
-          {builder_.AddCharacterClass({{'a', 'z'}, {'A', 'Z'}, {'_', '_'}}),
-           builder_.AddCharacterClassStar({{'a', 'z'}, {'A', 'Z'}, {'0', '9'}, {'_', '_'}})}
-      )
+      !excludes_.empty()
+          ? ExcludingString("[a-zA-Z_][a-zA-Z0-9_]*", kXMLVariableName, false)
+          : Sequence(
+                {builder_.AddCharacterClass({{'a', 'z'}, {'A', 'Z'}, {'_', '_'}}),
+                 builder_.AddCharacterClassStar({{'a', 'z'}, {'A', 'Z'}, {'0', '9'}, {'_', '_'}})}
+            )
   );
 }
 
@@ -3557,12 +4248,8 @@ int32_t XMLToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
   if (nested_object_level_ <= 1) {
-    if (!spec.pattern.has_value() && !spec.format.has_value() && spec.min_length == 0 &&
-        spec.max_length == -1) {
-      return RuleRef(kXMLString);
-    }
     if (spec.format.has_value()) {
-      auto regex = JSONFormatToRegexPattern(*spec.format);
+      auto regex = JSONFormatToRegexPattern(*spec.format, /*raw_string=*/true);
       if (regex.has_value()) {
         return RegexExpression(*regex, false, true);
       }
@@ -3570,12 +4257,25 @@ int32_t XMLToolCallingConverter::GenerateString(
     if (spec.pattern.has_value()) {
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
-    return Repeat(
-        rule_name + "_characters",
-        builder_.AddCharacterClass({{0, 0x10ffff}}),
-        spec.min_length,
-        spec.max_length
-    );
+    const bool bounded = spec.min_length != 0 || spec.max_length != -1;
+    if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
+      return GenerateGLMBoundedString(spec, rule_name);
+    }
+    // Without exclusions, a length bound or an unrecognized format keeps the plain repetition.
+    if (excludes_.empty() && (bounded || spec.format.has_value())) {
+      return Repeat(
+          rule_name + "_characters",
+          builder_.AddCharacterClass({{0, 0x10ffff}}),
+          spec.min_length,
+          spec.max_length
+      );
+    }
+    // With exclusions the raw string keeps only the exclusions: length constraints are dropped
+    // (see JSONSchemaConverter::GenerateString) and an unrecognized format is unconstrained.
+    if (bounded) {
+      WarnDroppedLengthConstraints(spec, rule_name);
+    }
+    return RuleRef(kXMLString);
   }
   return JSONSchemaConverter::GenerateString(spec, rule_name);
 }
@@ -3627,6 +4327,9 @@ int32_t XMLToolCallingConverter::GenerateConst(
     }
   }
   if (nested_object_level_ <= 1) {
+    if (!IsAllowedJSONLiteral(spec.json_value, /*raw_string=*/true)) {
+      return Unsatisfiable();
+    }
     return ByteString(XMLValue(spec.json_value));
   }
   return JSONSchemaConverter::GenerateConst(spec, rule_name);
@@ -3646,6 +4349,18 @@ int32_t XMLToolCallingConverter::GenerateEnum(const EnumSpec& spec, const std::s
   return JSONSchemaConverter::GenerateEnum(spec, rule_name);
 }
 
+std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) const {
+  // Escape a parameter name the way the model's chat template renders it inside the key wrapper.
+  switch (json_format_) {
+    case JSONFormat::kKimiK3XML:
+      return converter_ext::EscapeKimiK3AttrValue(value);
+    case JSONFormat::kMuseXML:
+      return converter_ext::EscapeMuseAttrValue(value);
+    default:
+      return value;
+  }
+}
+
 int32_t XMLToolCallingConverter::FormatPropertyKey(
     const std::string& key, const SchemaSpecPtr& schema
 ) {
@@ -3656,9 +4371,12 @@ int32_t XMLToolCallingConverter::FormatPropertyKey(
     if (json_format_ == JSONFormat::kKimiK3XML) {
       pinned_type = GetRenderedJSONType(schema);
     }
+    const std::string rendered_key = EscapeAttrValue(key);
+    if (!IsAllowedString(rendered_key)) {
+      return Unsatisfiable();
+    }
     return Sequence(
-        {ByteString(xml_wrapper_.key_wrapper_prefix + EscapeAttrValue(key)),
-         XMLKeySuffix(pinned_type)}
+        {ByteString(xml_wrapper_.key_wrapper_prefix + rendered_key), XMLKeySuffix(pinned_type)}
     );
   }
   return JSONSchemaConverter::FormatPropertyKey(key, schema);
@@ -3673,6 +4391,9 @@ int32_t XMLToolCallingConverter::FormatProperty(
 ) {
   if (nested_object_level_ <= 1) {
     if (json_format_ == JSONFormat::kDeepSeekXML || json_format_ == JSONFormat::kDeepSeekV41XML) {
+      if (!IsAllowedString(key)) {
+        return Unsatisfiable();
+      }
       return Sequence(
           {ByteString(xml_wrapper_.key_wrapper_prefix + key),
            FormatDeepSeekParamSuffix(schema, value_rule_id)}
@@ -3685,7 +4406,9 @@ int32_t XMLToolCallingConverter::FormatProperty(
     }
     // xml_string already accepts whitespace. Adding whitespace repetitions around it preserves the
     // language but creates one Earley state for every possible split with the string body.
-    if (value_rule_id == builder_.GetRuleId(kXMLString)) {
+    if (json_format_ == JSONFormat::kGlmXML) {
+      elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
       elements.push_back(WhitespaceExpression());
@@ -3724,7 +4447,17 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
       elements.push_back(WhitespaceExpression());
       elements.push_back(ByteString(xml_wrapper_.value_wrapper_prefix));
     }
-    if (value_rule_id == builder_.GetRuleId(kXMLString)) {
+    if (json_format_ == JSONFormat::kQwenXML && nested_object_level_ == 1 && excludes_.empty() &&
+        schema && std::holds_alternative<AnySpec>(schema->spec)) {
+      // A raw XML string already consumes its surrounding whitespace.
+      const int32_t containers = Choice({RuleRef(kBasicArray), RuleRef(kBasicObject)});
+      elements.push_back(Choice(
+          {RuleRef(kXMLString),
+           Sequence({WhitespaceExpression(), containers, WhitespaceExpression()})}
+      ));
+    } else if (json_format_ == JSONFormat::kGlmXML) {
+      elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
       elements.push_back(WhitespaceExpression());
@@ -3773,7 +4506,8 @@ std::optional<int32_t> XMLToolCallingConverter::GetCache(const std::string& key)
   if (key.empty()) {
     return std::nullopt;
   }
-  if ((json_format_ == JSONFormat::kDeepSeekXML || json_format_ == JSONFormat::kDeepSeekV41XML) &&
+  if ((json_format_ == JSONFormat::kQwenXML || json_format_ == JSONFormat::kDeepSeekXML ||
+       json_format_ == JSONFormat::kDeepSeekV41XML || json_format_ == JSONFormat::kMuseXML) &&
       nested_object_level_ == 0 && key == "{}") {
     // Unconstrained tool arguments are an XML parameter list, not one parameter's raw value.
     return rule_cache_manager_.GetCache(kObjectCacheKey, 0);
@@ -4612,6 +5346,8 @@ std::optional<JSONFormat> JSONFormatFromString(const std::string& format) {
       {"glm_xml", JSONFormat::kGlmXML},
       {"cohere_xml", JSONFormat::kCohereXML},
       {"kimi_k3_xml", JSONFormat::kKimiK3XML},
+      {"gemma", JSONFormat::kGemma},
+      {"muse_xml", JSONFormat::kMuseXML},
   };
   auto it = kNameToFormat.find(format);
   if (it == kNameToFormat.end()) {
@@ -4628,7 +5364,8 @@ Grammar JSONSchemaToGrammar(
     bool strict_mode,
     std::optional<int> max_whitespace_cnt,
     bool any_order,
-    JSONFormat json_format
+    JSONFormat json_format,
+    std::vector<std::string> excludes
 ) {
   picojson::value schema_value;
   std::string error = ParseJSON(schema_value, schema);
@@ -4656,7 +5393,8 @@ Grammar JSONSchemaToGrammar(
           any_whitespace,
           max_whitespace_cnt,
           std::move(ref_resolver),
-          any_order
+          any_order,
+          std::move(excludes)
       );
       return converter.Convert(spec);
     }
@@ -4665,7 +5403,8 @@ Grammar JSONSchemaToGrammar(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
-    case JSONFormat::kKimiK3XML: {
+    case JSONFormat::kKimiK3XML:
+    case JSONFormat::kMuseXML: {
       XMLToolCallingConverter converter(
           indent,
           std::move(separators),
@@ -4673,11 +5412,14 @@ Grammar JSONSchemaToGrammar(
           max_whitespace_cnt,
           std::move(ref_resolver),
           json_format,
-          any_order
+          any_order,
+          std::move(excludes)
       );
       return converter.Convert(spec);
     }
     case JSONFormat::kMiniMaxM3XML: {
+      XGRAMMAR_CHECK(excludes.empty())
+          << "JSONSchemaFormat.excludes is not supported for minimax_m3_xml";
       MiniMaxM3XMLToolCallingConverter converter(
           indent,
           std::move(separators),
@@ -4689,6 +5431,8 @@ Grammar JSONSchemaToGrammar(
       return converter.Convert(spec);
     }
     case JSONFormat::kCohereXML: {
+      XGRAMMAR_CHECK(excludes.empty())
+          << "JSONSchemaFormat.excludes is not supported for cohere_xml";
       CohereXMLToolCallingConverter converter(
           indent,
           std::move(separators),
@@ -4696,6 +5440,18 @@ Grammar JSONSchemaToGrammar(
           max_whitespace_cnt,
           std::move(ref_resolver),
           any_order
+      );
+      return converter.Convert(spec);
+    }
+    case JSONFormat::kGemma: {
+      GemmaToolCallingConverter converter(
+          indent,
+          std::move(separators),
+          any_whitespace,
+          max_whitespace_cnt,
+          std::move(ref_resolver),
+          any_order,
+          std::move(excludes)
       );
       return converter.Convert(spec);
     }
@@ -4770,7 +5526,8 @@ std::string JSONSchemaToEBNF(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
-    case JSONFormat::kKimiK3XML: {
+    case JSONFormat::kKimiK3XML:
+    case JSONFormat::kMuseXML: {
       XMLToolCallingConverter converter(
           indent,
           separators,
@@ -4790,6 +5547,12 @@ std::string JSONSchemaToEBNF(
     }
     case JSONFormat::kCohereXML: {
       CohereXMLToolCallingConverter converter(
+          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+      );
+      return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
+    }
+    case JSONFormat::kGemma: {
+      GemmaToolCallingConverter converter(
           indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();

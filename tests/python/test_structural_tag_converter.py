@@ -195,12 +195,12 @@ xml_string ::= TagDispatch(
   excludes=("</parameter>")
 )
 xml_any ::= ((xml_string) | (basic_array) | (basic_object))
-xml_object ::= ("" | ([ \n\r\t]* "<parameter=" xml_variable_name ">" [ \n\r\t]* xml_any [ \n\r\t]* "</parameter>" xml_object_properties{0, -1} [ \n\r\t]*))
+xml_object ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" xml_object_2 "</parameter>" xml_object_properties{0, -1} [ \n\r\t]*) | (""))
 xml_variable_name ::= (([a-zA-Z_] [a-zA-Z0-9_]*))
 basic_number_digits ::= (([0-9]))
 basic_array_items ::= (([ \n\r\t]* "," [ \n\r\t]* basic_any))
 basic_object_properties ::= (([ \n\r\t]* "," [ \n\r\t]* basic_string [ \n\r\t]* ":" [ \n\r\t]* basic_any))
-xml_object_properties ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" [ \n\r\t]* xml_any [ \n\r\t]* "</parameter>"))
+xml_object_properties ::= (([ \n\r\t]* "<parameter=" xml_variable_name ">" xml_object_properties_2 "</parameter>"))
 root_0 ::= (([ \n\r\t]* "<parameter=name" ">" xml_string "</parameter>" root_part_0 [ \n\r\t]*))
 root_prop_1 ::= (("0") | (root_prop_1_1 [1-9] [0-9]*))
 root_part_0 ::= (([ \n\r\t]* "<parameter=age" ">" [ \n\r\t]* root_prop_1 [ \n\r\t]* "</parameter>"))
@@ -210,6 +210,10 @@ basic_number_2 ::= (("0") | ([1-9] [0-9]*))
 basic_number_3 ::= ("" | ("." basic_number_digits{1, -1}))
 basic_number_4 ::= ("" | ([+\-]))
 basic_number_5 ::= ("" | ([eE] basic_number_4 basic_number_digits{1, -1}))
+xml_object_1 ::= ((basic_array) | (basic_object))
+xml_object_2 ::= ((xml_string) | ([ \n\r\t]* xml_object_1 [ \n\r\t]*))
+xml_object_properties_1 ::= ((basic_array) | (basic_object))
+xml_object_properties_2 ::= ((xml_string) | ([ \n\r\t]* xml_object_properties_1 [ \n\r\t]*))
 root_prop_1_1 ::= ("" | ("-"))
 root ::= ((root_0))
 """,
@@ -1165,6 +1169,45 @@ def test_ebnf_grammar_format(
     check_stag_with_instance(stag_format, instance, is_accepted)
 
 
+lark_grammar_stag_grammar = [
+    (
+        {
+            "type": "grammar",
+            "grammar": 'start: "Hello!" number\nnumber: /[0-9]+/',
+            "syntax": "lark",
+        },
+        r"""root_3 ::= (("Hello!" number))
+number ::= ((root_0))
+root_0 ::= ((root_1))
+root_1 ::= (([0-9] root_1) | ([0-9]))
+root ::= ((root_3))
+""",
+    )
+]
+
+
+@pytest.mark.parametrize("stag_format, expected_grammar", lark_grammar_stag_grammar)
+@pytest.mark.parametrize("instance, is_accepted", ebnf_grammar_instance_is_accepted)
+def test_lark_grammar_format(
+    stag_format: Dict[str, Any], expected_grammar: str, instance: str, is_accepted: bool
+):
+    check_stag_with_grammar(stag_format, expected_grammar)
+    check_stag_with_instance(stag_format, instance, is_accepted)
+
+
+def test_lark_grammar_format_resolves_special_tokens_with_compiler_tokenizer():
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(["a", "<|tool|>", "b"]))
+    structural_tag = {
+        "type": "structural_tag",
+        "format": {"type": "grammar", "grammar": 'start: <|tool|> "a"', "syntax": "lark"},
+    }
+    compiled = compiler.compile_structural_tag(json.dumps(structural_tag))
+
+    matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+    assert matcher.accept_token(1) and matcher.accept_token(0) and matcher.is_terminated()
+    assert not xgr.GrammarMatcher(compiled).accept_token(0)
+
+
 regex_stag_grammar = [
     (
         {"type": "regex", "pattern": "Hello![0-9]+"},
@@ -1783,10 +1826,11 @@ tags_with_separator_stag_grammar = [
         0,
         _get_tags_with_separator_format(at_least_one=False, stop_after_first=False),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator_sub ::= ("" | ("AA" tags_with_separator_tags tags_with_separator_sub))
 tags_with_separator ::= ("" | (tags_with_separator_tags tags_with_separator_sub))
 root ::= ((tags_with_separator))
@@ -1796,10 +1840,11 @@ root ::= ((tags_with_separator))
         1,
         _get_tags_with_separator_format(at_least_one=True, stop_after_first=False),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator_sub ::= ("" | ("AA" tags_with_separator_tags tags_with_separator_sub))
 tags_with_separator ::= ((tags_with_separator_tags tags_with_separator_sub))
 root ::= ((tags_with_separator))
@@ -1809,10 +1854,11 @@ root ::= ((tags_with_separator))
         2,
         _get_tags_with_separator_format(at_least_one=False, stop_after_first=True),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator ::= ("" | (tags_with_separator_tags))
 root ::= ((tags_with_separator))
 """,
@@ -1821,10 +1867,11 @@ root ::= ((tags_with_separator))
         3,
         _get_tags_with_separator_format(at_least_one=True, stop_after_first=True),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator ::= ((tags_with_separator_tags))
 root ::= ((tags_with_separator))
 """,
@@ -1880,10 +1927,11 @@ tags_with_separator_with_outside_tag_stag_grammar = [
             at_least_one=False, stop_after_first=False
         ),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator_sub ::= ("" | ("AA" tags_with_separator_tags tags_with_separator_sub))
 tags_with_separator ::= ("" | (tags_with_separator_tags tags_with_separator_sub))
 tag_2 ::= (("begin" tags_with_separator "end"))
@@ -1894,10 +1942,11 @@ root ::= ((tag_2))
         1,
         _get_tags_with_separator_format_with_outside_tag(at_least_one=True, stop_after_first=False),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator_sub ::= ("" | ("AA" tags_with_separator_tags tags_with_separator_sub))
 tags_with_separator ::= ((tags_with_separator_tags tags_with_separator_sub))
 tag_2 ::= (("begin" tags_with_separator "end"))
@@ -1908,10 +1957,11 @@ root ::= ((tag_2))
         2,
         _get_tags_with_separator_format_with_outside_tag(at_least_one=False, stop_after_first=True),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator ::= ("" | (tags_with_separator_tags))
 tag_2 ::= (("begin" tags_with_separator "end"))
 root ::= ((tag_2))
@@ -1921,10 +1971,11 @@ root ::= ((tag_2))
         3,
         _get_tags_with_separator_format_with_outside_tag(at_least_one=True, stop_after_first=True),
         r"""const_string ::= (("L1"))
-tag ::= (("A1" const_string "A"))
+tag ::= (("1" const_string "A"))
 const_string_1 ::= (("L2"))
-tag_1 ::= (("A2" const_string_1 "A"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("2" const_string_1 "A"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("A" tags_with_separator_suffixes))
 tags_with_separator ::= ((tags_with_separator_tags))
 tag_2 ::= (("begin" tags_with_separator "end"))
 root ::= ((tag_2))
@@ -1978,10 +2029,11 @@ tags_with_empty_separator_stag_grammar = [
         0,
         _get_tags_with_empty_separator_format(at_least_one=False, stop_after_first=False),
         r"""const_string ::= (("X"))
-tag ::= (("<a>" const_string "</a>"))
+tag ::= (("a>" const_string "</a>"))
 const_string_1 ::= (("Y"))
-tag_1 ::= (("<b>" const_string_1 "</b>"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("b>" const_string_1 "</b>"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("<" tags_with_separator_suffixes))
 tags_with_separator_sub ::= ("" | (tags_with_separator_tags tags_with_separator_sub))
 tags_with_separator ::= ("" | (tags_with_separator_tags tags_with_separator_sub))
 root ::= ((tags_with_separator))
@@ -1991,10 +2043,11 @@ root ::= ((tags_with_separator))
         1,
         _get_tags_with_empty_separator_format(at_least_one=True, stop_after_first=False),
         r"""const_string ::= (("X"))
-tag ::= (("<a>" const_string "</a>"))
+tag ::= (("a>" const_string "</a>"))
 const_string_1 ::= (("Y"))
-tag_1 ::= (("<b>" const_string_1 "</b>"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("b>" const_string_1 "</b>"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("<" tags_with_separator_suffixes))
 tags_with_separator_sub ::= ("" | (tags_with_separator_tags tags_with_separator_sub))
 tags_with_separator ::= ((tags_with_separator_tags tags_with_separator_sub))
 root ::= ((tags_with_separator))
@@ -2004,10 +2057,11 @@ root ::= ((tags_with_separator))
         2,
         _get_tags_with_empty_separator_format(at_least_one=False, stop_after_first=True),
         r"""const_string ::= (("X"))
-tag ::= (("<a>" const_string "</a>"))
+tag ::= (("a>" const_string "</a>"))
 const_string_1 ::= (("Y"))
-tag_1 ::= (("<b>" const_string_1 "</b>"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("b>" const_string_1 "</b>"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("<" tags_with_separator_suffixes))
 tags_with_separator ::= ("" | (tags_with_separator_tags))
 root ::= ((tags_with_separator))
 """,
@@ -2016,10 +2070,11 @@ root ::= ((tags_with_separator))
         3,
         _get_tags_with_empty_separator_format(at_least_one=True, stop_after_first=True),
         r"""const_string ::= (("X"))
-tag ::= (("<a>" const_string "</a>"))
+tag ::= (("a>" const_string "</a>"))
 const_string_1 ::= (("Y"))
-tag_1 ::= (("<b>" const_string_1 "</b>"))
-tags_with_separator_tags ::= ((tag) | (tag_1))
+tag_1 ::= (("b>" const_string_1 "</b>"))
+tags_with_separator_suffixes ::= ((tag) | (tag_1))
+tags_with_separator_tags ::= (("<" tags_with_separator_suffixes))
 tags_with_separator ::= ((tags_with_separator_tags))
 root ::= ((tags_with_separator))
 """,
@@ -3289,7 +3344,11 @@ json_format_error_test_data = [
     ),
     (
         '{"type": "structural_tag", "format": {"type": "json_schema", "json_schema": {"type": "string"}, "style": "not_string"}}',
-        'style must be "json", "qwen_xml", "minimax_xml", "minimax_m3_xml", "deepseek_xml", "glm_xml", "cohere_xml", "kimi_k3_xml", or "deepseek_v4_1_xml"',
+        'style must be "json", "qwen_xml", "minimax_xml", "minimax_m3_xml", "deepseek_xml", "glm_xml", "cohere_xml", "kimi_k3_xml", "deepseek_v4_1_xml", "gemma", or "muse_xml"',
+    ),
+    (
+        '{"type": "structural_tag", "format": {"type": "grammar", "grammar": "start: \\"a\\"", "syntax": "regex"}}',
+        'Grammar format\'s syntax must be "ebnf" or "lark"',
     ),
     # RepeatFormat Errors - illegal min/max
     (
@@ -5011,6 +5070,41 @@ def test_deeply_nested_formats_rejected():
     xgr.Grammar.from_structural_tag(nested(50))
     with pytest.raises(Exception, match="nested deeper than"):
         xgr.Grammar.from_structural_tag(nested(300))
+
+
+@pytest.mark.parametrize("cache_enabled", [False, True])
+@pytest.mark.parametrize("prefix", ["", "<tool>", "<工具>"])
+@pytest.mark.parametrize("names", [("é", "ê"), ("工", "巧"), ("😀", "😁")])
+def test_tags_with_separator_unicode_prefix_roundtrip(cache_enabled, prefix, names):
+    tags = [
+        {"begin": prefix + name, "content": {"type": "const_string", "value": "x"}, "end": "!"}
+        for name in names
+    ]
+    grammar = xgr.Grammar.from_structural_tag(
+        {
+            "type": "structural_tag",
+            "format": {
+                "type": "tags_with_separator",
+                "tags": tags,
+                "separator": "",
+                "at_least_one": True,
+                "stop_after_first": True,
+            },
+        }
+    )
+    # compile_grammar's cache also uses the EBNF printer/parser path on upstream main.
+    restored = xgr.Grammar.from_ebnf(str(grammar))
+    tokenizer = xgr.TokenizerInfo([bytes([i]) for i in range(256)], stop_token_ids=[])
+    compiler = xgr.GrammarCompiler(tokenizer, max_threads=1, cache_enabled=cache_enabled)
+    for candidate in [grammar, restored]:
+        compiled = compiler.compile_grammar(candidate)
+        for name in names:
+            matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+            for byte in (prefix + name + "x!").encode():
+                assert matcher.accept_token(byte)
+            assert matcher.is_terminated()
+        invalid = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+        assert not invalid.accept_string(prefix + "wrongx!")
 
 
 if __name__ == "__main__":

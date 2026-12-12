@@ -20,7 +20,11 @@ export interface JSONSchemaFormat {
     | "deepseek_xml"
     | "deepseek_v4_1_xml"
     | "glm_xml"
-    | "cohere_xml";
+    | "cohere_xml"
+    | "kimi_k3_xml"
+    | "gemma"
+    | "muse_xml";
+  excludes?: string[];
 }
 
 export interface QwenXMLParameterFormat {
@@ -35,6 +39,7 @@ export interface AnyTextFormat {
 export interface GrammarFormat {
   type: "grammar";
   grammar: string;
+  syntax?: "ebnf" | "lark";
 }
 
 export interface RegexFormat {
