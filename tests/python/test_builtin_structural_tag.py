@@ -4570,6 +4570,26 @@ def test_harmony_auto_still_allows_answers_without_a_call(
     check_stag_with_instance(stag, _HARMONY_ANALYSIS, reasoning != "disabled")
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        # Canonical: openai/harmony renders a space before <|constrain|> (docs/format.md).
+        "<|channel|>commentary to=functions.t1 <|constrain|>json",
+        "<|channel|>commentary to=functions.t1<|constrain|>json",
+        " to=functions.t1<|channel|>commentary <|constrain|>json",
+        " to=functions.t1<|channel|>commentary json",
+    ],
+)
+@pytest.mark.parametrize("tool_choice", ["auto", "required", _HARMONY_FORCE_T1])
+def test_harmony_tool_call_header_spellings(header: str, tool_choice: Any):
+    """Harmony tool calls are accepted with and without a space before <|constrain|>."""
+    stag = get_model_structural_tag("harmony", tools=_PARALLEL_TOOLS, tool_choice=tool_choice)
+    call = header + '<|message|>{"q": "v"}<|call|>'
+    check_stag_with_instance(stag, call, True)
+    check_stag_with_instance(stag, _HARMONY_ANALYSIS + _HARMONY_SEPARATOR + call, True)
+    check_stag_with_instance(stag, call.replace("functions.t1", "functions.t3"), False)
+
+
 def test_parallel_tool_calls_rejects_non_bool():
     with pytest.raises(ValueError, match="parallel_tool_calls"):
         get_model_structural_tag(
