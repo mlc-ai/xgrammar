@@ -528,6 +528,7 @@ class GrammarMatcher::Impl : public EarleyParser {
 
   void Reset() {
     token_length_history.clear();
+    budget_pending_history_.clear();
     current_token_index_ = -1;
     budget_enforce_pending_ = false;
     budget_force_close_pending_ = false;
@@ -678,7 +679,10 @@ class GrammarMatcher::Impl : public EarleyParser {
     char_budget_relaxed_ = false;
   }
 
-  bool FinishAccept(bool consumed_past_deadline) {
+  bool FinishAccept(bool consumed_past_deadline, bool enforce_budget, bool force_budget_close) {
+    // A force-close decision has already been applied to the row before the token, and that row
+    // survives a rollback of the token. Only the skip-expired decision must be replayed.
+    budget_pending_history_.emplace_back(enforce_budget && !force_budget_close, false);
     budget_enforce_pending_ = false;
     budget_force_close_pending_ = false;
     if (consumed_past_deadline && !budget_exceeded_warned_) {
@@ -728,6 +732,9 @@ class GrammarMatcher::Impl : public EarleyParser {
   bool budget_enforce_pending_ = false;
   /*! \brief Whether the pending decision includes a suffix/stop completion without its marker. */
   bool budget_force_close_pending_ = false;
+  /*! \brief The pending budget decision to replay for each step of token_length_history, so
+   * that Rollback restores it together with the parser state. */
+  std::deque<std::pair<bool, bool>> budget_pending_history_;
   /*! \brief Whether the one-time budget-exceeded warning has been reported. */
   bool budget_exceeded_warned_ = false;
   /*! \brief Whether the one-time character-budget warning has been reported. */
@@ -1353,7 +1360,8 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
       XGRAMMAR_LOG(INFO) << "The token is an end token. Is accepted: " << (accepted || as_terminal);
     }
     if (!as_terminal) {
-      return accepted ? FinishAccept(consumed_past_deadline) : false;
+      return accepted ? FinishAccept(consumed_past_deadline, enforce_budget, force_budget_close)
+                      : false;
     }
   }
 
@@ -1604,7 +1612,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   }
   record_char_budget_relaxation_ = false;
   stop_token_is_accepted_ = is_stop_token;
-  return FinishAccept(consumed_past_deadline);
+  return FinishAccept(consumed_past_deadline, enforce_budget, force_budget_close);
 }
 
 bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug_print) {
@@ -1623,6 +1631,9 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
   current_token_index_ = static_cast<int32_t>(token_length_history.size());
   char_budget_relaxed_ = false;
   record_char_budget_relaxation_ = true;
+  const std::pair<bool, bool> budget_pending_before_input{
+      budget_enforce_pending_, budget_force_close_pending_
+  };
 
   // Capture events are only recorded on the definitive accept path.
   CaptureRecordingGuard capture_guard(this);
@@ -1686,6 +1697,7 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
     ++accepted_cnt;
   }
   token_length_history.push_back(input_str.size());
+  budget_pending_history_.push_back(budget_pending_before_input);
   if (ShouldTrackAcceptedBytes()) {
     AppendPerByteRows(input_str);
   }
@@ -2389,18 +2401,23 @@ void GrammarMatcher::Impl::Rollback(int num_tokens) {
   XGRAMMAR_CHECK(num_tokens <= static_cast<int>(token_length_history.size()))
       << "Intended to rollback " << num_tokens << " tokens, but only the last "
       << token_length_history.size() << " steps of history are saved";
+  // Restore the budget decision that was pending before the earliest rolled-back step: it was
+  // derived from the parser state that the rollback returns to.
+  std::pair<bool, bool> budget_pending{budget_enforce_pending_, budget_force_close_pending_};
   while (num_tokens > 0) {
     int steps = token_length_history.back();
     PopLastStates(steps);
     token_length_history.pop_back();
+    budget_pending = budget_pending_history_.back();
+    budget_pending_history_.pop_back();
     if (ShouldTrackAcceptedBytes() && steps > 0) {
       row_byte_end_.resize(row_byte_end_.size() - steps);
       accepted_bytes_.resize(row_byte_end_.back());
     }
     --num_tokens;
   }
-  budget_enforce_pending_ = false;
-  budget_force_close_pending_ = false;
+  budget_enforce_pending_ = budget_pending.first;
+  budget_force_close_pending_ = budget_pending.second;
   char_budget_relaxed_ = false;
   record_char_budget_relaxation_ = false;
   temporary_input_start_row_ = -1;

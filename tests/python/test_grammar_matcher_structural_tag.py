@@ -6,6 +6,7 @@ import time
 from typing import List
 
 import pytest
+import torch
 from pydantic import BaseModel
 from tokenizer_utils import load_tokenizer
 
@@ -825,6 +826,53 @@ def test_any_text_max_tokens_rollback_and_fork():
 
     assert forked.accept_token(_budget_token_id("c"))
     assert not _budget_matcher_mask_allows(forked, "b")
+
+
+def test_any_text_max_tokens_enforced_after_rollback_and_reaccept():
+    _, compiled = _compile_any_text_budget(max_tokens=2)
+    vocab_size = len(_LENGTH_BUDGET_VOCAB)
+
+    def rejected_after_end_prefix(rollback: bool):
+        matcher = xgr.GrammarMatcher(compiled)
+        for token in ["<think>", "a", "b"]:
+            assert matcher.accept_token(_budget_token_id(token))
+        bitmask = xgr.allocate_token_bitmask(1, vocab_size)
+        matcher.fill_next_token_bitmask(bitmask)
+        assert matcher.accept_token(_budget_token_id("</"))
+        if rollback:
+            # Speculative decoding re-accepts a verified token after rolling it back.
+            matcher.rollback(1)
+            assert matcher.accept_token(_budget_token_id("</"))
+        matcher.fill_next_token_bitmask(bitmask)
+        return _get_masked_tokens_from_bitmask(bitmask, vocab_size)
+
+    expected = rejected_after_end_prefix(rollback=False)
+    assert _budget_token_id("a") in expected
+    assert rejected_after_end_prefix(rollback=True) == expected
+
+
+def test_any_text_max_tokens_enforced_for_every_draft_tree_sibling():
+    _, compiled = _compile_any_text_budget(max_tokens=2)
+    vocab_size = len(_LENGTH_BUDGET_VOCAB)
+    matcher = xgr.GrammarMatcher(compiled)
+    for token in ["<think>", "a", "b"]:
+        assert matcher.accept_token(_budget_token_id(token))
+
+    # Node 0 is the current position; nodes 1 and 2 are identical siblings "</", each with
+    # a child "think>". Both siblings are reached from the same state, so their rows match.
+    retrieve_next_token = torch.tensor([1, 3, 4, -1, -1], dtype=torch.int64)
+    retrieve_next_sibling = torch.tensor([-1, 2, -1, -1, -1], dtype=torch.int64)
+    draft_tokens = torch.tensor(
+        [_budget_token_id(t) for t in ["b", "</", "</", "think>", "think>"]], dtype=torch.int64
+    )
+    bitmask = xgr.allocate_token_bitmask(5, vocab_size)
+    assert matcher.traverse_draft_tree(
+        retrieve_next_token, retrieve_next_sibling, draft_tokens, bitmask
+    )
+    first_sibling = _get_masked_tokens_from_bitmask(bitmask[1:2], vocab_size)
+    second_sibling = _get_masked_tokens_from_bitmask(bitmask[2:3], vocab_size)
+    assert _budget_token_id("a") in first_sibling
+    assert second_sibling == first_sibling
 
 
 def test_any_text_max_chars_counts_codepoints():
