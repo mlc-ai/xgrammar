@@ -119,6 +119,19 @@ def test_max_chars_codepoint_split_across_tokens() -> None:
     assert matcher.is_terminated()
 
 
+def test_max_chars_last_codepoint_split_with_live_sibling() -> None:
+    # A token boundary inside the last allowed codepoint must not close the budgeted rule, even
+    # when a sibling alternative is still alive.
+    tokenizer_info = xgr.TokenizerInfo([b"a", b"\xc3", b"\xa9", b"!", b">"])
+    compiled = _compile(
+        'start: (reasoning | "a\u00e9!") ">"\nreasoning[max_chars=2]: TEXT\nTEXT: /(\\n|.)*/',
+        tokenizer_info,
+    )
+    assert _accepts_tokens_with_masks(compiled, tokenizer_info, [0, 1, 2, 4])
+    assert _accepts_tokens_with_masks(compiled, tokenizer_info, [0, 1, 2, 3, 4])
+    assert not _accepts_tokens(compiled, [0, 1, 2, 0, 4])
+
+
 def test_max_chars_nested_budget_and_per_occurrence() -> None:
     tokenizer_info = xgr.TokenizerInfo(["x", "a", "b", "c", ":", ">"])
     nested = _compile(
