@@ -65,7 +65,9 @@ def apply_token_bitmask_inplace_kernel(
         offsets = block_offset + tl.arange(0, BLOCK_SIZE)
         bitmask_offsets = block_offset // 32 + tl.arange(0, BLOCK_SIZE // 32)
         vocab_mask = offsets < vocab_size
-        packed_bitmask_mask = bitmask_offsets < bitmask_strides
+        # The row width follows from vocab_size. The row stride is not the width: it is 1 for a 1D
+        # bitmask and 0 for an expanded one.
+        packed_bitmask_mask = bitmask_offsets < tl.cdiv(vocab_size, 32)
         packed_bitmask = tl.load(
             bitmask_ptr + batch_id * bitmask_strides + bitmask_offsets, packed_bitmask_mask
         )
