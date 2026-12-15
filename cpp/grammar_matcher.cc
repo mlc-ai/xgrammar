@@ -794,6 +794,17 @@ class BatchGrammarMatcher::Impl {
       bool debug_print
   );
 
+  bool BatchTraverseDraftTree(
+      std::vector<GrammarMatcher>* matchers,
+      const DLTensor* retrieve_next_token,
+      const DLTensor* retrieve_next_sibling,
+      const DLTensor* draft_tokens,
+      DLTensor* token_bitmask,
+      const std::optional<std::vector<int32_t>>& indices,
+      double time_threshold,
+      DLTensor* temperatures
+  );
+
   static std::vector<uint8_t> BatchAcceptToken(
       std::vector<GrammarMatcher>* matchers, const std::vector<int32_t>& token_ids, bool debug_print
   );
@@ -2803,6 +2814,127 @@ void BatchGrammarMatcher::Impl::BatchFillNextTokenBitmask(
   }
 }
 
+bool BatchGrammarMatcher::Impl::BatchTraverseDraftTree(
+    std::vector<GrammarMatcher>* matchers,
+    const DLTensor* retrieve_next_token,
+    const DLTensor* retrieve_next_sibling,
+    const DLTensor* draft_tokens,
+    DLTensor* token_bitmask,
+    const std::optional<std::vector<int32_t>>& indices,
+    double time_threshold,
+    DLTensor* temperatures
+) {
+  XGRAMMAR_CHECK(!indices.has_value() || indices->size() == matchers->size())
+      << "The size of indices (" << (indices.has_value() ? indices->size() : 0)
+      << ") should be the same as the size of matchers (" << matchers->size() << ").";
+  XGRAMMAR_CHECK(
+      retrieve_next_token->ndim == 2 && retrieve_next_sibling->ndim == 2 &&
+      draft_tokens->ndim == 2 && token_bitmask->ndim == 2
+  ) << "BatchTraverseDraftTree expects 2D tensors for tree arrays and token_bitmask.";
+  XGRAMMAR_CHECK(
+      retrieve_next_token->dtype.code == kDLInt && retrieve_next_token->dtype.bits == 64 &&
+      retrieve_next_sibling->dtype.code == kDLInt && retrieve_next_sibling->dtype.bits == 64 &&
+      draft_tokens->dtype.code == kDLInt && draft_tokens->dtype.bits == 64 &&
+      token_bitmask->dtype.code == kDLInt && token_bitmask->dtype.bits == 32
+  ) << "Tree tensors must be int64 and token_bitmask must be int32.";
+
+  const int64_t batch_slots = retrieve_next_token->shape[0];
+  const int64_t num_draft_tokens = retrieve_next_token->shape[1];
+  const int64_t bitmask_words = token_bitmask->shape[1];
+  XGRAMMAR_CHECK(
+      retrieve_next_sibling->shape[0] == batch_slots &&
+      retrieve_next_sibling->shape[1] == num_draft_tokens &&
+      draft_tokens->shape[0] == batch_slots && draft_tokens->shape[1] == num_draft_tokens
+  ) << "retrieve_next_token, retrieve_next_sibling, and draft_tokens must have matching shapes.";
+  XGRAMMAR_CHECK(token_bitmask->shape[0] >= batch_slots * num_draft_tokens)
+      << "token_bitmask first dimension must be at least batch_slots * num_draft_tokens.";
+  if (temperatures != nullptr) {
+    XGRAMMAR_CHECK(
+        temperatures->ndim == 2 && temperatures->dtype.code == kDLFloat &&
+        temperatures->dtype.bits == 32 && temperatures->shape[0] == batch_slots &&
+        temperatures->shape[1] == num_draft_tokens
+    ) << "temperatures must be a 2D float32 tensor with shape (batch_slots, num_draft_tokens).";
+  }
+
+  auto* next_tok_base = reinterpret_cast<int64_t*>(retrieve_next_token->data);
+  auto* next_sib_base = reinterpret_cast<int64_t*>(retrieve_next_sibling->data);
+  auto* draft_tok_base = reinterpret_cast<int64_t*>(draft_tokens->data);
+  auto* bitmask_base = reinterpret_cast<int32_t*>(token_bitmask->data);
+  float* temp_base =
+      temperatures != nullptr ? reinterpret_cast<float*>(temperatures->data) : nullptr;
+
+  std::atomic<bool> all_ok{true};
+  auto run_one = [&](int32_t batch_id) {
+    auto& matcher = (*matchers)[batch_id];
+    if (matcher.IsTerminated()) {
+      return;
+    }
+    int64_t req_idx = indices.has_value() ? static_cast<int64_t>((*indices)[batch_id])
+                                          : static_cast<int64_t>(batch_id);
+    XGRAMMAR_CHECK(req_idx >= 0 && req_idx < batch_slots)
+        << "The index " << req_idx << " is out of range [0, " << batch_slots << ") for batch_id "
+        << batch_id << ".";
+
+    int64_t shape1[1] = {num_draft_tokens};
+    int64_t stride1[1] = {1};
+    int64_t shape2[2] = {num_draft_tokens, bitmask_words};
+    int64_t stride2[2] = {bitmask_words, 1};
+
+    DLTensor nt{};
+    nt.data = next_tok_base + req_idx * num_draft_tokens;
+    nt.device = retrieve_next_token->device;
+    nt.ndim = 1;
+    nt.dtype = retrieve_next_token->dtype;
+    nt.shape = shape1;
+    nt.strides = stride1;
+
+    DLTensor ns = nt;
+    ns.data = next_sib_base + req_idx * num_draft_tokens;
+
+    DLTensor dt = nt;
+    dt.data = draft_tok_base + req_idx * num_draft_tokens;
+
+    DLTensor bm{};
+    bm.data = bitmask_base + (req_idx * num_draft_tokens) * bitmask_words;
+    bm.device = token_bitmask->device;
+    bm.ndim = 2;
+    bm.dtype = token_bitmask->dtype;
+    bm.shape = shape2;
+    bm.strides = stride2;
+
+    DLTensor temp{};
+    DLTensor* temp_ptr = nullptr;
+    if (temp_base != nullptr) {
+      temp.data = temp_base + req_idx * num_draft_tokens;
+      temp.device = temperatures->device;
+      temp.ndim = 1;
+      temp.dtype = temperatures->dtype;
+      temp.shape = shape1;
+      temp.strides = stride1;
+      temp_ptr = &temp;
+    }
+
+    if (!matcher.TraverseDraftTree(&nt, &ns, &dt, &bm, time_threshold, temp_ptr)) {
+      all_ok.store(false, std::memory_order_relaxed);
+    }
+  };
+
+  if (max_threads_ > 1 && matchers->size() > 1) {
+    thread_pool_.emplace(max_threads_);
+  }
+  if (!thread_pool_.has_value() || matchers->size() <= 1) {
+    for (int32_t i = 0; i < static_cast<int32_t>(matchers->size()); ++i) {
+      run_one(i);
+    }
+  } else {
+    for (int32_t i = 0; i < static_cast<int32_t>(matchers->size()); ++i) {
+      thread_pool_->Execute([run_one, i]() { run_one(i); });
+    }
+    thread_pool_->Join();
+  }
+  return all_ok.load(std::memory_order_relaxed);
+}
+
 std::vector<uint8_t> BatchGrammarMatcher::Impl::BatchAcceptString(
     std::vector<GrammarMatcher>* matchers,
     const std::vector<std::string>& input_strs,
@@ -3023,6 +3155,28 @@ void BatchGrammarMatcher::BatchFillNextTokenBitmask(
     bool debug_print
 ) {
   pimpl_->BatchFillNextTokenBitmask(matchers, next_token_bitmask, indices, debug_print);
+}
+
+bool BatchGrammarMatcher::BatchTraverseDraftTree(
+    std::vector<GrammarMatcher>* matchers,
+    const DLTensor* retrieve_next_token,
+    const DLTensor* retrieve_next_sibling,
+    const DLTensor* draft_tokens,
+    DLTensor* token_bitmask,
+    const std::optional<std::vector<int32_t>>& indices,
+    double time_threshold,
+    DLTensor* temperatures
+) {
+  return pimpl_->BatchTraverseDraftTree(
+      matchers,
+      retrieve_next_token,
+      retrieve_next_sibling,
+      draft_tokens,
+      token_bitmask,
+      indices,
+      time_threshold,
+      temperatures
+  );
 }
 
 void BatchGrammarMatcher::BatchFillTemperature(

@@ -624,6 +624,40 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             );
           }
       )
+      .def(
+          "batch_traverse_draft_tree",
+          [](BatchGrammarMatcherObj* o,
+             ffi::Array<O> matchers_ref,
+             ffi::AnyView retrieve_next_token,
+             ffi::AnyView retrieve_next_sibling,
+             ffi::AnyView draft_tokens,
+             ffi::AnyView token_bitmask,
+             ffi::AnyView indices,
+             double time_threshold,
+             ffi::AnyView temperatures) {
+            std::vector<GrammarMatcher> matchers;
+            matchers.reserve(matchers_ref.size());
+            for (int64_t i = 0; i < static_cast<int64_t>(matchers_ref.size()); ++i) {
+              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->value);
+            }
+            DLTensor* nt_ptr = retrieve_next_token.cast<DLTensor*>();
+            DLTensor* ns_ptr = retrieve_next_sibling.cast<DLTensor*>();
+            DLTensor* dt_ptr = draft_tokens.cast<DLTensor*>();
+            DLTensor* bm_ptr = token_bitmask.cast<DLTensor*>();
+            DLTensor* temp_ptr =
+                temperatures == nullptr ? nullptr : temperatures.cast<DLTensor*>();
+            return o->value.BatchTraverseDraftTree(
+                &matchers,
+                nt_ptr,
+                ns_ptr,
+                dt_ptr,
+                bm_ptr,
+                OptionalInt32VectorFromView(indices),
+                time_threshold,
+                temp_ptr
+            );
+          }
+      )
       .def_static(
           "batch_fill_temperature",
           [](ffi::Array<O> matchers_ref, ffi::AnyView temperatures, ffi::AnyView indices) {

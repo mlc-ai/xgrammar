@@ -255,6 +255,29 @@ class BatchGrammarMatcher {
   );
 
   /*!
+   * \brief A batched parallel version of TraverseDraftTree across multiple GrammarMatcher objects.
+   * \param matchers The array of GrammarMatcher objects.
+   * \param retrieve_next_token 2D int64 CPU tensor of shape (batch_slots, num_draft_tokens).
+   * \param retrieve_next_sibling 2D int64 CPU tensor of shape (batch_slots, num_draft_tokens).
+   * \param draft_tokens 2D int64 CPU tensor of shape (batch_slots, num_draft_tokens).
+   * \param token_bitmask 2D int32 CPU tensor of shape (batch_slots * num_draft_tokens, bitmask_size).
+   * \param indices Optional array mapping matchers[i] to request slot indices[i].
+   * \param time_threshold Maximum allowed time in seconds per matcher traversal (<= 0 disables).
+   * \param temperatures Optional 2D float32 CPU tensor of shape (batch_slots, num_draft_tokens).
+   * \return true if all traversals completed without timing out, false otherwise.
+   */
+  bool BatchTraverseDraftTree(
+      std::vector<GrammarMatcher>* matchers,
+      const DLTensor* retrieve_next_token,
+      const DLTensor* retrieve_next_sibling,
+      const DLTensor* draft_tokens,
+      DLTensor* token_bitmask,
+      const std::optional<std::vector<int32_t>>& indices = std::nullopt,
+      double time_threshold = -1.0,
+      DLTensor* temperatures = nullptr
+  );
+
+  /*!
    * \brief Fill the effective sampling temperature of each matcher into a tensor.
    * \param matchers The array of GrammarMatcher objects.
    * \param temperatures The pre-allocated 1D float32 CPU tensor to store the result. The entry of
