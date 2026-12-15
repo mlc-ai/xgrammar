@@ -6,6 +6,7 @@
 #include <xgrammar/compiler.h>
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cctype>
 #include <cstddef>
@@ -49,7 +50,7 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
           tag_dispatch_rule_id_to_second_slicing_bitset,
       const TokenizerInfo& tokenizer_info,
       std::optional<RuleLevelCache>& rule_level_cache,
-      bool enable_direct_masks = false
+      CompiledGrammar::Impl* jit = nullptr
   )
       : EarleyParser(grammar, init_state),
         init_rule_id_(init_state.rule_id),
@@ -58,7 +59,7 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
         ),
         tokenizer_info_(tokenizer_info),
         rule_level_cache_(rule_level_cache),
-        enable_direct_masks_(enable_direct_masks) {}
+        jit_(jit) {}
   /*!
    * \brief Get the adaptive token mask for the given ParserState.
    * \param is_root_rule Whether to consider the parent rule. If false, there will be
@@ -148,7 +149,7 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
 
   std::optional<RuleLevelCache> rule_level_cache_;
   // Direct masks are used by JIT only; eager compilation keeps the general builder.
-  bool enable_direct_masks_;
+  CompiledGrammar::Impl* jit_;
 
   // Temporary data for GetAdaptiveTokenMask.
   std::vector<int32_t> tmp_accepted_indices_;
@@ -831,9 +832,8 @@ const std::vector<int32_t>& GrammarMatcherForTokenMaskCache::GetTokenEdgeAccepte
 
 std::optional<AdaptiveTokenMask>
 GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root_rule) const {
-  if (!enable_direct_masks_ || has_char_budget_rules_ || is_root_rule ||
-      initial_state_.sub_element_id != 0 || initial_state_.partial_codepoint != 0 ||
-      grammar_->GetRule(init_rule_id_).is_lazy ||
+  if (!jit_ || has_char_budget_rules_ || is_root_rule || initial_state_.sub_element_id != 0 ||
+      initial_state_.partial_codepoint != 0 || grammar_->GetRule(init_rule_id_).is_lazy ||
       grammar_->GetRule(init_rule_id_).lookahead_assertion_id != -1) {
     return std::nullopt;
   }
@@ -984,82 +984,117 @@ GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root
   );
 }
 
-// Adapted from rc3's deterministic byte-loop builder. Main's FSM character ranges can
-// describe Unicode codepoints, so this experiment proves the reachable graph is ASCII-only.
-// It covers paths, loops and fixed-width ASCII strings without adding a byte-mode grammar API.
+namespace {
+
+using ASCIIFSMMetadata = CompiledGrammar::Impl::ASCIIFSMMetadata;
+
+// Analyze the whole rule when caching, or only the requested suffix for a larger rule.
+bool AnalyzeASCIIFSM(
+    const CompactFSMWithStartEnd& rule, int32_t start, ASCIIFSMMetadata* metadata
+) {
+  struct Node {
+    int32_t state;
+    std::vector<int32_t> predecessors;
+    bool invalid{false};
+    bool can_finish{false};
+  };
+  std::vector<Node> nodes{{start, {}}};
+  std::unordered_map<int32_t, int32_t> ids{{start, 0}};
+  int32_t first = start;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const int32_t state = nodes[i].state;
+    first = std::min(first, state);
+    nodes[i].can_finish = rule.IsEndState(state);
+    std::array<int32_t, 128> targets;
+    targets.fill(-1);
+    for (const auto& edge : rule.GetFsm().GetEdges(state)) {
+      // Follow even unsupported edges to analyze eligible suffixes independently.
+      auto [it, inserted] = ids.try_emplace(edge.target, nodes.size());
+      if (inserted) {
+        if (nodes.size() == ASCIIFSMMetadata::kMaxStates) return false;
+        nodes.push_back({edge.target, {}});
+      }
+      nodes[it->second].predecessors.push_back(i);
+      if (!edge.IsCharRange() || edge.max >= 128) {
+        nodes[i].invalid = true;
+      } else {
+        for (int32_t byte = edge.min; byte <= edge.max; ++byte) {
+          if (targets[byte] != -1 && targets[byte] != edge.target) nodes[i].invalid = true;
+          targets[byte] = edge.target;
+        }
+      }
+      if (!metadata && nodes[i].invalid) return false;
+    }
+  }
+
+  // First mark states that can reach an end. Then exclude every state that can
+  // reach even one dead end or unsupported transition, including through cycles.
+  auto propagate = [&](bool Node::* flag) {
+    std::vector<int32_t> queue;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      if (nodes[i].*flag) queue.push_back(i);
+    }
+    for (size_t i = 0; i < queue.size(); ++i) {
+      for (int32_t pred : nodes[queue[i]].predecessors) {
+        if (nodes[pred].*flag) continue;
+        nodes[pred].*flag = true;
+        queue.push_back(pred);
+      }
+    }
+  };
+  propagate(&Node::can_finish);
+  for (auto& node : nodes) node.invalid |= !node.can_finish;
+  propagate(&Node::invalid);
+
+  if (metadata) {
+    // Rule FSMs occupy contiguous slices of a shared graph. The start need not
+    // be the lowest state ID, and unreachable states stay ineligible.
+    metadata->first_state = first;
+    for (const auto& node : nodes) {
+      int32_t offset = node.state - first;
+      if (offset < ASCIIFSMMetadata::kMaxStates) metadata->eligible[offset] = !node.invalid;
+    }
+  }
+  return !nodes.front().invalid;
+}
+
+}  // namespace
+
+bool CompiledGrammar::Impl::IsASCIIFSMEligible(int32_t rule_id, int32_t state) {
+  const auto& rule = grammar->per_rule_fsms[rule_id].value();
+  if (rule.GetNodeNum() > ASCIIFSMMetadata::kMaxStates) {
+    // A large rule may still have a small eligible suffix.
+    return AnalyzeASCIIFSM(rule.GetFsm(), state, nullptr);
+  }
+  std::unique_lock<std::mutex> lock(adaptive_token_mask_cache_mutex);
+  auto& metadata = ascii_fsm_metadata[rule_id];
+  lock.unlock();
+  std::call_once(metadata.initialized, [&] {
+    AnalyzeASCIIFSM(rule.GetFsm(), rule.GetFsm().GetStart(), &metadata);
+  });
+  const int32_t offset = state - metadata.first_state;
+  return offset >= 0 && offset < ASCIIFSMMetadata::kMaxStates && metadata.eligible[offset];
+}
+
 std::optional<AdaptiveTokenMask> GrammarMatcherForTokenMaskCache::GetASCIIFSMDirectMask(
     bool is_root_rule
 ) const {
   const auto& rule = grammar_->GetRule(init_rule_id_);
-  if (!enable_direct_masks_ || is_root_rule || has_char_budget_rules_ ||
-      initial_state_.sub_element_id != 0 || initial_state_.partial_codepoint != 0 || rule.is_lazy ||
-      rule.max_tokens != -1 || rule.max_chars != -1 || !rule.capture_name.empty() ||
-      rule.lookahead_assertion_id != -1) {
+  if (!jit_ || is_root_rule || has_char_budget_rules_ || initial_state_.sub_element_id != 0 ||
+      initial_state_.partial_codepoint != 0 || rule.is_lazy || rule.max_tokens != -1 ||
+      rule.max_chars != -1 || !rule.capture_name.empty() || rule.lookahead_assertion_id != -1) {
     return std::nullopt;
   }
   const auto& rule_fsm = grammar_->per_rule_fsms[init_rule_id_]->GetFsm();
   const auto& fsm = rule_fsm.GetFsm();
-  struct LocalState {
-    int32_t global_state;
-    std::array<int32_t, 128> transitions;
-    bool is_end;
-  };
-  constexpr size_t kMaxDirectStates = 256;
-  std::vector<LocalState> states;
-  std::unordered_map<int32_t, int32_t> ids;
-  const auto add_state = [&](int32_t global) -> int32_t {
-    auto found = ids.find(global);
-    if (found != ids.end()) return found->second;
-    if (states.size() == kMaxDirectStates) return -1;
-    const int32_t id = static_cast<int32_t>(states.size());
-    LocalState local{global, {}, rule_fsm.IsEndState(global)};
-    local.transitions.fill(-1);
-    states.push_back(std::move(local));
-    ids.emplace(global, id);
-    return id;
-  };
-  add_state(initial_state_.element_id);
-  for (size_t id = 0; id < states.size(); ++id) {
-    std::array<int32_t, 128> transitions;
-    transitions.fill(-1);
-    for (const auto& edge : fsm.GetEdges(states[id].global_state)) {
-      // Non-ASCII, rule calls, repetition, captures, epsilon and token edges use the parser.
-      if (!edge.IsCharRange() || edge.min < 0 || edge.max >= 128) return std::nullopt;
-      const int32_t target = add_state(edge.target);
-      if (target == -1) return std::nullopt;
-      for (int32_t byte = edge.min; byte <= edge.max; ++byte) {
-        if (transitions[byte] != -1 && transitions[byte] != target) return std::nullopt;
-        transitions[byte] = target;
-      }
-    }
-    states[id].transitions = transitions;
-  }
-  // Accept a token ending within the local graph only if completion remains possible.
-  std::vector<uint8_t> can_finish(states.size(), 0);
-  for (size_t id = 0; id < states.size(); ++id) can_finish[id] = states[id].is_end;
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (size_t id = 0; id < states.size(); ++id) {
-      if (can_finish[id]) continue;
-      for (int32_t next : states[id].transitions) {
-        if (next != -1 && can_finish[next]) {
-          can_finish[id] = 1;
-          changed = true;
-          break;
-        }
-      }
-    }
-  }
-  if (std::find(can_finish.begin(), can_finish.end(), 0) != can_finish.end()) {
-    return std::nullopt;
-  }
+  const int32_t start = initial_state_.element_id;
+  if (!jit_->IsASCIIFSMEligible(init_rule_id_, start)) return std::nullopt;
   const auto& vocab = tokenizer_info_.GetSortedDecodedVocab();
   const auto& lcps = tokenizer_info_.ImplPtr()->GetSortedVocabLCPWithPrevious();
   const auto& subtree_end = tokenizer_info_.GetTrieSubtreeNodesRange();
   std::vector<int32_t> accepted, uncertain;
-  std::vector<int32_t> history{0};
-  std::vector<uint8_t> ended{static_cast<uint8_t>(states[0].is_end)};
+  std::vector<int32_t> history{start};
+  std::vector<uint8_t> ended{static_cast<uint8_t>(rule_fsm.IsEndState(start))};
   int32_t rejected_end = 0;
   int32_t previous = -1;
   for (int32_t index = 0; index < static_cast<int32_t>(vocab.size()); ++index) {
@@ -1083,10 +1118,16 @@ std::optional<AdaptiveTokenMask> GrammarMatcherForTokenMaskCache::GetASCIIFSMDir
     int32_t matched = common;
     for (; matched < static_cast<int32_t>(token.size()); ++matched) {
       const uint8_t byte = static_cast<uint8_t>(token[matched]);
-      const int32_t next = byte < 128 ? states[history.back()].transitions[byte] : -1;
+      int32_t next = -1;
+      for (const auto& edge : fsm.GetEdges(history.back())) {
+        if (edge.min <= byte && byte <= edge.max) {
+          next = edge.target;
+          break;
+        }
+      }
       if (next == -1) break;
       history.push_back(next);
-      ended.push_back(ended.back() || states[next].is_end);
+      ended.push_back(ended.back() || rule_fsm.IsEndState(next));
     }
     previous = index;
     if (!token.empty() && matched == static_cast<int32_t>(token.size())) {
@@ -1396,7 +1437,7 @@ CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
                               tag_dispatch_rule_id_to_second_slicing_bitset,
                               tokenizer_info,
                               retained_rule_level_cache,
-                              /*enable_direct_masks=*/true
+                              this
     )
                               .GetAdaptiveTokenMask(state.rule_id == grammar->GetRootRuleId());
     // Apply the same repetition classification as eager compilation before publishing the mask.

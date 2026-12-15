@@ -62,14 +62,23 @@ DENSE = ["".join(chars).encode() for chars in itertools.product("abcdefghijk", r
 VOCAB += DENSE + [b"1" + word for word in DENSE]
 
 EBNF_CASES = [
-    # Deterministic byte paths: literal tries, shared prefixes, unicode literals.
+    # A leading delimiter prevents inlining into root. A second caller at the end of
+    # root prevents a derived lookahead. Either optimization would bypass the direct builders.
     (
         "literal-trie",
-        'root ::= key ":" value\nkey ::= "\\"name\\"" | "\\"url\\""\nvalue ::= [0-9]+',
-        b'"name":12',
+        'root ::= "!" key ":" value | "?" key\nkey ::= "\\"name\\"" | "\\"url\\""\nvalue ::= [0-9]+',
+        b'!"name":12',
     ),
-    ("literal-shared-prefix", 'root ::= run "!"\nrun ::= "ab" | "abc" | "abd"', b"abc!"),
-    ("literal-unicode", 'root ::= key "!"\nkey ::= "中文" | "hello"', "中文!".encode()),
+    (
+        "literal-shared-prefix",
+        'root ::= "!" run "!" | "?" run\nrun ::= "ab" ("c" | "d")?',
+        b"!abc!",
+    ),
+    (
+        "literal-unicode",
+        'root ::= "!" key "!" | "?" key\nkey ::= "中文" | "hello"',
+        "!中文!".encode(),
+    ),
     ("literal-then-rule", 'root ::= key\nkey ::= "ab" tail\ntail ::= [a-z] tail | "!"', b"abcd!"),
     # A one-byte boundary is not selective and must use the generic builder.
     ("literal-short", 'root ::= run "!"\nrun ::= "a" | "b"', b"a!"),
@@ -78,7 +87,7 @@ EBNF_CASES = [
     ("ascii-fixed", 'root ::= run "!"\nrun ::= [A-Z]{2} [0-9]{3}', b"AB123!"),
     ("ascii-date", 'root ::= d "!"\nd ::= [0-9]{4} "-" [0-9]{2} "-" [0-9]{2}', b"2024-01-02!"),
     ("ascii-number", 'root ::= n "!"\nn ::= [0-9]+ ("." [0-9]+)?', b"12.3!"),
-    ("ascii-optional-end", 'root ::= run "x"\nrun ::= "ab" [a-z]*', b"abcx"),
+    ("ascii-optional-end", 'root ::= "!" run "x" | "?" run\nrun ::= "ab" [a-z]*', b"!abcx"),
     # Each of these has a property a direct builder must refuse.
     ("refuse-unicode-class", 'root ::= run "!"\nrun ::= [a-z中-文]+', "a中!".encode()),
     ("refuse-nondeterministic", 'root ::= run "!"\nrun ::= "ab" [a-z] | "a" [b-z] "c"', b"abc!"),
@@ -342,3 +351,44 @@ def test_direct_masks_outlive_compiler_and_tokenizer_roundtrip():
             assert expected.accept_token(byte)
             assert actual.accept_token(byte)
         assert_same_mask(actual, expected)
+
+
+@pytest.mark.parametrize("width", [254, 255, 256])
+def test_ascii_chain_state_limit(width):
+    # The accepting state adds one node. Above the limit, smaller suffixes still qualify.
+    source = 'root ::= "!" run\nrun ::= ' + " ".join(["[a-z]"] * width)
+    info = xgr.TokenizerInfo(["!", "a", "az", "A", "<stop>"], stop_token_ids=[4])
+    _, eager, dynamic = compile_pair(source, False, info)
+    for compiled in (dynamic, eager):
+        matcher = xgr.GrammarMatcher(compiled)
+        result = xgr.allocate_token_bitmask(1, info.vocab_size)
+        assert matcher.accept_token(0)
+        for remaining in range(width, -1, -1):
+            matcher.fill_next_token_bitmask(result)
+            allowed = bitmask_to_bool_mask(result, info.vocab_size)[0]
+            assert allowed.tolist() == [
+                False,
+                remaining >= 1,
+                remaining >= 2,
+                False,
+                remaining == 0,
+            ]
+            if remaining:
+                assert matcher.accept_token(1)
+
+
+def test_ascii_suffix_concurrent_first_use():
+    # Start different matchers inside the same rule without warming any masks.
+    # The Unicode prefix is ineligible, but the loop and fixed-width tail are ASCII.
+    source = 'root ::= "!" run\nrun ::= [中英] [a-z]+ [0-9] [0-9]'
+    _, eager, dynamic = compile_pair(source, False)
+    prefixes = ["!", "!中", "!英abc", "!中a1", "!英abc12"]
+
+    def compare(prefix):
+        actual, expected = xgr.GrammarMatcher(dynamic), xgr.GrammarMatcher(eager)
+        assert actual.accept_string(prefix)
+        assert expected.accept_string(prefix)
+        assert_same_mask(actual, expected)
+
+    with ThreadPoolExecutor(max_workers=len(prefixes)) as pool:
+        list(pool.map(compare, prefixes))

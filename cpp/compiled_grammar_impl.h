@@ -8,6 +8,7 @@
 
 #include <xgrammar/grammar.h>
 
+#include <bitset>
 #include <condition_variable>
 #include <exception>
 #if XGRAMMAR_BUILD_CXX_TESTS
@@ -187,6 +188,17 @@ class CompiledGrammar::Impl {
 
   /*! \brief Reusable cache shared by grammars created from the same compiler. */
   std::shared_ptr<RuleLevelCache> rule_level_cache;
+
+  // Derived on first use and never serialized. The map shares the mask cache mutex.
+  // Entries are never erased, so callers can initialize different rules outside the lock.
+  struct ASCIIFSMMetadata {
+    static constexpr int32_t kMaxStates = 256;
+    std::once_flag initialized;
+    int32_t first_state{0};
+    std::bitset<kMaxStates> eligible;
+  };
+  std::unordered_map<int32_t, ASCIIFSMMetadata> ascii_fsm_metadata;
+  bool IsASCIIFSMEligible(int32_t rule_id, int32_t state);
 
   /*! \brief Tag dispatch data needed to generate token masks on demand. */
   std::unordered_map<int32_t, DynamicBitset> tag_dispatch_rule_id_to_second_slicing_bitset;

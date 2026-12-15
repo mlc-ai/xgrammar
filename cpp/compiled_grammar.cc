@@ -618,7 +618,8 @@ std::size_t MemorySize(const CompiledGrammar::Impl& impl) {
     lock.lock();
   }
   return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache) +
-         MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset);
+         MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset) +
+         impl.ascii_fsm_metadata.size() * sizeof(decltype(impl.ascii_fsm_metadata)::value_type);
 }
 
 std::size_t CompiledGrammar::MemorySizeBytes() const { return MemorySize(*pimpl_); }
