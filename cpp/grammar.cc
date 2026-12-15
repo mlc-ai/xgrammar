@@ -205,7 +205,7 @@ std::optional<std::string> Grammar::Impl::Validate() const {
     if (len < 0 || start + 2 + len > data_size) {
       return "The length of grammar expr " + std::to_string(expr_id) + " is out of range";
     }
-    if (type < 0 || type > static_cast<int64_t>(GrammarExprType::kSubstring)) {
+    if (type < 0 || type > static_cast<int64_t>(GrammarExprType::kJSONStringLiteral)) {
       return "Unknown type of grammar expr " + std::to_string(expr_id);
     }
   }
@@ -261,6 +261,11 @@ std::optional<std::string> Grammar::Impl::Validate() const {
         }
         break;
       }
+      case GrammarExprType::kJSONStringLiteral:
+        for (int64_t i = 0; ok && i < size; ++i) {
+          ok = expr[i] >= 0 && expr[i] <= 0x10ffff && !(expr[i] >= 0xd800 && expr[i] <= 0xdfff);
+        }
+        break;
       case GrammarExprType::kRegex:
         ok = size >= 1;
         break;

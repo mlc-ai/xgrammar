@@ -747,6 +747,7 @@ class EBNFParser {
   int32_t ParseTokenTagDispatch();
   int32_t ParseRegexMacro();
   int32_t ParseSubstringMacro();
+  int32_t ParseJSONStringLiteralMacro();
 
   // Helper functions
 
@@ -799,6 +800,8 @@ const std::unordered_map<std::string, std::function<int32_t(EBNFParser*)>>
         {"ExcludeToken", [](EBNFParser* parser) { return parser->ParseExcludeToken(); }},
         {"TokenTagDispatch", [](EBNFParser* parser) { return parser->ParseTokenTagDispatch(); }},
         {"Regex", [](EBNFParser* parser) { return parser->ParseRegexMacro(); }},
+        {"JSONStringLiteral",
+         [](EBNFParser* parser) { return parser->ParseJSONStringLiteralMacro(); }},
         {"Substring", [](EBNFParser* parser) { return parser->ParseSubstringMacro(); }},
 };
 
@@ -1329,6 +1332,19 @@ int32_t EBNFParser::ParseRegexMacro() {
     }
   }
   return builder_.AddRegex(pattern, json_string);
+}
+
+int32_t EBNFParser::ParseJSONStringLiteralMacro() {
+  Consume();
+  auto start = current_token_;
+  auto args = ParseMacroArguments();
+  auto delta = start - current_token_;
+  if (args.arguments.size() != 1 || !args.named_arguments.empty()) {
+    ReportParseError("JSONStringLiteral expects one string and no named arguments", delta);
+  }
+  auto value = std::get_if<MacroIR::StringNode>(args.arguments[0].get());
+  if (!value) ReportParseError("JSONStringLiteral argument must be a string", delta);
+  return builder_.AddJSONStringLiteral(value->value);
 }
 
 int32_t EBNFParser::ParseSubstringMacro() {

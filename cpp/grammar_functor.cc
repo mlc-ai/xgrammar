@@ -324,6 +324,7 @@ class StructureNormalizerImpl : public GrammarMutator {
       case GrammarExprType::kSubstring:
         XGRAMMAR_LOG(FATAL) << "Substring should not be in lookahead assertion";
         XGRAMMAR_UNREACHABLE();
+      case GrammarExprType::kJSONStringLiteral:
       case GrammarExprType::kByteString:
       case GrammarExprType::kCharacterClass:
       case GrammarExprType::kCharacterClassStar:
@@ -349,6 +350,7 @@ class StructureNormalizerImpl : public GrammarMutator {
         return builder_->AddChoices(VisitChoices_(grammar_expr));
       case GrammarExprType::kEmptyStr:
         return builder_->AddChoices({builder_->AddEmptyStr()});
+      case GrammarExprType::kJSONStringLiteral:
       case GrammarExprType::kByteString:
       case GrammarExprType::kCharacterClass:
       case GrammarExprType::kCharacterClassStar:
@@ -394,6 +396,7 @@ class StructureNormalizerImpl : public GrammarMutator {
         case GrammarExprType::kEmptyStr:
           found_empty = true;
           break;
+        case GrammarExprType::kJSONStringLiteral:
         case GrammarExprType::kByteString:
         case GrammarExprType::kCharacterClass:
         case GrammarExprType::kCharacterClassStar:
@@ -490,6 +493,7 @@ class StructureNormalizerImpl : public GrammarMutator {
           break;
         case GrammarExprType::kEmptyStr:
           break;
+        case GrammarExprType::kJSONStringLiteral:
         case GrammarExprType::kByteString:
         case GrammarExprType::kCharacterClass:
         case GrammarExprType::kCharacterClassStar:
@@ -991,7 +995,8 @@ class LookaheadAssertionAnalyzerImpl : public GrammarMutator {
     if (root_grammar_expr.type == GrammarExprType::kTagDispatch ||
         root_grammar_expr.type == GrammarExprType::kTokenTagDispatch ||
         root_grammar_expr.type == GrammarExprType::kRegex ||
-        root_grammar_expr.type == GrammarExprType::kSubstring) {
+        root_grammar_expr.type == GrammarExprType::kSubstring ||
+        root_grammar_expr.type == GrammarExprType::kJSONStringLiteral) {
       return grammar;
     }
     BuildRuleLookaheadInfo();
@@ -1059,7 +1064,8 @@ class LookaheadAssertionAnalyzerImpl : public GrammarMutator {
         continue;
       }
       if (grammar_expr.type == GrammarExprType::kRegex ||
-          grammar_expr.type == GrammarExprType::kSubstring) {
+          grammar_expr.type == GrammarExprType::kSubstring ||
+          grammar_expr.type == GrammarExprType::kJSONStringLiteral) {
         // A regex or substring rule is a leaf: it references no other rules.
         continue;
       }
@@ -1182,6 +1188,7 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
         continue;
       }
 
+      if (grammar_expr.type == GrammarExprType::kJSONStringLiteral) continue;
       if (grammar_expr.type == GrammarExprType::kSubstring) {
         // A substring automaton always accepts the empty string: every state is accepting.
         empty_rule_id_set->insert(i);
@@ -1273,6 +1280,67 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
     }
   }
 };
+
+// Build the finite JSON spelling automaton directly. Each decoded character has
+// one entry/exit boundary. The short and Unicode escape paths share '\\', and
+// hexadecimal letter cases share their successor state. No epsilon cleanup or
+// graph-equivalence merging is needed; outgoing byte ranges are disjoint.
+static FSMWithStartEnd BuildJSONStringLiteralFSM(const GrammarExpr& expr) {
+  FSM fsm(2);
+  fsm.AddEdge(0, 1, '"', '"');
+  int current = 1;
+  for (int32_t cp : expr) {
+    int end = fsm.AddState();
+    if (cp >= 0x20 && cp != '"' && cp != '\\') {
+      const auto utf8 = CharToUTF8(cp);
+      int from = current;
+      for (size_t i = 0; i < utf8.size(); ++i) {
+        int to = i + 1 == utf8.size() ? end : fsm.AddState();
+        auto byte = static_cast<uint8_t>(utf8[i]);
+        fsm.AddEdge(from, to, byte, byte);
+        from = to;
+      }
+    }
+    int escaped = fsm.AddState();
+    fsm.AddEdge(current, escaped, '\\', '\\');
+    static constexpr char controls[] = "\"\\/\b\f\n\r\t";
+    static constexpr char spellings[] = "\"\\/bfnrt";
+    for (size_t i = 0; i < sizeof(controls) - 1; ++i) {
+      if (cp == controls[i]) fsm.AddEdge(escaped, end, spellings[i], spellings[i]);
+    }
+    int units[2] = {cp, 0};
+    int count = 1;
+    if (cp > 0xffff) {
+      units[0] = 0xd800 + ((cp - 0x10000) >> 10);
+      units[1] = 0xdc00 + ((cp - 0x10000) & 0x3ff);
+      count = 2;
+    }
+    int from = escaped;
+    static constexpr char digits[] = "0123456789abcdef";
+    for (int unit = 0; unit < count; ++unit) {
+      int to = fsm.AddState();
+      fsm.AddEdge(from, to, 'u', 'u');
+      from = to;
+      for (int shift = 12; shift >= 0; shift -= 4) {
+        to = unit + 1 == count && shift == 0 ? end : fsm.AddState();
+        char digit = digits[(units[unit] >> shift) & 15];
+        fsm.AddEdge(from, to, digit, digit);
+        if (digit >= 'a' && digit <= 'f')
+          fsm.AddEdge(from, to, digit - 'a' + 'A', digit - 'a' + 'A');
+        from = to;
+      }
+      if (unit + 1 != count) {
+        to = fsm.AddState();
+        fsm.AddEdge(from, to, '\\', '\\');
+        from = to;
+      }
+    }
+    current = end;
+  }
+  int end = fsm.AddState();
+  fsm.AddEdge(current, end, '"', '"');
+  return FSMWithStartEnd(fsm, 0, {end}, true);
+}
 
 class GrammarFSMBuilderImpl {
  public:
@@ -1646,6 +1714,8 @@ void GrammarFSMBuilderImpl::BuildExpression(
           start_state,
           end_states
       );
+    case ExprType::kJSONStringLiteral:
+      return AppendFSM(BuildJSONStringLiteralFSM(expr), start_state, end_states);
     case ExprType::kSubstring:
       return BuildSubstring(grammar->GetSubstringChunks(expr), start_state, end_states);
     case ExprType::kTagDispatch:
@@ -2641,7 +2711,8 @@ class LazyBodyFlattenerImpl : public GrammarMutator {
  private:
   int32_t BuildFlattenedLazyBody(int32_t body_expr_id) {
     auto body_type = base_grammar_->GetGrammarExpr(body_expr_id).type;
-    if (body_type == GrammarExprType::kRegex || body_type == GrammarExprType::kSubstring) {
+    if (body_type == GrammarExprType::kRegex || body_type == GrammarExprType::kSubstring ||
+        body_type == GrammarExprType::kJSONStringLiteral) {
       return VisitExpr(body_expr_id);
     }
     // Unwrap chains of single rule references (r ::= (x), x ::= (y), ...) produced by regex
@@ -3166,7 +3237,8 @@ class GrammarOptimizerImpl {
       }
       const auto& body = grammar->GetGrammarExpr(rule.body_expr_id);
       if (body.type == Grammar::Impl::GrammarExprType::kRegex ||
-          body.type == Grammar::Impl::GrammarExprType::kSubstring) {
+          body.type == Grammar::Impl::GrammarExprType::kSubstring ||
+          body.type == Grammar::Impl::GrammarExprType::kJSONStringLiteral) {
         continue;
       }
       XGRAMMAR_CHECK(body.type == Grammar::Impl::GrammarExprType::kChoices)
@@ -3179,6 +3251,7 @@ class GrammarOptimizerImpl {
         for (auto element_id : choice) {
           const auto& element = grammar->GetGrammarExpr(element_id);
           XGRAMMAR_CHECK(
+              element.type == Grammar::Impl::GrammarExprType::kJSONStringLiteral ||
               element.type == Grammar::Impl::GrammarExprType::kByteString ||
               element.type == Grammar::Impl::GrammarExprType::kCharacterClass ||
               element.type == Grammar::Impl::GrammarExprType::kCharacterClassStar
@@ -3798,6 +3871,7 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashSequence(
         return std::nullopt;
       }
       case (GrammarExprType::kRegex):
+      case (GrammarExprType::kJSONStringLiteral):
       case (GrammarExprType::kSubstring): {
         // Hash the content, like a byte string.
         for (const auto& element : expr) {

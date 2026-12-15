@@ -203,6 +203,9 @@ class Grammar::Impl {
     // and is carried through the grammar passes as-is; when GrammarFSMBuilder runs, it is
     // compiled into an automaton via a chunk-level suffix automaton (see SuffixAutomata).
     kSubstring,
+    // data format: decoded Unicode scalar values. Matches the complete quoted JSON
+    // string, including every legal escape spelling.
+    kJSONStringLiteral,
   };
 
   /*! \brief The object representing a grammar expr. */
