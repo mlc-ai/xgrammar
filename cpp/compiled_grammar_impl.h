@@ -69,6 +69,12 @@ struct AdaptiveTokenMask {
 
   std::vector<int32_t> uncertain_indices;
 
+  // Only in the rule-level cache. Byte-path masks defer every token extending a boundary,
+  // including tokens that may still match locally. Before publishing a per-grammar mask,
+  // either classify them for root/lookahead or move them to the runtime replay list.
+  // This field and uncertain_indices are mutually exclusive and only the latter is serialized.
+  std::vector<int32_t> deferred_indices;
+
   /*!
    * \brief Fast path for the body state of a counted repetition of a single character class.
    *
@@ -126,10 +132,10 @@ struct AdaptiveTokenMask {
   std::string Print(const TokenizerInfo& tokenizer_info) const;
 
   friend std::size_t MemorySize(const AdaptiveTokenMask& mask) {
-    return MemorySize(mask.uncertain_indices) + MemorySize(mask.accepted_indices) +
-           MemorySize(mask.rejected_indices) + MemorySize(mask.accepted_bitset) +
-           MemorySize(mask.repeat_interior_char_counts) + MemorySize(mask.repeat_interior_bitsets) +
-           MemorySize(mask.repeat_exit_tokens);
+    return MemorySize(mask.uncertain_indices) + MemorySize(mask.deferred_indices) +
+           MemorySize(mask.accepted_indices) + MemorySize(mask.rejected_indices) +
+           MemorySize(mask.accepted_bitset) + MemorySize(mask.repeat_interior_char_counts) +
+           MemorySize(mask.repeat_interior_bitsets) + MemorySize(mask.repeat_exit_tokens);
   }
 };
 

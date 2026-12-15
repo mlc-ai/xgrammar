@@ -174,12 +174,16 @@ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
   bool is_exact_lookahead = grammar_->GetRule(init_rule_id_).is_exact_lookahead;
   int prev_matched_size = 0;
   int last_rejected_range = 0;
-  int last_uncertain_range = 0;
-  if (is_root_rule) {
+  const bool deferred = !cache.deferred_indices.empty();
+  if (deferred) {
+    XGRAMMAR_DCHECK(cache.uncertain_indices.empty());
+    cache.uncertain_indices.swap(cache.deferred_indices);
+  }
+  if (is_root_rule && !deferred) {
     tmp_rejected_indices_ = cache.uncertain_indices;
   } else {
     const auto& lookahead_id = grammar_->GetRule(init_rule_id_).lookahead_assertion_id;
-    if (lookahead_id == -1) {
+    if (!is_root_rule && lookahead_id == -1) {
       return;
     }
     for (const auto& uncertain_index : cache.uncertain_indices) {
@@ -189,10 +193,6 @@ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
       bool accepted = true;
       if (uncertain_index < last_rejected_range) {
         tmp_rejected_indices_.push_back(uncertain_index);
-        continue;
-      }
-      if (uncertain_index < last_uncertain_range) {
-        // This token is already marked as uncertain.
         continue;
       }
       if (prev_token != nullptr) {
@@ -240,11 +240,21 @@ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
       XGRAMMAR_DCHECK(!tmp_can_reach_end_prefix_or_stack_.empty());
       bool can_reach_end = tmp_can_reach_end_prefix_or_stack_.back();
 
-      XGRAMMAR_DCHECK(!accepted) << "All the tokens are at least uncertain!";
-      if (can_reach_end && prev_matched_size > 0) {
+      // Unlike ordinary uncertain tokens, a deferred token may be accepted locally.
+      // ExcludeToken depends on the token ID, so its decisions cannot skip a subtree.
+      int32_t rejected_end = subtree_nodes_range[uncertain_index];
+      if (deferred && !accepted && FindMidTokenExcludeEdgeRow(prev_matched_size, -1)) {
+        const int32_t token_id = sorted_decoded_vocab[uncertain_index].first;
+        accepted = FindMidTokenExcludeEdgeRow(prev_matched_size, token_id) > 0;
+        rejected_end = uncertain_index + 1;
+      }
+      XGRAMMAR_DCHECK(deferred || !accepted);
+      if (accepted) {
+        tmp_accepted_indices_.push_back(uncertain_index);
+      } else if (!is_root_rule && can_reach_end && prev_matched_size > 0) {
         auto [lookahead_accepted, lookahead_completed] =
             IsTokenPassLookaheadAssertion(token, tmp_can_reach_end_stack_);
-        if ((!is_root_rule) && lookahead_accepted) {
+        if (lookahead_accepted) {
           if (lookahead_completed || !is_exact_lookahead) {
             tmp_uncertain_indices_.push_back(uncertain_index);
           } else {
@@ -252,11 +262,11 @@ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
           }
         } else {
           tmp_rejected_indices_.push_back(uncertain_index);
-          last_rejected_range = subtree_nodes_range[uncertain_index];
+          last_rejected_range = rejected_end;
         }
       } else {
         tmp_rejected_indices_.push_back(uncertain_index);
-        last_rejected_range = subtree_nodes_range[uncertain_index];
+        last_rejected_range = rejected_end;
       }
     }
   }
@@ -1097,7 +1107,8 @@ std::optional<AdaptiveTokenMask> GrammarMatcherForTokenMaskCache::GetASCIIFSMDir
   const auto& subtree_end = tokenizer_info_.GetTrieSubtreeNodesRange();
   std::vector<int32_t> accepted, uncertain;
   std::vector<int32_t> history{start};
-  std::vector<uint8_t> ended{static_cast<uint8_t>(rule_fsm.IsEndState(start))};
+  // Parent states already cover empty completions. Only a nonempty token prefix counts.
+  std::vector<uint8_t> ended{false};
   int32_t rejected_end = 0;
   int32_t previous = -1;
   for (int32_t index = 0; index < static_cast<int32_t>(vocab.size()); ++index) {
@@ -1204,11 +1215,24 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
     }
   }
 
-  if (auto direct_mask = GetDeterministicBytePathDirectMask(is_root_rule)) {
-    return std::move(*direct_mask);
+  auto direct_mask = GetDeterministicBytePathDirectMask(is_root_rule);
+  const bool byte_path = direct_mask.has_value();
+  if (!byte_path) {
+    direct_mask = GetASCIIFSMDirectMask(is_root_rule);
   }
-
-  if (auto direct_mask = GetASCIIFSMDirectMask(is_root_rule)) {
+  if (direct_mask) {
+    if (rule_level_cache_is_available) {
+      const auto& fsm = grammar_->per_rule_fsms[init_rule_id_].value();
+      // Keep the runtime replay list intact. Only the shared copy needs to distinguish
+      // unclassified byte-path extensions from tokens known to require a parent.
+      auto shared_mask = *direct_mask;
+      if (byte_path) {
+        shared_mask.deferred_indices.swap(shared_mask.uncertain_indices);
+      }
+      rule_level_cache_->AddCache(
+          fsm_hash.value(), new_state_id, fsm.GetNodeNum(), fsm.GetEdgeNum(), std::move(shared_mask)
+      );
+    }
     return std::move(*direct_mask);
   }
 

@@ -204,6 +204,85 @@ def test_direct_mask_storage(body, accepted, rejected, store_type):
         assert allowed == [True] * accepted + [False] * (info.vocab_size - accepted)
 
 
+@pytest.mark.parametrize("body,word", [("[a-z] [0-9]", "a1"), ('"ab" [0-9]', "ab1")])
+@pytest.mark.parametrize("copies", [(1, 20), (20, 1), (1000, 1000)])
+def test_direct_rule_cache_reuse(body, word, copies):
+    # The byte path stops before the digit. Its deferred tokens include a local match,
+    # an invalid extension, and tokens that need different parent continuations.
+    vocab = (
+        [word[:-1]] * copies[0]
+        + ["~"] * copies[1]
+        + [word, word[:-1] + "x", word + "!", word + "!x", word + "#", word + "#"]
+    )
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[])
+    # A bounded JIT compiler retains only the rule-level cache.
+    compiler = xgr.GrammarCompiler(info, cache_limit_bytes=1 << 20, enable_dynamic_compilation=True)
+    eager = xgr.GrammarCompiler(info, cache_enabled=False)
+    cases = [
+        (f'root ::= "/" run "!" | "?" run\nrun ::= {body}', "/"),
+        (f'root ::= "~" run "#" | "?" run\nrun ::= {body}', "~"),
+        (f'root ::= "@" run "!x"\nrun ::= {body}', "@"),
+        (f'root ::= "&" run "!"\nrun ::= {body} (= "#")', "&"),
+        (f"root ::= {body}", ""),
+    ]
+
+    def allowed(compiled, prefix):
+        matcher = xgr.GrammarMatcher(compiled)
+        if prefix:
+            assert matcher.accept_string(prefix)
+        result = xgr.allocate_token_bitmask(1, info.vocab_size)
+        matcher.fill_next_token_bitmask(result)
+        return bitmask_to_bool_mask(result, info.vocab_size)
+
+    assert compiler.get_cache_size_bytes() == 0
+    for source, prefix in cases:
+        actual = compiler.compile_grammar(source)
+        expected = allowed(eager.compile_grammar(source), prefix)
+        assert torch.equal(allowed(actual, prefix), expected)
+        assert compiler.get_cache_size_bytes() > 0
+        if prefix in ("~", ""):
+            restored = xgr.CompiledGrammar.deserialize_json(actual.serialize_json(), info)
+            assert torch.equal(allowed(restored, prefix), expected)
+
+
+def test_cached_byte_path_mid_token_exclusion():
+    # "ab" reaches ExcludeToken in the middle of the token. Rejecting ID 1 must not
+    # reject ID 2 (same bytes) or ID 3 (a longer token under the same prefix).
+    info = xgr.TokenizerInfo(["ab", "abq", "abq", "abqq", "x"], stop_token_ids=[])
+    compiler = xgr.GrammarCompiler(info, cache_limit_bytes=1 << 20, enable_dynamic_compilation=True)
+    body = '"ab" ExcludeToken(1)'
+    for source, prefix in [
+        (f'root ::= "/" run "!" | "?" run\nrun ::= {body}', "/"),
+        (f'root ::= ">" run "!"\nrun ::= {body}', ">"),
+        (f"root ::= {body}", ""),
+    ]:
+        matcher = xgr.GrammarMatcher(compiler.compile_grammar(source))
+        if prefix:
+            assert matcher.accept_string(prefix)
+        result = xgr.allocate_token_bitmask(1, info.vocab_size)
+        matcher.fill_next_token_bitmask(result)
+        assert bitmask_to_bool_mask(result, info.vocab_size)[0].tolist() == [
+            True,
+            False,
+            True,
+            True,
+            False,
+        ]
+        assert compiler.get_cache_size_bytes() > 0
+
+
+def test_ascii_empty_completion_does_not_defer_rejected_tokens():
+    # The optional rule can end before scanning 'b'. After 'b' it must read 'c',
+    # so 'bx' is rejected locally without consulting the parent.
+    info = xgr.TokenizerInfo(["!", "a", "b", "bc", "bx", "c", "d", "x", "z"], stop_token_ids=[])
+    source = 'root ::= "!" run "!" | "?" run\nrun ::= "a" ("bc")?'
+    _, eager, dynamic = compile_pair(source, False, info)
+    for compiled in (eager, dynamic):
+        cache = json.loads(compiled.serialize_json())["adaptive_token_mask_cache"]
+        (entry,) = [m for _, m in cache if m["accepted_indices"] == [2, 3]]
+        assert entry["uncertain_indices"] == []
+
+
 def test_converging_byte_paths_sparse_vocab():
     # The shared suffix sends this rule to the ASCII builder. "ba" follows "a" in sorted
     # order, but rejecting "a" must not skip the only valid token.
