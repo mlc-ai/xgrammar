@@ -30,6 +30,60 @@ std::vector<int32_t> Mask(GrammarMatcher* matcher, int vocab_size) {
   return storage;
 }
 
+TEST(DynamicCompilation, RepetitionAnalysisIsPerGrammarAndReused) {
+  const std::vector<std::string> vocab = {
+      "a", "aa", "aaaa", "!", "?", "a!", "aa!", "a?", "aa?", "b"
+  };
+  TokenizerInfo info(vocab);
+  auto check = [&](const CompiledGrammar& compiled, char terminator) {
+    GrammarMatcher matcher(compiled);
+    for (int count = 0; count <= 132; ++count) {
+      auto mask = Mask(&matcher, info.GetVocabSize());
+      for (int token = 0; token < static_cast<int>(vocab.size()); ++token) {
+        const auto& text = vocab[token];
+        int letters = 0;
+        while (letters < static_cast<int>(text.size()) && text[letters] == 'a') ++letters;
+        bool expected = letters == static_cast<int>(text.size()) && count + letters <= 132;
+        if (letters + 1 == static_cast<int>(text.size()) && text.back() == terminator) {
+          expected = count + letters >= 129 && count + letters <= 132;
+        }
+        EXPECT_EQ((static_cast<uint32_t>(mask[token / 32]) >> (token % 32)) & 1, expected)
+            << "count=" << count << " token=" << text;
+      }
+      if (count < 132) {
+        ASSERT_TRUE(matcher.AcceptString("a"));
+      }
+    }
+    ASSERT_TRUE(matcher.AcceptString(std::string(1, terminator)));
+    EXPECT_TRUE(matcher.IsCompleted());
+  };
+  for (bool dynamic : {false, true}) {
+    GrammarCompiler compiler(info, 1, false, -1, dynamic);
+    auto first = compiler.CompileGrammar("root ::= [a]{129,132} \"!\"");
+    auto second = compiler.CompileGrammar("root ::= [a]{129,132} \"?\"");
+    EXPECT_EQ(first->repetition_analysis_count, 1u);
+    EXPECT_EQ(second->repetition_analysis_count, 1u);
+    std::vector<std::future<void>> workers;
+    for (int i = 0; i < 8; ++i) {
+      workers.push_back(std::async(std::launch::async, [&, i] {
+        if (i % 2)
+          check(first, '!');
+        else
+          check(second, '?');
+      }));
+    }
+    for (auto& worker : workers) worker.get();
+    EXPECT_EQ(first->repetition_analysis_count, 1u);
+    EXPECT_EQ(second->repetition_analysis_count, 1u);
+    auto restored = CompiledGrammar::DeserializeJSON(first.SerializeJSON(), info);
+    ASSERT_TRUE(std::holds_alternative<CompiledGrammar>(restored));
+    auto roundtrip = std::get<CompiledGrammar>(restored);
+    check(roundtrip, '!');
+    EXPECT_EQ(roundtrip->repetition_analysis_count, 1u);
+    EXPECT_EQ(first->repetition_analysis_count, 1u);
+  }
+}
+
 TEST(DynamicCompilation, RuleCacheSharedAcrossGrammarsOutlivesCompiler) {
   TokenizerInfo info({"a", "b", "c", "ab", "ac", "x"});
   // A finite limit disables whole-grammar reuse, but rule-level reuse remains enabled.

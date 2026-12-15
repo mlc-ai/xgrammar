@@ -8,6 +8,7 @@
 
 #include <xgrammar/grammar.h>
 
+#include <bitset>
 #include <condition_variable>
 #include <exception>
 #if XGRAMMAR_BUILD_CXX_TESTS
@@ -138,6 +139,13 @@ XGRAMMAR_MEMBER_TABLE(
     &AdaptiveTokenMask::uncertain_indices
 );
 
+// Grammar-invariant eligibility and follow bytes for the counted-repetition fast path.
+struct RepetitionFollowBytes {
+  std::bitset<256> under_all;
+  std::bitset<256> under_any;
+  int32_t max_upper = 0;
+};
+
 /*!
  * \brief All information that we need to match tokens in the tokenizer to the specified grammar.
  * It is the result of preprocessing.
@@ -180,6 +188,7 @@ class CompiledGrammar::Impl {
   // Set before starting workers. Builder callbacks run outside the cache mutex; waiter callbacks
   // run under it and must not block or throw. Absent from production builds.
   std::function<void(const ParserState&, bool is_builder)> mask_build_test_hook;
+  std::size_t repetition_analysis_count{0};
 #endif
 
   /*! \brief Whether missing token mask cache entries should be generated on demand. */
@@ -200,6 +209,15 @@ class CompiledGrammar::Impl {
       const ParserState& state, std::unique_lock<std::mutex> lock
   );
 
+  // Initialize once after FSM construction or deserialization, before publishing this object.
+  void InitializeRepetitionInfo();
+
+  // Classify tokens only for eligible entry-state masks, using the immutable grammar analysis.
+  void PopulateRepeatInteriorBitsets(
+      std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>*
+          cache
+  ) const;
+
   /*! \brief Generate every token mask before serialization. */
   void MaterializeAdaptiveTokenMaskCache();
 
@@ -215,22 +233,12 @@ class CompiledGrammar::Impl {
       const TokenizerInfo& tokenizer_info
   );
   friend std::size_t MemorySize(const Impl& impl);
-};
 
-/*!
- * \brief Compute the counted-repetition fast path data for every mask in `cache`.
- *
- * Applies to the start state of a rule that matches one codepoint of a character class, when
- * every reference to the rule is a repeat edge followed only by bytes that no codepoint of the
- * class starts with. For those states, record the tokens decided by the repetition bounds alone,
- * with the repetitions they consume, and take them out of the mask's own classes so that the
- * matcher can decide them with a bound check.
- */
-void PopulateRepeatInteriorBitsets(
-    const Grammar& grammar,
-    const TokenizerInfo& tokenizer_info,
-    std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>* cache
-);
+ private:
+  // Derived, omitted from serialization. Written only during initialization, then read
+  // concurrently.
+  std::vector<std::optional<RepetitionFollowBytes>> repetition_info_;
+};
 
 XGRAMMAR_MEMBER_TABLE(
     CompiledGrammar::Impl,
