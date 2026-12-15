@@ -378,6 +378,15 @@ void PopulateRepeatInteriorBitsets(
 
 /******************* AdaptiveTokenMask *******************/
 
+static AdaptiveTokenMask::StoreType SelectStoreType(size_t accepted, size_t rejected) {
+  using StoreType = AdaptiveTokenMask::StoreType;
+  if (accepted >= AdaptiveTokenMask::USE_BITSET_THRESHOLD &&
+      rejected >= AdaptiveTokenMask::USE_BITSET_THRESHOLD) {
+    return StoreType::kAcceptedBitset;
+  }
+  return accepted < rejected ? StoreType::kAccepted : StoreType::kRejected;
+}
+
 AdaptiveTokenMask::AdaptiveTokenMask(
     size_t vocab_size,
     const std::vector<std::pair<int32_t, std::string>>& sorted_decoded_vocab,
@@ -385,13 +394,7 @@ AdaptiveTokenMask::AdaptiveTokenMask(
     const std::vector<int32_t>& rejected_indices,
     const std::vector<int32_t>& uncertain_indices
 ) {
-  auto size_acc = accepted_indices.size();
-  auto size_rej = rejected_indices.size();
-
-  store_type = size_acc >= USE_BITSET_THRESHOLD && size_rej >= USE_BITSET_THRESHOLD
-                   ? StoreType::kAcceptedBitset
-               : size_acc < size_rej ? StoreType::kAccepted
-                                     : StoreType::kRejected;
+  store_type = SelectStoreType(accepted_indices.size(), rejected_indices.size());
 
   if (store_type == StoreType::kAcceptedBitset) {
     accepted_bitset = DynamicBitset(vocab_size);
@@ -427,6 +430,38 @@ AdaptiveTokenMask::AdaptiveTokenMask(
     this->accepted_indices = accepted_indices;
   }
   this->uncertain_indices = uncertain_indices;
+}
+
+AdaptiveTokenMask AdaptiveTokenMask::FromDirectMask(
+    const TokenizerInfo& tokenizer_info,
+    const std::vector<int32_t>& accepted_indices,
+    const std::vector<int32_t>& uncertain_indices
+) {
+  const auto& vocab = tokenizer_info.GetSortedDecodedVocab();
+  const size_t rejected_count = vocab.size() - accepted_indices.size() - uncertain_indices.size();
+  if (SelectStoreType(accepted_indices.size(), rejected_count) != StoreType::kRejected) {
+    return AdaptiveTokenMask(
+        tokenizer_info.GetVocabSize(), vocab, accepted_indices, uncertain_indices
+    );
+  }
+
+  // Emit only gaps in the two sorted lists. Uncertain tokens are checked at runtime.
+  AdaptiveTokenMask mask;
+  mask.store_type = StoreType::kRejected;
+  mask.uncertain_indices = uncertain_indices;
+  mask.rejected_indices.reserve(rejected_count);
+  auto accepted = accepted_indices.begin();
+  auto uncertain = uncertain_indices.begin();
+  for (int32_t i = 0; mask.rejected_indices.size() < rejected_count; ++i) {
+    if (accepted != accepted_indices.end() && *accepted == i) {
+      ++accepted;
+    } else if (uncertain != uncertain_indices.end() && *uncertain == i) {
+      ++uncertain;
+    } else {
+      mask.rejected_indices.push_back(i);
+    }
+  }
+  return mask;
 }
 
 std::string AdaptiveTokenMask::Print(const TokenizerInfo& tokenizer_info) const {

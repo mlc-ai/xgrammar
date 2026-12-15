@@ -115,6 +115,14 @@ struct AdaptiveTokenMask {
       const std::vector<int32_t>& uncertain_indices
   );
 
+  /*! \brief Build from sorted, disjoint accepted and uncertain indices without enumerating
+   * rejected tokens unless they are the preferred representation. */
+  static AdaptiveTokenMask FromDirectMask(
+      const TokenizerInfo& tokenizer_info,
+      const std::vector<int32_t>& accepted_indices,
+      const std::vector<int32_t>& uncertain_indices
+  );
+
   std::string Print(const TokenizerInfo& tokenizer_info) const;
 
   friend std::size_t MemorySize(const AdaptiveTokenMask& mask) {

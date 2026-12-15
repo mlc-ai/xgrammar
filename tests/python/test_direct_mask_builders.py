@@ -169,6 +169,40 @@ def assert_same_mask(actual, expected):
     torch.testing.assert_close(mask(actual), mask(expected), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("body", ['"abc"', "[a-z] [a-z] [a-z]"], ids=["byte-path", "ascii"])
+@pytest.mark.parametrize(
+    "accepted,rejected,store_type",
+    # Serialized store types are 0 (accepted), 1 (rejected), and 2 (bitset).
+    [(3, 0, 1), (3, 3, 1), (3, 4, 0), (1000, 999, 1), (1000, 1000, 2)],
+)
+def test_direct_mask_storage(body, accepted, rejected, store_type):
+    # Duplicate decoded strings have distinct IDs. Only "abc!" can cross into the caller.
+    source = f'root ::= "!" run "!" | "?" run\nrun ::= {body}'
+    # Put gaps on both sides of the sorted tokens, with IDs in a different order.
+    gaps = ["!"] + ["~"] * (rejected - 1) if rejected else []
+    vocab = ["abc"] * accepted + ["abc!", "abc?"] + gaps + ["<stop>"]
+    info = xgr.TokenizerInfo(vocab, vocab_size=len(vocab) + 8, stop_token_ids=[len(vocab) - 1])
+    _, eager, dynamic = compile_pair(source, False, info)
+    serialized = dynamic.serialize_json()
+    cache = json.loads(serialized)["adaptive_token_mask_cache"]
+    # Only the start of run classifies exactly these two extensions as uncertain.
+    ordered = sorted(vocab[:-1])
+    uncertain = [i for i, token in enumerate(ordered) if token in ("abc!", "abc?")]
+    (entry,) = [m for _, m in cache if m["uncertain_indices"] == uncertain]
+    assert entry["store_type"] == store_type
+    if store_type == 1:  # kRejected
+        expected = [i for i, token in enumerate(ordered) if token in ("!", "~")]
+        assert entry["rejected_indices"] == expected
+
+    for compiled in (eager, dynamic, xgr.CompiledGrammar.deserialize_json(serialized, info)):
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string("!")
+        result = xgr.allocate_token_bitmask(1, info.vocab_size)
+        matcher.fill_next_token_bitmask(result)
+        allowed = bitmask_to_bool_mask(result, info.vocab_size)[0].tolist()
+        assert allowed == [True] * (accepted + 1) + [False] * (info.vocab_size - accepted - 1)
+
+
 def test_converging_byte_paths_sparse_vocab():
     # The shared suffix sends this rule to the ASCII builder. "ba" follows "a" in sorted
     # order, but rejecting "a" must not skip the only valid token.

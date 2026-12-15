@@ -984,9 +984,7 @@ GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root
       std::unique(uncertain_indices.begin(), uncertain_indices.end()), uncertain_indices.end()
   );
 
-  return AdaptiveTokenMask(
-      tokenizer_info_.GetVocabSize(), sorted_vocab, accepted_indices, uncertain_indices
-  );
+  return AdaptiveTokenMask::FromDirectMask(tokenizer_info_, accepted_indices, uncertain_indices);
 }
 
 namespace {
@@ -1143,7 +1141,7 @@ std::optional<AdaptiveTokenMask> GrammarMatcherForTokenMaskCache::GetASCIIFSMDir
       rejected_end = subtree_end[index];
     }
   }
-  return AdaptiveTokenMask(tokenizer_info_.GetVocabSize(), vocab, accepted, uncertain);
+  return AdaptiveTokenMask::FromDirectMask(tokenizer_info_, accepted, uncertain);
 }
 
 AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_root_rule) {
