@@ -293,7 +293,7 @@ TEST(XGrammarSerializationTest, TestTokenizerInfoRoundtripPreservesDerivedData) 
       original.ImplPtr()->GetTokenIdToSortedVocabIndex()
   );
   EXPECT_EQ(
-      recovered.ImplPtr()->GetTokenIdToSortedVocabIndex(), (std::vector<int32_t>{0, 1, -1, -1})
+      recovered.ImplPtr()->GetTokenIdToSortedVocabIndex(), (std::vector<int32_t>{0, 2, 1, -1})
   );
 }
 
