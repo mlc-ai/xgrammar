@@ -850,6 +850,7 @@ GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root
   constexpr size_t kMaxDirectPaths = 32768;
   constexpr size_t kMaxDirectPathBytes = 256;
   constexpr size_t kMinBoundaryPrefixBytes = 2;
+  constexpr size_t kMaxUncertainTokens = 256;
   // Keep the visited set on the stack for small FSMs.
   constexpr int kInlineStates = 256;
   uint32_t inline_visited[kInlineStates / 32] = {};
@@ -971,6 +972,10 @@ GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root
       }
       if (token.size() > prefix.size()) {
         uncertain_indices.push_back(static_cast<int32_t>(it - sorted_vocab.begin()));
+        // Bound runtime replay across all prefixes, even when a long prefix is common.
+        if (uncertain_indices.size() > kMaxUncertainTokens) {
+          return std::nullopt;
+        }
       }
     }
   }
