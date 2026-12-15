@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import xgrammar as xgr
+from xgrammar.testing import bitmask_to_bool_mask
 
 VOCAB = [bytes([i]) for i in range(256)] + [
     b"ab",
@@ -157,6 +158,40 @@ def mask(matcher):
 
 def assert_same_mask(actual, expected):
     torch.testing.assert_close(mask(actual), mask(expected), rtol=0, atol=0)
+
+
+def test_converging_byte_paths_sparse_vocab():
+    # The shared suffix sends this rule to the ASCII builder. "ba" follows "a" in sorted
+    # order, but rejecting "a" must not skip the only valid token.
+    info = xgr.TokenizerInfo(["!", "a", "ba", "<stop>"], stop_token_ids=[3])
+    source = 'root ::= "!" run\nrun ::= [bd] "a"'
+    _, eager, dynamic = compile_pair(source, False, info)
+    for compiled in (eager, dynamic):
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_token(0)
+        result = xgr.allocate_token_bitmask(1, info.vocab_size)
+        matcher.fill_next_token_bitmask(result)
+        assert bitmask_to_bool_mask(result, info.vocab_size)[0].tolist() == [
+            False,
+            False,
+            True,
+            False,
+        ]
+        assert matcher.accept_token(2)
+
+
+def test_converging_byte_paths_keep_both_prefixes():
+    # Each pair of edges shares a suffix. Skipping a revisited state would lose valid tokens.
+    source = 'root ::= "!" run\nrun ::= ' + " ".join(["[ac]"] * 14)
+    info = xgr.TokenizerInfo(["!", "aa", "ac", "ca", "cc", "ab", "<stop>"], stop_token_ids=[6])
+    _, eager, dynamic = compile_pair(source, False, info)
+    for compiled in (eager, dynamic):
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_token(0)
+        result = xgr.allocate_token_bitmask(1, info.vocab_size)
+        matcher.fill_next_token_bitmask(result)
+        allowed = bitmask_to_bool_mask(result, info.vocab_size)[0]
+        assert allowed.tolist() == [False, True, True, True, True, False, False]
 
 
 @pytest.mark.parametrize("cache_enabled", [False, True])

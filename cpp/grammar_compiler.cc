@@ -850,6 +850,11 @@ GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root
   constexpr size_t kMaxDirectPaths = 32768;
   constexpr size_t kMaxDirectPathBytes = 256;
   constexpr size_t kMinBoundaryPrefixBytes = 2;
+  // Keep the visited set on the stack for small FSMs.
+  constexpr int kInlineStates = 256;
+  uint32_t inline_visited[kInlineStates / 32] = {};
+  const int num_states = fsm.NumStates();
+  DynamicBitset expanded(num_states, num_states <= kInlineStates ? inline_visited : nullptr);
   size_t visited_paths = 0;
   while (!pending.empty()) {
     PendingPath path = std::move(pending.back());
@@ -890,6 +895,12 @@ GrammarMatcherForTokenMaskCache::GetDeterministicBytePathDirectMask(bool is_root
       boundary_prefixes.push_back(std::move(path.bytes));
       continue;
     }
+    // A shared suffix or cycle can generate exponentially many paths. Fall back instead of
+    // dropping a prefix. Shared boundaries above are safe because we never expand them.
+    if (expanded[path.state]) {
+      return std::nullopt;
+    }
+    expanded.Set(path.state);
     for (const auto& edge : edges) {
       std::string next_bytes = path.bytes;
       next_bytes.push_back(static_cast<char>(edge.min));
