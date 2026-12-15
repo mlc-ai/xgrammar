@@ -537,6 +537,25 @@ def test_vocab_size():
     assert rejected_tokens == [i for i in range(64) if i != 7]
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "original_stop,valid", [("<stop>", False), ("a", True), ("ab1", True), ("", False)]
+)
+def test_displaced_stop_token(dynamic, original_stop, valid):
+    vocab = ["!", "a", "ab", "abx", "aby", original_stop]
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=[5])
+    compiler = xgr.GrammarCompiler(info, cache_enabled=False, enable_dynamic_compilation=dynamic)
+    compiled = compiler.compile_grammar('root ::= "!" run "!" | "?" run\nrun ::= "ab" [0-9]')
+    for override, expected in [(None, False), ([4], valid)]:
+        matcher = xgr.GrammarMatcher(compiled, override_stop_tokens=override)
+        assert matcher.accept_string("!")
+        mask = xgr.allocate_token_bitmask(1, info.vocab_size)
+        matcher.fill_next_token_bitmask(mask)
+        rejected = _get_masked_tokens_from_bitmask(mask, info.vocab_size)
+        assert (5 not in rejected) == expected
+        assert matcher.accept_token(5) == expected
+
+
 tokenizer_path_override_stop_tokens = [
     ("meta-llama/Llama-2-7b-chat-hf", [2]),
     ("meta-llama/Meta-Llama-3-8B-Instruct", [128001, 128009]),

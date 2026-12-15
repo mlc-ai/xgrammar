@@ -289,7 +289,9 @@ TokenizerInfo::Impl::Impl(
         (stop_token_ids &&
          std::find(stop_token_ids->begin(), stop_token_ids->end(), i) != stop_token_ids->end())) {
       stop_token_ids_.push_back(i);
-    } else if (IsSpecialToken(token)) {
+    }
+    // A matcher can override the stop IDs, so compile nonempty stop tokens as ordinary text too.
+    if (IsSpecialToken(token)) {
       special_token_ids_.push_back(i);
     } else {
       sorted_decoded_vocab_.push_back({i, token});

@@ -180,13 +180,14 @@ def test_direct_mask_storage(body, accepted, rejected, store_type):
     source = f'root ::= "!" run "!" | "?" run\nrun ::= {body}'
     # Put gaps on both sides of the sorted tokens, with IDs in a different order.
     gaps = ["!"] + ["~"] * (rejected - 1) if rejected else []
-    vocab = ["abc"] * accepted + ["abc!", "abc?"] + gaps + ["<stop>"]
+    # The final stop ID counts as an accepted prefix during compilation, then gets masked.
+    vocab = ["abc"] * (accepted - 1) + ["abc!", "abc?"] + gaps + ["abc"]
     info = xgr.TokenizerInfo(vocab, vocab_size=len(vocab) + 8, stop_token_ids=[len(vocab) - 1])
     _, eager, dynamic = compile_pair(source, False, info)
     serialized = dynamic.serialize_json()
     cache = json.loads(serialized)["adaptive_token_mask_cache"]
     # Only the start of run classifies exactly these two extensions as uncertain.
-    ordered = sorted(vocab[:-1])
+    ordered = sorted(vocab)
     uncertain = [i for i, token in enumerate(ordered) if token in ("abc!", "abc?")]
     (entry,) = [m for _, m in cache if m["uncertain_indices"] == uncertain]
     assert entry["store_type"] == store_type
@@ -200,7 +201,7 @@ def test_direct_mask_storage(body, accepted, rejected, store_type):
         result = xgr.allocate_token_bitmask(1, info.vocab_size)
         matcher.fill_next_token_bitmask(result)
         allowed = bitmask_to_bool_mask(result, info.vocab_size)[0].tolist()
-        assert allowed == [True] * (accepted + 1) + [False] * (info.vocab_size - accepted - 1)
+        assert allowed == [True] * accepted + [False] * (info.vocab_size - accepted)
 
 
 def test_converging_byte_paths_sparse_vocab():

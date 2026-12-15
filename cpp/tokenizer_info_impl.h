@@ -81,7 +81,8 @@ class TokenizerInfo::Impl {
   /*! \brief The vocabulary. Special tokens are included. */
   std::vector<std::string> decoded_vocab_;
   /*! \brief All (id, token) pairs sorted in lexicographic order. This sorting is done to
-   * maximize prefix reuse during matching. Special tokens and stop tokens are not included. */
+   * maximize prefix reuse during matching. Includes nonempty stop tokens and excludes special
+   * tokens. */
   std::vector<std::pair<int32_t, std::string>> sorted_decoded_vocab_;
   /*! \brief A pesudo-trie. trie_subtree_nodes_range[i] stores how many nodes there are in the
    * subtree. */

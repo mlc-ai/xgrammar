@@ -353,6 +353,14 @@ def test_trie_subtree_only_contains_prefixed_tokens(
     assert allowed == expected_allowed
 
 
+def test_stop_tokens_in_sorted_vocab():
+    info = xgr.TokenizerInfo(["a", "a", "", "ab"], vocab_size=5, stop_token_ids=[1, 2])
+    serialized = json.loads(info.serialize_json())
+    assert info.stop_token_ids == [1, 2]
+    assert info.special_token_ids == [2, 4]
+    assert sorted(serialized["sorted_decoded_vocab"]) == [[0, "a"], [1, "a"], [3, "ab"]]
+
+
 def test_trie_subtree_nodes_range():
     vocab = ["a", "ab", "abc", "ba", "bab", "c", "ca", "cab"]
     tokenizer_info = xgr.TokenizerInfo(vocab)
