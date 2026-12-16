@@ -4240,6 +4240,23 @@ std::string XMLToolCallingConverter::NextSeparator(bool is_end) {
   return JSONSchemaConverter::NextSeparator(is_end);
 }
 
+int32_t XMLToolCallingConverter::GenerateBoundedXMLString(
+    const StringSpec& spec, const std::string& rule_name
+) {
+  // Keep the raw value delimiter-aware. A finite repetition of all Unicode
+  // characters also consumes argument and tool delimiters, retaining old parses.
+  auto original_excludes = excludes_;
+  excludes_.push_back(xml_wrapper_.parameter_suffix);
+  const auto regex = "[\\s\\S]{" + std::to_string(spec.min_length) + ",}";
+  auto body = ExcludingString(regex, rule_name, false, {});
+  excludes_ = std::move(original_excludes);
+  const auto bounded_rule = builder_.AddRuleWithHint(rule_name + "_bounded_xml", body);
+  if (spec.max_length != -1) {
+    builder_.UpdateMaxChars(bounded_rule, spec.max_length);
+  }
+  return RuleRef(bounded_rule);
+}
+
 int32_t XMLToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
@@ -4254,8 +4271,10 @@ int32_t XMLToolCallingConverter::GenerateString(
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
     const bool bounded = spec.min_length != 0 || spec.max_length != -1;
-    if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
-      return GenerateGLMBoundedString(spec, rule_name);
+    if ((json_format_ == JSONFormat::kGlmXML || json_format_ == JSONFormat::kDeepSeekXML ||
+         json_format_ == JSONFormat::kDeepSeekV41XML) &&
+        bounded && !spec.format.has_value()) {
+      return GenerateBoundedXMLString(spec, rule_name);
     }
     // Without exclusions, a length bound or an unrecognized format keeps the plain repetition.
     if (excludes_.empty() && (bounded || spec.format.has_value())) {
