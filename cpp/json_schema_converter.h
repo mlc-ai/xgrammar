@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "grammar_builder.h"
+#include "support/encoding.h"
 #include "support/utils.h"
 
 namespace xgrammar {
@@ -577,9 +578,18 @@ class JSONSchemaConverter {
   // Trie over property names, for key patterns that exclude specific properties
   struct TrieNode {
     bool is_terminal = false;
-    std::map<uint8_t, TrieNode> children;
+    std::map<TCodepoint, TrieNode> children;
+    int state = -1;
+    void Insert(const std::string& key);
   };
-  int32_t BuildTrieBody(const TrieNode& node, const std::string& rule_name);
+  int32_t BuildTrieBody(TrieNode&& root, const std::string& rule_name);
+  static FSMWithStartEnd BuildKeyFSM(TrieNode&& root);
+  int32_t EmitFilteredString(
+      FSMWithStartEnd fsm,
+      const std::string& rule_name,
+      bool close_json_string,
+      bool share_continuations
+  );
 
   // Reused grammar expression ids
   std::optional<int32_t> empty_expr_id_;
