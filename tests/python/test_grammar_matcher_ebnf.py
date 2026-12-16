@@ -87,6 +87,16 @@ def test_repetition_with_empty(input: str, accepted: bool):
         ('root ::= r "a"\nr ::= r{2,}', [], ["a", ""]),
         ('root ::= r "a"\nr ::= s{0,2}\ns ::= r', ["a"], ["", "aa"]),
         ('root ::= r "a"\nr ::= s{1,2}\ns ::= r{0,2}', ["a"], ["", "aa"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= b "z"\na ::= b{0,2}\nb ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= b{2,}\nb ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z" | "y"\na ::= b{1,2}\nb ::= a{1,2}', ["y"], ["z", ""]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= c{1,2}\nc ::= a{0,3}', ["z"], ["", "zz"]),
+        ('root ::= a "z" | "y"\na ::= b{1,2}\nb ::= c{1,2}\nc ::= a{2,3}', ["y"], ["z"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= c\nc ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= (a){0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= (b{0,2}){0,2}\nb ::= a', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= "x" | a{0,2}', ["z", "xz", "xxxxz"], ["zz"]),
     ],
 )
 def test_repetition_of_itself(grammar_str: str, accepted: List[str], rejected: List[str]):
