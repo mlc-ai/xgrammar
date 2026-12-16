@@ -80,6 +80,7 @@ logging.level = "INFO"
 # Wheel configuration
 wheel.packages = ["python/xgrammar"]
 wheel.install-dir = "xgrammar"
+wheel.py-api = "py3"
 
 # Source distribution configuration
 sdist.include = [
