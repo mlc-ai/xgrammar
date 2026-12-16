@@ -285,3 +285,81 @@ TEST(JSONStringLiteral, InlineAlternativesPreserveEscapeIdentity) {
     EXPECT_FALSE(matcher.AcceptString(R"({"\u0061b":1})"));
   }
 }
+
+TEST(JSONEscapeRange, PrefixMasksAndRoundtrip) {
+  std::vector<std::string> vocab;
+  for (int i = 0; i < 256; ++i) vocab.emplace_back(1, char(i));
+  TokenizerInfo info(vocab);
+  for (auto bad : {"JSONEscapeRange(-1, 1)", "JSONEscapeRange(2, 1)", "JSONEscapeRange(0, 65536)"})
+    EXPECT_THROW(Grammar::FromEBNF(std::string("root ::= ") + bad), std::exception);
+  for (bool dynamic : {false, true}) {
+    GrammarCompiler compiler(info, 1, true, -1, dynamic);
+    auto grammar = Grammar::FromEBNF(
+        R"(root ::= JSONEscapeRange(97, 97) "!" | JSONEscapeRange(97, 98) "?" | "x")"
+    );
+    auto compiled = compiler.CompileGrammar(Grammar::FromEBNF(grammar.ToString()));
+    EXPECT_TRUE(compiled->json_escape_masks.empty());
+    GrammarMatcher prefix(compiled, std::nullopt, true);
+    ASSERT_TRUE(prefix.AcceptString("\\"));
+    EXPECT_EQ(prefix.FindJumpForwardString(), "u006");
+    auto restored = CompiledGrammar::DeserializeJSON(compiled.SerializeJSON(), info);
+    ASSERT_TRUE(std::holds_alternative<CompiledGrammar>(restored));
+    for (auto cg : {compiled, std::get<CompiledGrammar>(restored)}) {
+      for (auto good : {"\\u0061!", "\\u0061?", "\\u0062?", "x"})
+        CheckLiteral(cg, good, vocab.size());
+      for (auto bad : {"\\u0062!", "\\u0063", "\\u0g", "\\x", "\\t", "a!"}) {
+        GrammarMatcher m(cg, std::nullopt, true);
+        EXPECT_FALSE(m.AcceptString(bad)) << bad;
+      }
+    }
+    auto any = compiler.CompileGrammar("root ::= JSONEscapeRange(0, 65535)");
+    CheckLiteral(any, "\\u1234", vocab.size());
+    auto size = any->json_escape_masks.size();
+    CheckLiteral(any, "\\uFECa", vocab.size());
+    EXPECT_EQ(any->json_escape_masks.size(), size);
+    CheckLiteral(any, "\\t", vocab.size());
+  }
+}
+
+TEST(JSONEscapeRange, AdditionalKeyFallback) {
+  std::vector<std::string> vocab;
+  for (int i = 0; i < 256; ++i) vocab.emplace_back(1, char(i));
+  for (bool dynamic : {false, true}) {
+    GrammarCompiler compiler(TokenizerInfo(vocab), 1, false, -1, dynamic);
+    auto cg = compiler.CompileJSONSchema(
+        R"({"type":"object","properties":{"a":{"type":"integer"},"a😀":{"type":"integer"}},"additionalProperties":{"type":"string"}})"
+    );
+    CheckLiteral(cg, R"({"b":"s"})", vocab.size());
+    EXPECT_TRUE(cg->json_escape_masks.empty());
+    CheckLiteral(cg, R"({"\u0062":"s"})", vocab.size());
+    EXPECT_FALSE(cg->json_escape_masks.empty());
+    CheckLiteral(cg, R"({"a\uD83d\uDE00":1})", vocab.size());
+    CheckLiteral(cg, R"({"a\uD83d\uDE01":"s"})", vocab.size());
+    for (auto text : {R"({"\u0061":"s"})", R"({"a\uD83d\uDE00":"s"})", R"({"\u4ZZZ":1})"}) {
+      GrammarMatcher m(cg, std::nullopt, true);
+      EXPECT_FALSE(m.AcceptString(text)) << text;
+    }
+  }
+}
+
+TEST(JSONEscapeRange, SuffixStopUsesBytePaths) {
+  std::vector<std::string> vocab;
+  for (int i = 0; i < 256; ++i) vocab.emplace_back(1, char(i));
+  GrammarCompiler compiler(TokenizerInfo(vocab), 1, false);
+  GrammarBuilder builder;
+  int root = builder.AddRule("root", builder.AddJSONEscapeRange(10, 0xafff));
+  GrammarBuilder::SuffixStopInfo suffix;
+  suffix.hidden_suffix_bytes = 1;
+  builder.UpdateSuffixStopInfo(root, suffix);
+  auto compiled = compiler.CompileGrammar(builder.Get("root"));
+  ASSERT_TRUE(compiled.GetGrammar()->HasSuffixStopInfo());
+  const auto& fsm = compiled.GetGrammar()->complete_fsm;
+  for (int i = 0; i < fsm.NumStates(); ++i)
+    for (auto edge : fsm.GetEdges(i)) EXPECT_LE(edge.max, 255);
+  for (auto text : {"\\n", "\\u000a", "\\u0Bec", "\\uAffF"})
+    CheckLiteral(compiled, text, vocab.size());
+  for (auto text : {"\\t", "\\u0009", "\\ub000", "\\uX"}) {
+    GrammarMatcher matcher(compiled, std::nullopt, true);
+    EXPECT_FALSE(matcher.AcceptString(text));
+  }
+}

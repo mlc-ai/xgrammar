@@ -199,3 +199,40 @@ def test_unicode_siblings_with_shared_suffix_and_distinct_values():
         assert not _is_grammar_accept_string(grammar, prefix + str(i + 1) + "}")
         assert not _is_grammar_accept_string(grammar, prefix + '"other"}')
     assert _is_grammar_accept_string(grammar, r'{"\ud83d\ude02_tail":"other"}')
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_additional_key_escape_prefix_masks(dynamic):
+    names = ["a", "aé", "a😀", "a😁", "a\n", "a/"]
+    schema = {
+        "type": "object",
+        "properties": {name: {"type": "integer"} for name in names},
+        "additionalProperties": {"type": "string"},
+    }
+    # Tokens end the key and cross into a value whose type distinguishes the two paths.
+    cases = [
+        (r'{"\u0061\u', ["00e9", "000a", "002F", "0062", "0123", "1234", "00eX", "12G4"]),
+        (r'{"a\uD83D', [r"\uDE00", r"\ude01", r"\uDe02", "x", "", r"\uDEx0"]),
+        ('{"a' + "\\", ["n", "/", "t", "v", "u0062", "u0Z11"]),
+    ]
+    for prefix, endings in cases:
+        vocab = [end + '":' + value + "}" for end in endings for value in ["1", '"s"']]
+        info = xgr.TokenizerInfo(vocab + ["[EOS]"], stop_token_ids=[len(vocab)])
+        compiler = xgr.GrammarCompiler(info, enable_dynamic_compilation=dynamic)
+        grammar = grammar_for(schema)
+        for candidate in [grammar, xgr.Grammar.from_ebnf(str(grammar))]:
+            matcher = xgr.GrammarMatcher(compiler.compile_grammar(candidate))
+            assert matcher.accept_string(prefix)
+            mask = xgr.allocate_token_bitmask(1, len(vocab) + 1)
+            matcher.fill_next_token_bitmask(mask)
+            for i, token in enumerate(vocab):
+                try:
+                    key, value = next(iter(json.loads(prefix + token).items()))
+                    expected = (key in names) == isinstance(value, int)
+                except json.JSONDecodeError:
+                    expected = False
+                assert bool(int(mask[0, 0]) & (1 << i)) == expected, (prefix, token)
+                assert matcher.accept_token(i) == expected, (prefix, token)
+                if expected:
+                    assert matcher.is_completed()
+                    matcher.rollback(1)
