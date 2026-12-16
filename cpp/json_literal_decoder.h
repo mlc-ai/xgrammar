@@ -153,9 +153,11 @@ inline bool CanAdvanceJSONEscape(const CompactFSM& fsm, int source, int pending,
   }
   bool possible = false;
   AdvanceJSONUnit(
-      SplitJSONEdges(fsm.GetEdges(source)).escapes, source, pending, byte, [&](int, int) {
-        possible = true;
-      }
+      SplitJSONEdges(fsm.GetEdges(source)).escapes,
+      source,
+      pending,
+      byte,
+      [&](int, int) { possible = true; }
   );
   return possible;
 }

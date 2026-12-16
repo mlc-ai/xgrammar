@@ -1157,7 +1157,11 @@ void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
   if (state.sub_element_id >= kJSONUnitPrefix) {
     auto edges = SplitJSONEdges(grammar_->complete_fsm.GetEdges(state.element_id)).escapes;
     AdvanceJSONUnit(
-        edges, state.element_id, state.sub_element_id, ch, [&](int target, int pending) {
+        edges,
+        state.element_id,
+        state.sub_element_id,
+        ch,
+        [&](int target, int pending) {
           auto next = state;
           next.element_id = target;
           next.sub_element_id = pending;
