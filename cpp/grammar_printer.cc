@@ -108,6 +108,9 @@ std::string GrammarPrinter::PrintGrammarExpr(const GrammarExpr& grammar_expr) {
       return PrintTokenTagDispatch(grammar_expr);
     case GrammarExprType::kRegex:
       return PrintRegex(grammar_expr);
+    case GrammarExprType::kJSONEscapeRange:
+      return "JSONEscapeRange(" + std::to_string(grammar_expr[0]) + ", " +
+             std::to_string(grammar_expr[1]) + ")";
     case GrammarExprType::kJSONStringLiteral: {
       std::string quoted = "\"";
       for (auto cp : grammar_expr) {

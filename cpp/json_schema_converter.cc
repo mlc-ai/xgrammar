@@ -2488,40 +2488,7 @@ FSMWithStartEnd JSONSchemaConverter::BuildKeyFSM(TrieNode&& root) {
 int32_t JSONSchemaConverter::BuildTrieBody(TrieNode&& root, const std::string& rule_name) {
   const int32_t rest = RuleRef(kBasicStringSub);
   const int32_t close = ByteString("\"");
-  const int32_t unicode = ByteString("\\u");
-  const int32_t hex = builder_.AddCharacterClass({{'0', '9'}, {'A', 'F'}, {'a', 'f'}});
-  std::vector<int32_t> tails{rest};
-  auto tail = [&](int remaining) {
-    while (static_cast<int>(tails.size()) <= remaining) {
-      tails.push_back(
-          RuleRef(builder_.AddRuleWithHint(rule_name + "_hex", Sequence({hex, tails.back()})))
-      );
-    }
-    return tails[remaining];
-  };
-
-  // Cache the hex classes used for both matching and diverging prefixes.
-  std::map<int, int32_t> classes;
-  auto digits = [&](int mask) {
-    auto [it, fresh] = classes.emplace(mask, -1);
-    if (fresh) {
-      std::vector<CharacterClassElement> ranges;
-      for (int c : std::string_view("0123456789ABCDEFabcdef")) {
-        int value = c <= '9' ? c - '0' : (c | 32) - 'a' + 10;
-        if (!(mask & (1 << value))) continue;
-        if (!ranges.empty() && ranges.back().upper + 1 == c) {
-          ranges.back().upper = c;
-        } else {
-          ranges.push_back({c, c});
-        }
-      }
-      it->second = builder_.AddCharacterClass(ranges);
-    }
-    return it->second;
-  };
-
   using Edges = std::map<TCodepoint, int32_t>;
-  std::map<std::vector<TCodepoint>, int32_t> fallbacks;
   auto emit = [&](bool terminal, const Edges& raw, const Edges& units) {
     std::vector<int32_t> choices;
     if (!terminal) choices.push_back(close);
@@ -2537,62 +2504,18 @@ int32_t JSONSchemaConverter::BuildTrieBody(TrieNode&& root, const std::string& r
       return Choice(choices);
     }
 
-    constexpr std::string_view controls = "\"\\/\b\f\n\r\t";
-    constexpr std::string_view escapes = "\"\\/bfnrt";
-    std::vector<CharacterClassElement> other;
-    for (size_t i = 0; i < controls.size(); ++i) {
-      auto it = units.find(controls[i]);
-      if (it == units.end()) {
-        other.push_back({escapes[i], escapes[i]});
-      } else {
-        choices.push_back(Sequence({ByteString(std::string("\\") + escapes[i]), it->second}));
-      }
-    }
-    if (!other.empty())
-      choices.push_back(Sequence({ByteString("\\"), builder_.AddCharacterClass(other), rest}));
-
-    // Emit the complement once per set of outgoing UTF-16 units. Every
-    // mismatching prefix consumes exactly the remaining number of hex digits.
-    std::vector<TCodepoint> keys;
+    // Each unit either continues one trie suffix or falls into a gap. The matcher
+    // decodes escapes on demand, sharing all partial prefixes at this node.
+    auto add_range = [&](int lo, int hi, int32_t next) {
+      if (lo <= hi) choices.push_back(Sequence({builder_.AddJSONEscapeRange(lo, hi), next}));
+    };
+    int lower = 0;
     for (auto [unit, next] : units) {
-      keys.push_back(unit);
-      std::vector<int32_t> path{unicode};
-      for (int shift = 12; shift >= 0; shift -= 4)
-        path.push_back(digits(1 << ((unit >> shift) & 15)));
-      path.push_back(next);
-      choices.push_back(Sequence(path));
+      add_range(lower, unit - 1, rest);
+      add_range(unit, unit, next);
+      lower = unit + 1;
     }
-    auto [it, fresh] = fallbacks.emplace(keys, -1);
-    if (fresh) {
-      std::vector<int32_t> alternatives;
-      std::vector<int32_t> prefix;
-      auto visit = [&](auto&& self, size_t begin, size_t end, int shift) -> void {
-        int unmatched = 0xffff;
-        for (size_t i = begin; i < end;) {
-          int digit = (keys[i] >> shift) & 15;
-          unmatched &= ~(1 << digit);
-          size_t j = i + 1;
-          while (j < end && ((keys[j] >> shift) & 15) == digit) ++j;
-          if (shift > 0) {
-            prefix.push_back(digits(1 << digit));
-            self(self, i, j, shift - 4);
-            prefix.pop_back();
-          }
-          i = j;
-        }
-        if (unmatched) {
-          auto path = prefix;
-          path.push_back(digits(unmatched));
-          path.push_back(tail(shift / 4));
-          alternatives.push_back(Sequence(path));
-        }
-      };
-      visit(visit, 0, keys.size(), 12);
-      if (!alternatives.empty())
-        it->second =
-            RuleRef(builder_.AddRuleWithHint(rule_name + "_other_hex", Choice(alternatives)));
-    }
-    if (it->second >= 0) choices.push_back(Sequence({unicode, it->second}));
+    add_range(lower, 0xffff, rest);
     return Choice(choices);
   };
 

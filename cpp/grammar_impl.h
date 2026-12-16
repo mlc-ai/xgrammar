@@ -208,6 +208,8 @@ class Grammar::Impl {
     // data format: decoded Unicode scalar values. Matches the complete quoted JSON
     // string, including every legal escape spelling.
     kJSONStringLiteral,
+    // Inclusive UTF-16 unit bounds. Matches one JSON escape, including short spellings.
+    kJSONEscapeRange,
   };
 
   /*! \brief The object representing a grammar expr. */

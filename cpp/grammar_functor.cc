@@ -325,6 +325,7 @@ class StructureNormalizerImpl : public GrammarMutator {
       case GrammarExprType::kSubstring:
         XGRAMMAR_LOG(FATAL) << "Substring should not be in lookahead assertion";
         XGRAMMAR_UNREACHABLE();
+      case GrammarExprType::kJSONEscapeRange:
       case GrammarExprType::kJSONStringLiteral:
       case GrammarExprType::kByteString:
       case GrammarExprType::kCharacterClass:
@@ -351,6 +352,7 @@ class StructureNormalizerImpl : public GrammarMutator {
         return builder_->AddChoices(VisitChoices_(grammar_expr));
       case GrammarExprType::kEmptyStr:
         return builder_->AddChoices({builder_->AddEmptyStr()});
+      case GrammarExprType::kJSONEscapeRange:
       case GrammarExprType::kJSONStringLiteral:
       case GrammarExprType::kByteString:
       case GrammarExprType::kCharacterClass:
@@ -397,6 +399,7 @@ class StructureNormalizerImpl : public GrammarMutator {
         case GrammarExprType::kEmptyStr:
           found_empty = true;
           break;
+        case GrammarExprType::kJSONEscapeRange:
         case GrammarExprType::kJSONStringLiteral:
         case GrammarExprType::kByteString:
         case GrammarExprType::kCharacterClass:
@@ -494,6 +497,7 @@ class StructureNormalizerImpl : public GrammarMutator {
           break;
         case GrammarExprType::kEmptyStr:
           break;
+        case GrammarExprType::kJSONEscapeRange:
         case GrammarExprType::kJSONStringLiteral:
         case GrammarExprType::kByteString:
         case GrammarExprType::kCharacterClass:
@@ -997,6 +1001,7 @@ class LookaheadAssertionAnalyzerImpl : public GrammarMutator {
         root_grammar_expr.type == GrammarExprType::kTokenTagDispatch ||
         root_grammar_expr.type == GrammarExprType::kRegex ||
         root_grammar_expr.type == GrammarExprType::kSubstring ||
+        root_grammar_expr.type == GrammarExprType::kJSONEscapeRange ||
         root_grammar_expr.type == GrammarExprType::kJSONStringLiteral) {
       return grammar;
     }
@@ -1066,6 +1071,7 @@ class LookaheadAssertionAnalyzerImpl : public GrammarMutator {
       }
       if (grammar_expr.type == GrammarExprType::kRegex ||
           grammar_expr.type == GrammarExprType::kSubstring ||
+          grammar_expr.type == GrammarExprType::kJSONEscapeRange ||
           grammar_expr.type == GrammarExprType::kJSONStringLiteral) {
         // A regex or substring rule is a leaf: it references no other rules.
         continue;
@@ -1189,7 +1195,9 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
         continue;
       }
 
-      if (grammar_expr.type == GrammarExprType::kJSONStringLiteral) continue;
+      if (grammar_expr.type == GrammarExprType::kJSONEscapeRange ||
+          grammar_expr.type == GrammarExprType::kJSONStringLiteral)
+        continue;
       if (grammar_expr.type == GrammarExprType::kSubstring) {
         // A substring automaton always accepts the empty string: every state is accepting.
         empty_rule_id_set->insert(i);
@@ -1705,6 +1713,36 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TokenTagDispatch(
   return FSMWithStartEnd(result_fsm, start_state, std::move(end_states));
 }
 
+// Suffix matching needs ordinary byte paths for reverse traversal. Expand only
+// the reachable decoder states here, with shared tails for unconstrained digits.
+static void AddExplicitJSONEscapeRange(FSM& fsm, int start, int end, int lo, int hi) {
+  int slash = fsm.AddState();
+  fsm.AddEdge(start, slash, '\\', '\\');
+  struct Range {
+    int min, max, target;
+  };
+  Range ranges[] = {{kJSONUnitEdgeBase + lo, kJSONUnitEdgeBase + hi, end}};
+  std::map<int, int> states{{kJSONUnitPrefix, slash}};
+  std::vector<int> pending{kJSONUnitPrefix};
+  for (size_t i = 0; i < pending.size(); ++i) {
+    int code = pending[i];
+    int from = states.at(code);
+    for (int c = 0; c < 128; ++c) {
+      AdvanceJSONUnit(ranges, from, code, c, [&](int target, int next) {
+        if (next) {
+          auto [it, fresh] = states.emplace(next, -1);
+          if (fresh) {
+            it->second = fsm.AddState();
+            pending.push_back(next);
+          }
+          target = it->second;
+        }
+        fsm.AddEdge(from, next ? target : end, c, c);
+      });
+    }
+  }
+}
+
 void GrammarFSMBuilderImpl::BuildExpression(
     const GrammarExpr& expr,
     const Grammar& grammar,
@@ -1740,6 +1778,18 @@ void GrammarFSMBuilderImpl::BuildExpression(
           start_state,
           end_states
       );
+    case ExprType::kJSONEscapeRange: {
+      int end = target_fsm_.AddState();
+      end_states->assign(1, end);
+      if (grammar->HasSuffixStopInfo()) {
+        AddExplicitJSONEscapeRange(target_fsm_, start_state, end, expr[0], expr[1]);
+      } else {
+        target_fsm_.AddEdge(
+            start_state, end, kJSONUnitEdgeBase + expr[0], kJSONUnitEdgeBase + expr[1]
+        );
+      }
+      return;
+    }
     case ExprType::kJSONStringLiteral:
       return AppendFSM(
           grammar->HasSuffixStopInfo() ? BuildJSONStringLiteralFSM(expr)
@@ -2743,6 +2793,7 @@ class LazyBodyFlattenerImpl : public GrammarMutator {
   int32_t BuildFlattenedLazyBody(int32_t body_expr_id) {
     auto body_type = base_grammar_->GetGrammarExpr(body_expr_id).type;
     if (body_type == GrammarExprType::kRegex || body_type == GrammarExprType::kSubstring ||
+        body_type == GrammarExprType::kJSONEscapeRange ||
         body_type == GrammarExprType::kJSONStringLiteral) {
       return VisitExpr(body_expr_id);
     }
@@ -3269,6 +3320,7 @@ class GrammarOptimizerImpl {
       const auto& body = grammar->GetGrammarExpr(rule.body_expr_id);
       if (body.type == Grammar::Impl::GrammarExprType::kRegex ||
           body.type == Grammar::Impl::GrammarExprType::kSubstring ||
+          body.type == Grammar::Impl::GrammarExprType::kJSONEscapeRange ||
           body.type == Grammar::Impl::GrammarExprType::kJSONStringLiteral) {
         continue;
       }
@@ -3282,6 +3334,7 @@ class GrammarOptimizerImpl {
         for (auto element_id : choice) {
           const auto& element = grammar->GetGrammarExpr(element_id);
           XGRAMMAR_CHECK(
+              element.type == Grammar::Impl::GrammarExprType::kJSONEscapeRange ||
               element.type == Grammar::Impl::GrammarExprType::kJSONStringLiteral ||
               element.type == Grammar::Impl::GrammarExprType::kByteString ||
               element.type == Grammar::Impl::GrammarExprType::kCharacterClass ||
@@ -3908,6 +3961,7 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashSequence(
         return std::nullopt;
       }
       case (GrammarExprType::kRegex):
+      case (GrammarExprType::kJSONEscapeRange):
       case (GrammarExprType::kJSONStringLiteral):
       case (GrammarExprType::kSubstring): {
         // Hash the content, like a byte string.

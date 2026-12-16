@@ -83,6 +83,8 @@ class GrammarBuilder {
    */
   int32_t AddByteString(const std::string& str);
 
+  /*! \brief Match one escaped UTF-16 unit in an inclusive range. */
+  int32_t AddJSONEscapeRange(int32_t lower, int32_t upper);
   /*! \brief Match a quoted JSON string by decoded Unicode scalar values. */
   int32_t AddJSONStringLiteral(const std::string& decoded);
 

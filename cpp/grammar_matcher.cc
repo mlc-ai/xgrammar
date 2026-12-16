@@ -2276,8 +2276,9 @@ std::string GrammarMatcher::Impl::FindJumpForwardString() {
       XGRAMMAR_DCHECK(state.rule_id != -1 && grammar_->per_rule_fsms[state.rule_id].has_value());
       if (state.sub_element_id != 0) {
         for (int c = 0; c < 256; ++c) {
-          int phase;
-          if (!AdvanceJSONEscape(state.sub_element_id >> 4, state.sub_element_id & 15, c, &phase))
+          if (!CanAdvanceJSONEscape(
+                  grammar_->complete_fsm, state.element_id, state.sub_element_id, c
+              ))
             continue;
           if (next_char == -1)
             next_char = c;

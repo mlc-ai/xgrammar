@@ -736,9 +736,8 @@ void GrammarMatcherForTokenMaskCache::GetFirstCharacterMask(std::bitset<256>& fi
   XGRAMMAR_DCHECK(grammar_->per_rule_fsms[init_rule_id_].has_value());
   if (initial_state_.sub_element_id != 0) {
     for (int c = 0; c < 256; ++c) {
-      int phase;
-      first_character_mask[c] = AdvanceJSONEscape(
-          initial_state_.sub_element_id >> 4, initial_state_.sub_element_id & 15, c, &phase
+      first_character_mask[c] = CanAdvanceJSONEscape(
+          grammar_->complete_fsm, initial_state_.element_id, initial_state_.sub_element_id, c
       );
     }
     return;

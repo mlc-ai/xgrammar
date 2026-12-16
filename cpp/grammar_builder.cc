@@ -90,6 +90,12 @@ int32_t GrammarBuilder::AddByteString(const std::string& str) {
   );
 }
 
+int32_t GrammarBuilder::AddJSONEscapeRange(int32_t lower, int32_t upper) {
+  XGRAMMAR_CHECK(0 <= lower && lower <= upper && upper <= 0xffff);
+  int32_t data[] = {lower, upper};
+  return AddGrammarExpr({GrammarExprType::kJSONEscapeRange, data, 2});
+}
+
 int32_t GrammarBuilder::AddJSONStringLiteral(const std::string& decoded) {
   XGRAMMAR_CHECK(ValidUTF8PrefixLength(decoded) == decoded.size())
       << "JSON string literal contains invalid UTF-8";
