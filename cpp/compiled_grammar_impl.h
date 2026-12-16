@@ -158,6 +158,13 @@ class CompiledGrammar::Impl {
   std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>
       adaptive_token_mask_cache;
 
+  // Rare escape phases are memoized separately, including in eager mode. This derived
+  // cache is not serialized; normal eager mask lookup never synchronizes with its writes.
+  std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>
+      json_escape_masks;
+  mutable std::mutex json_escape_mask_mutex;
+  const AdaptiveTokenMask& GetJSONEscapeTokenMask(const ParserState& state);
+
   /*! \brief Protects on-demand token mask cache insertion and cache serialization. */
   mutable std::mutex adaptive_token_mask_cache_mutex;
 

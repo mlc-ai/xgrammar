@@ -26,6 +26,7 @@
 #include "fsm_builder.h"
 #include "grammar_builder.h"
 #include "grammar_impl.h"
+#include "json_literal_decoder.h"
 #include "suffix_automata.h"
 #include "support/container.h"
 #include "support/encoding.h"
@@ -1342,6 +1343,26 @@ static FSMWithStartEnd BuildJSONStringLiteralFSM(const GrammarExpr& expr) {
   return FSMWithStartEnd(fsm, 0, {end}, true);
 }
 
+// Synthetic scalar labels preserve escape alternatives through FSM simplification.
+// Sorted rows keep these labels after the ordinary edges.
+static FSMWithStartEnd BuildInlineJSONStringLiteralFSM(const GrammarExpr& expr) {
+  FSM fsm(2);
+  fsm.AddEdge(0, 1, '"', '"');
+  int current = 1;
+  for (int cp : expr) {
+    int start = current;
+    for (uint8_t byte : CanonicalJSONCharacter(cp)) {
+      int next = fsm.AddState();
+      fsm.AddEdge(current, next, byte, byte);
+      current = next;
+    }
+    fsm.AddEdge(start, current, kJSONScalarEdgeBase + cp, kJSONScalarEdgeBase + cp);
+  }
+  int end = fsm.AddState();
+  fsm.AddEdge(current, end, '"', '"');
+  return FSMWithStartEnd(fsm, 0, {end});
+}
+
 class GrammarFSMBuilderImpl {
  public:
   explicit GrammarFSMBuilderImpl(
@@ -1595,6 +1616,11 @@ FSMWithStartEnd GrammarFSMBuilderImpl::BuildRuleFSM(
     const Grammar& grammar, int rule_id, GrammarBuilder* grammar_builder
 ) {
   const auto& rule = grammar->GetRule(rule_id);
+  const auto& body = grammar->GetGrammarExpr(rule.body_expr_id);
+  if (body.type == ExprType::kJSONStringLiteral) {
+    return grammar->HasSuffixStopInfo() ? BuildJSONStringLiteralFSM(body)
+                                        : BuildInlineJSONStringLiteralFSM(body);
+  }
   return BuildExpressionFSM(
       grammar->GetGrammarExpr(rule.body_expr_id), grammar, &rule.name, grammar_builder
   );
@@ -1715,7 +1741,12 @@ void GrammarFSMBuilderImpl::BuildExpression(
           end_states
       );
     case ExprType::kJSONStringLiteral:
-      return AppendFSM(BuildJSONStringLiteralFSM(expr), start_state, end_states);
+      return AppendFSM(
+          grammar->HasSuffixStopInfo() ? BuildJSONStringLiteralFSM(expr)
+                                       : BuildInlineJSONStringLiteralFSM(expr),
+          start_state,
+          end_states
+      );
     case ExprType::kSubstring:
       return BuildSubstring(grammar->GetSubstringChunks(expr), start_state, end_states);
     case ExprType::kTagDispatch:
@@ -3668,6 +3699,12 @@ void GrammarFSMHasherImpl::Apply(Grammar* grammar) {
 
 std::optional<uint64_t> GrammarFSMHasherImpl::HashFsm(int fsm_index, bool allow_unknown_at_start) {
   uint64_t hash_result = 0;
+  const auto& body = (*grammar_)->GetGrammarExpr((*grammar_)->GetRule(fsm_index).body_expr_id);
+  if (body.type == ExprType::kJSONStringLiteral && !(*grammar_)->HasSuffixStopInfo()) {
+    // The canonical byte graph alone does not describe its virtual escape transitions.
+    hash_result = HashCombineMixed(0x4a534f4e, body.size());
+    for (auto cp : body) hash_result = HashCombineMixed(hash_result, cp);
+  }
   XGRAMMAR_DCHECK(fsm_index >= 0 && fsm_index < (*grammar_)->NumRules())
       << "Invalid fsm index: " << fsm_index << " num_rules: " << (*grammar_)->NumRules();
   XGRAMMAR_DCHECK(grammar_->ImplPtr()->per_rule_fsms[fsm_index].has_value());

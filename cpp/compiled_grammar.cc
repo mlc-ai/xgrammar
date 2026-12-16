@@ -603,7 +603,9 @@ std::size_t MemorySize(const CompiledGrammar::Impl& impl) {
   if (impl.enable_dynamic_compilation) {
     lock.lock();
   }
-  return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache) +
+  std::lock_guard<std::mutex> escape_lock(impl.json_escape_mask_mutex);
+  return MemorySize(impl.json_escape_masks) + MemorySize(impl.grammar) +
+         MemorySize(impl.adaptive_token_mask_cache) +
          MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset);
 }
 

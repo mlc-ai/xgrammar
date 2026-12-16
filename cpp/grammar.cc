@@ -13,6 +13,7 @@
 #include "grammar_functor.h"
 #include "grammar_parser.h"
 #include "grammar_printer.h"
+#include "json_literal_decoder.h"
 #include "json_schema_converter.h"
 #include "lark_converter.h"
 #include "regex_converter.h"
@@ -318,6 +319,25 @@ std::optional<std::string> Grammar::Impl::Validate() const {
     }
     return true;
   };
+  // Deserialization bypasses ToCompact. Check the partition required by SplitJSONEdges
+  // and bound the scalar ranges before expanding them in the escape decoder.
+  if (!complete_fsm.IsNull()) {
+    for (int state = 0; state < complete_fsm.NumStates(); ++state) {
+      bool saw_scalar = false;
+      for (const auto& edge : complete_fsm.GetEdges(state)) {
+        if (edge.min >= kJSONScalarEdgeBase) {
+          if (edge.max < edge.min || edge.max > kJSONScalarEdgeBase + 0x10ffff ||
+              (edge.min <= kJSONScalarEdgeBase + 0xdfff && edge.max >= kJSONScalarEdgeBase + 0xd800
+              )) {
+            return "Invalid JSON scalar edge";
+          }
+          saw_scalar = true;
+        } else if (saw_scalar || (edge.IsCharRange() && edge.max > 255)) {
+          return "Invalid byte edge in complete_fsm";
+        }
+      }
+    }
+  }
   if (!complete_fsm.IsNull() && !fsm_rules_ok(complete_fsm)) {
     return "complete_fsm refers to a rule out of range";
   }

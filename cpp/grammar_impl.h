@@ -135,6 +135,8 @@ class Grammar::Impl {
         << "rule_id " << rule_id << " is out of bound";
     return rules_[rule_id];
   }
+  bool HasSuffixStopInfo() const { return !suffix_stop_infos_.empty(); }
+
   /*! \brief Get sparse suffix/stop metadata for a rule, or nullptr when none exists. */
   const SuffixStopInfo* GetSuffixStopInfo(int32_t rule_id) const {
     auto it = std::lower_bound(

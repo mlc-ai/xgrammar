@@ -26,6 +26,7 @@
 #include "compiled_grammar_impl.h"
 #include "earley_parser.h"
 #include "grammar_impl.h"
+#include "json_literal_decoder.h"
 #include "support/dynamic_bitset.h"
 #include "support/encoding.h"
 #include "support/int_set.h"
@@ -2273,9 +2274,26 @@ std::string GrammarMatcher::Impl::FindJumpForwardString() {
         continue;
       }
       XGRAMMAR_DCHECK(state.rule_id != -1 && grammar_->per_rule_fsms[state.rule_id].has_value());
-      const auto& fsm = grammar_->per_rule_fsms[state.rule_id].value();
-      const auto& current_edges = fsm.GetFsm().GetFsm().GetEdges(state.element_id);
-      for (const auto& edge : current_edges) {
+      if (state.sub_element_id != 0) {
+        for (int c = 0; c < 256; ++c) {
+          int phase;
+          if (!AdvanceJSONEscape(state.sub_element_id >> 4, state.sub_element_id & 15, c, &phase))
+            continue;
+          if (next_char == -1)
+            next_char = c;
+          else if (next_char != c)
+            can_find_next_char = false;
+        }
+        continue;
+      }
+      auto edges = SplitJSONEdges(grammar_->complete_fsm.GetEdges(state.element_id));
+      if (edges.escapes.size() != 0) {
+        if (next_char == -1)
+          next_char = '\\';
+        else if (next_char != '\\')
+          can_find_next_char = false;
+      }
+      for (const auto& edge : edges.ordinary) {
         // Token-level alternatives are not forced byte continuations.
         if (edge.IsToken() || edge.IsExcludeToken()) {
           can_find_next_char = false;
