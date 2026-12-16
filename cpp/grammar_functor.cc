@@ -1025,6 +1025,30 @@ class LookaheadAssertionAnalyzerImpl : public GrammarMutator {
     return builder_->AddSequence(rule_lookahead_infos_[rule_id].suffix_after_first_occurrence);
   }
 
+  // The expander runs before lookahead generation. Reuse the caller analysis
+  // lazily, only when we encounter a large full-Unicode repetition.
+  bool HasLiteralFollow(const Grammar& grammar, int rule_id) {
+    if (rule_id == grammar->GetRootRuleId() ||
+        grammar->GetRule(rule_id).lookahead_assertion_id != -1) {
+      return false;
+    }
+    if (rule_lookahead_infos_.empty()) {
+      InitGrammar(grammar);
+      BuildRuleLookaheadInfo();
+    }
+    if (!CanUseDerivedLookahead(rule_id)) return false;
+    const auto& suffix = rule_lookahead_infos_[rule_id].suffix_after_first_occurrence;
+    auto first = grammar->GetGrammarExpr(suffix.front());
+    if (first.type == GrammarExprType::kCharacterClassStar) {
+      if (first[0] || suffix.size() < 2) return false;
+      for (int i = 2; i < first.size(); i += 2) {
+        if (first[i] > 127) return false;
+      }
+      first = grammar->GetGrammarExpr(suffix[1]);
+    }
+    return first.type == GrammarExprType::kByteString && first.size() > 0;
+  }
+
  private:
   struct RuleLookaheadInfo {
     bool is_triggered_by_dispatch = false;
@@ -2173,6 +2197,26 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   using GrammarMutator::GrammarMutator;
 
  private:
+  static constexpr int64_t kUnzipThreshold = 128;
+  LookaheadAssertionAnalyzerImpl repeat_lookahead_;
+
+  // A whole-rule repeat already has an isolated source state. Its delimiter belongs
+  // to the caller, so VisitSequence cannot consume the next element as it does for JSON.
+  int32_t VisitChoices(const GrammarExpr& choices) final {
+    if (choices.size() == 1) {
+      const auto seq = base_grammar_->GetGrammarExpr(choices[0]);
+      if (seq.type == GrammarExprType::kSequence && seq.size() == 1) {
+        const auto expr = base_grammar_->GetGrammarExpr(seq[0]);
+        if (expr.type == GrammarExprType::kRepeat && expr[2] > kUnzipThreshold) {
+          follow_byte_.reset();
+          const auto id = HandleRepetitionRange(cur_rule_name_, expr[0], expr[1], expr[2], true);
+          return builder_->AddChoices({builder_->AddSequence({id})});
+        }
+      }
+    }
+    return GrammarMutator::VisitChoices(choices);
+  }
+
   int32_t VisitRepeat(const GrammarExpr& grammar_expr) final {
     int32_t ref_rule_id = grammar_expr[0];
     int64_t lower = grammar_expr[1];
@@ -2244,7 +2288,11 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
    * \return grammar_expr_id of the repetition result.
    */
   int32_t HandleRepetitionRange(
-      const std::string& cur_rule_name, int32_t rule_id, int64_t lower, int64_t upper
+      const std::string& cur_rule_name,
+      int32_t rule_id,
+      int64_t lower,
+      int64_t upper,
+      bool whole_rule = false
   );
 
   /*!
@@ -2390,7 +2438,7 @@ int32_t RepetitionRangeExpanderImpl::LegacyHandleRepetitionRange(
 }
 
 int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
-    const std::string& cur_rule_name, int32_t rule_id, int64_t lower, int64_t upper
+    const std::string& cur_rule_name, int32_t rule_id, int64_t lower, int64_t upper, bool whole_rule
 ) {
   // Check if the referred rule is only one single element. If so, we can directly use the element
   // for further optimization.
@@ -2425,6 +2473,15 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   // a repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
   // body flattener flattens that expansion but not a counted edge.
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
+  if (whole_rule && repeated_expr.type == GrammarExprType::kCharacterClass &&
+      repeated_expr.size() == 3 && repeated_expr[0] == 0 && repeated_expr[1] == 0 &&
+      repeated_expr[2] == 0x10FFFF && !HasCharBudgetRules() && !HasLazyRules() &&
+      repeat_lookahead_.HasLiteralFollow(base_grammar_, builder_->GetRuleId(cur_rule_name))) {
+    const auto body = builder_->AddRuleWithHint(
+        cur_rule_name + "_repeat", builder_->AddChoices({builder_->AddSequence({grammar_expr_id})})
+    );
+    return builder_->AddRepeat(body, lower, upper);
+  }
   bool counted = false;
   if (repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
       repeated_expr[0] != 0 && follow_byte_.has_value() && *follow_byte_ < 0x80 &&
@@ -2465,7 +2522,6 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
     int64_t upper,
     bool counted
 ) {
-  static const int64_t kUnzipThreshold = 128;
   XGRAMMAR_CHECK(lower >= 0 && (upper == -1 || upper >= lower))
       << "Invalid repetition range {" << lower << ", " << upper << "}";
 
