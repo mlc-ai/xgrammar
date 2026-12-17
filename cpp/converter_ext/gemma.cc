@@ -25,10 +25,15 @@ const std::string GemmaToolCallingConverter::kGemmaVariableName = "gemma_variabl
 
 namespace {
 
-// Unquoted Gemma property keys. Declared properties are emitted verbatim; this pattern only
-// bounds the keys of additionalProperties, matching the identifier form of the other
-// tool-calling styles.
-constexpr const char kGemmaIdentifierRegex[] = "[a-zA-Z_][a-zA-Z0-9_]*";
+// Unquoted Gemma property keys. Declared properties are emitted verbatim; these patterns only
+// bound the keys of additionalProperties. The chat template writes such a key as it is, for
+// example Content-Type, so they only leave out whitespace, control characters and the characters
+// that would end the key or open another value.
+constexpr const char kGemmaKeyRegex[] = R"([^\s:,{}\[\]<"\x00-\x1f\x7f-\x9f]+)";
+// Also allows spaces inside the key. Used only where no declared key has to be excluded, because
+// the exclusion makes this pattern much slower to compile.
+constexpr const char kGemmaKeyWithSpacesRegex[] =
+    R"([^\s:,{}\[\]<"\x00-\x1f\x7f-\x9f]+( +[^\s:,{}\[\]<"\x00-\x1f\x7f-\x9f]+)*)";
 
 std::vector<std::string> WithStringDelimiter(std::vector<std::string> excludes) {
   // The delimiter closes every string, so no string body may contain it. Registering it as an
@@ -57,8 +62,7 @@ GemmaToolCallingConverter::GemmaToolCallingConverter(
           std::move(ref_resolver),
           any_order,
           WithStringDelimiter(std::move(excludes))
-      ),
-      has_user_excludes_(excludes_.size() > 1) {}
+      ) {}
 
 void GemmaToolCallingConverter::AddBasicRules() {
   // The base builds the basic rules through the virtual Generate* hooks, so basic_any,
@@ -72,13 +76,7 @@ void GemmaToolCallingConverter::AddBasicRules() {
   builder_.UpdateRuleBody(kGemmaStringContent, TagDispatch(false, excludes_));
 
   builder_.UpdateRuleBody(
-      kGemmaVariableName,
-      has_user_excludes_
-          ? ExcludingString(kGemmaIdentifierRegex, kGemmaVariableName, false)
-          : Sequence(
-                {builder_.AddCharacterClass({{'a', 'z'}, {'A', 'Z'}, {'_', '_'}}),
-                 builder_.AddCharacterClassStar({{'a', 'z'}, {'A', 'Z'}, {'0', '9'}, {'_', '_'}})}
-            )
+      kGemmaVariableName, ExcludingString(kGemmaKeyWithSpacesRegex, kGemmaVariableName, false)
   );
 
   builder_.UpdateRuleBody(kBasicString, GenerateString(StringSpec{}, kBasicString));
@@ -141,7 +139,7 @@ bool GemmaToolCallingConverter::IsAllowedGemmaValue(const picojson::value& value
 }
 
 bool GemmaToolCallingConverter::DictsortLess(const std::string& lhs, const std::string& rhs) {
-  // Jinja's dictsort compares str.lower() of the keys. Keys are identifiers in practice, so
+  // Jinja's dictsort compares str.lower() of the keys. Keys are ASCII in practice, so
   // ASCII case folding is enough; other bytes compare as they are, which for UTF-8 matches the
   // code point order Python uses.
   return std::lexicographical_compare(
@@ -267,13 +265,13 @@ int32_t GemmaToolCallingConverter::GetKeyPatternExcluding(
   for (const auto& property : properties) {
     keys.push_back(property.name);
   }
-  return ExcludingString(kGemmaIdentifierRegex, rule_name + "_addl_key", false, keys);
+  return ExcludingString(kGemmaKeyRegex, rule_name + "_addl_key", false, keys);
 }
 
 int32_t GemmaToolCallingConverter::CreatePatternKeyRule(
     const std::string& pattern, const std::string& rule_name_hint
 ) {
-  // patternProperties keys are bare identifiers, not delimited strings. A pattern whose
+  // patternProperties keys are bare text, not delimited strings. A pattern whose
   // language contains ':' is ambiguous against the key/value separator and cannot round-trip.
   return builder_.AddRuleWithHint(rule_name_hint, GemmaRegexBody(pattern, rule_name_hint));
 }
@@ -282,7 +280,7 @@ int32_t GemmaToolCallingConverter::CreatePropertyNamesKeyRule(
     const SchemaSpecPtr& property_names, const std::string& rule_name_hint
 ) {
   // Constrain the bare key by a propertyNames pattern or by its enum/const literals; otherwise
-  // keep the identifier rule. Other propertyNames constraints do not apply to unquoted keys.
+  // keep the default key rule. Other propertyNames constraints do not apply to unquoted keys.
   if (auto* string_spec = std::get_if<StringSpec>(&property_names->spec)) {
     if (string_spec->pattern.has_value()) {
       return CreatePatternKeyRule(*string_spec->pattern, rule_name_hint);
