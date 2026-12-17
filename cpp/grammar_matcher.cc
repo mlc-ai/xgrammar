@@ -646,9 +646,10 @@ class GrammarMatcher::Impl : public EarleyParser {
       int32_t token_id, int32_t token_char_count, bool debug_print = false
   );
 
-  /*! \brief Whether byte offsets are needed for captures or budgeted suffix/stop rules. */
+  /*! \brief Whether byte offsets are needed for captures or budgeted suffix/stop rules, or the
+   * accepted bytes are needed to find UTF-8 character boundaries for character budgets. */
   bool ShouldTrackAcceptedBytes() const {
-    return IsCaptureTrackingEnabled() || has_budget_marker_rules_;
+    return IsCaptureTrackingEnabled() || has_budget_marker_rules_ || has_char_budget_rules_;
   }
 
   /*! \brief Whether the bytes consumed by this expired suffix/stop occurrence form a complete
@@ -713,6 +714,24 @@ class GrammarMatcher::Impl : public EarleyParser {
   void AppendAtomicRow(const std::string& bytes) {
     accepted_bytes_.insert(accepted_bytes_.end(), bytes.begin(), bytes.end());
     row_byte_end_.push_back(static_cast<int64_t>(accepted_bytes_.size()));
+  }
+
+  /*! \brief Whether the accepted bytes end inside a multi-byte UTF-8 character, i.e. after a
+   * lead byte and fewer continuation bytes than it requires. */
+  bool EndsInsideUTF8Codepoint() const {
+    XGRAMMAR_DCHECK(ShouldTrackAcceptedBytes());
+    int num_continuation_bytes = 0;
+    for (auto it = accepted_bytes_.rbegin();
+         it != accepted_bytes_.rend() && num_continuation_bytes < 3;
+         ++it) {
+      if (StartsUTF8Codepoint(*it)) {
+        // An invalid lead byte reports zero bytes and never waits for continuation bytes.
+        int num_bytes = std::get<1>(HandleUTF8FirstByte(*it));
+        return num_continuation_bytes < num_bytes - 1;
+      }
+      ++num_continuation_bytes;
+    }
+    return false;
   }
 
   CompiledGrammar compiled_grammar_;
@@ -1598,8 +1617,10 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   if (debug_print) {
     XGRAMMAR_LOG(INFO) << "Token #" << token_id << "<" << EscapeString(token) << "> accepted.";
   }
-  if (has_char_budget_rules_) {
+  if (has_char_budget_rules_ && !EndsInsideUTF8Codepoint()) {
     // Close exhausted occurrences at the token boundary, including after zero-byte atomic tokens.
+    // A boundary inside a character is not a character boundary: its continuation bytes do not
+    // consume budget, so the occurrence must stay open for them.
     ApplyCharacterBudgetEnforcementToFixedPoint(debug_print);
   }
   record_char_budget_relaxation_ = false;
@@ -1689,7 +1710,7 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
   if (ShouldTrackAcceptedBytes()) {
     AppendPerByteRows(input_str);
   }
-  if (has_char_budget_rules_ && !input_str.empty()) {
+  if (has_char_budget_rules_ && !input_str.empty() && !EndsInsideUTF8Codepoint()) {
     // Leave the parser at the enforced boundary even when no later input is supplied.
     ApplyCharacterBudgetEnforcementToFixedPoint(debug_print);
   }
@@ -1867,6 +1888,9 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   temporary_input_start_row_ = initial_state_history_size - 1;
   temporary_input_bytes_.clear();
   std::vector<int32_t> byte_rejected_tokens;
+  // Inside a character the initial row is not enforced yet, and a token starting with a lead byte
+  // enforces it in place. Restore it so that tokens continuing the character see it unchanged.
+  bool reset_initial_row = EndsInsideUTF8Codepoint();
 
   for (int32_t index : tokens_to_check) {
     const std::string& token = vocab[index].second;
@@ -1885,6 +1909,10 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
     PopLastStates(
         scanable_state_history_.size() - initial_state_history_size - common_prefix_length
     );
+    if (reset_initial_row && previous_index >= 0 && common_prefix_length == 0) {
+      PopLastStates(1);
+      PushStatesToCheck(all_latest_states, all_latest_completed);
+    }
     temporary_input_bytes_.resize(common_prefix_length);
 
     bool accepted = !token.empty();

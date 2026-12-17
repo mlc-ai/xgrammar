@@ -842,6 +842,105 @@ def test_any_text_max_chars_counts_codepoints():
     assert not _is_grammar_accept_string(grammar, "<think>中中中中</think>")
 
 
+# Single bytes plus multi-byte tokens that split a character, as byte-level BPE vocabularies do.
+_BYTE_VOCAB = [bytes([b]) for b in range(256)] + [b"a\xc3", b"\xa9</", b"think>"]
+
+
+def _compile_byte_level_max_chars(max_chars: int):
+    tokenizer_info = xgr.TokenizerInfo(_BYTE_VOCAB)
+    compiler = xgr.GrammarCompiler(tokenizer_info, cache_enabled=False)
+    structural_tag = {
+        "type": "structural_tag",
+        "format": {
+            "type": "tag",
+            "begin": "<think>",
+            "content": {"type": "any_text", "max_chars": max_chars},
+            "end": "</think>",
+        },
+    }
+    ebnf = f'root ::= "<think>" r "</think>"\nr[max_chars={max_chars}] ::= [^]*'
+    return compiler.compile_structural_tag(structural_tag), compiler.compile_grammar(ebnf)
+
+
+def _byte_level_allowed(matcher) -> List[int]:
+    bitmask = xgr.allocate_token_bitmask(1, len(_BYTE_VOCAB))
+    matcher.fill_next_token_bitmask(bitmask)
+    rejected = set(_get_masked_tokens_from_bitmask(bitmask, len(_BYTE_VOCAB)))
+    return [token_id for token_id in range(len(_BYTE_VOCAB)) if token_id not in rejected]
+
+
+def _byte_level_accepts(compiled, tokens: List[bytes]) -> bool:
+    matcher = xgr.GrammarMatcher(compiled)
+    for token in tokens:
+        token_id = _BYTE_VOCAB.index(token)
+        if token_id not in _byte_level_allowed(matcher) or not matcher.accept_token(token_id):
+            return False
+    return matcher.is_completed()
+
+
+def _single_bytes(data: bytes) -> List[bytes]:
+    return [bytes([b]) for b in data]
+
+
+def test_any_text_max_chars_allows_finishing_last_codepoint():
+    # https://github.com/mlc-ai/xgrammar/issues/1170
+    compiled, _ = _compile_byte_level_max_chars(2)
+    matcher = xgr.GrammarMatcher(compiled)
+    for token in _single_bytes(b"<think>a\xc3"):
+        assert matcher.accept_token(_BYTE_VOCAB.index(token))
+    assert 0xA9 in _byte_level_allowed(matcher)
+
+    data = "<think>aé</think>".encode()
+    assert _byte_level_accepts(compiled, _single_bytes(data))
+    assert _byte_level_accepts(compiled, [b"<", b"think>", b"a\xc3", b"\xa9</", b"think>"])
+    assert _is_grammar_accept_string(compiled.grammar, "<think>aé</think>")
+
+
+@pytest.mark.parametrize("char", ["é", "中", "😀"])
+def test_any_text_max_chars_partial_codepoint_at_and_before_boundary(char):
+    compiled, _ = _compile_byte_level_max_chars(2)
+    char_bytes = char.encode()
+    assert _byte_level_accepts(compiled, _single_bytes(f"<think>a{char}</think>".encode()))
+    assert _byte_level_accepts(compiled, _single_bytes(f"<think>{char}a</think>".encode()))
+    assert _byte_level_accepts(compiled, _single_bytes(f"<think>{char}{char}</think>".encode()))
+
+    # Every byte of the last allowed character is allowed while it is incomplete.
+    matcher = xgr.GrammarMatcher(compiled)
+    for token in _single_bytes(b"<think>a"):
+        assert matcher.accept_token(_BYTE_VOCAB.index(token))
+    for byte in char_bytes:
+        assert byte in _byte_level_allowed(matcher)
+        assert matcher.accept_token(byte)
+
+
+@pytest.mark.parametrize("char", ["é", "中", "😀"])
+def test_any_text_max_chars_still_enforced_after_split_last_codepoint(char):
+    compiled, _ = _compile_byte_level_max_chars(2)
+    matcher = xgr.GrammarMatcher(compiled)
+    for token in _single_bytes(f"<think>a{char}".encode()):
+        assert matcher.accept_token(_BYTE_VOCAB.index(token))
+    # Only the end tag may follow the last allowed codepoint.
+    assert _byte_level_allowed(matcher) == [ord("<")]
+    assert not matcher.accept_token(ord("b"))
+    assert not matcher.accept_token(char.encode()[0])
+
+    for content in [f"a{char}b", f"a{char}{char}", f"{char}{char}{char}"]:
+        data = f"<think>{content}</think>".encode()
+        assert not _byte_level_accepts(compiled, _single_bytes(data))
+        assert not _is_grammar_accept_string(compiled.grammar, f"<think>{content}</think>")
+
+
+def test_any_text_max_chars_matches_ebnf_byte_by_byte():
+    contents = ["", "a", "aé", "a中", "a😀", "é😀", "aéb", "a中😀", "😀😀😀", "\U0010ffff"]
+    for max_chars in range(4):
+        compiled, ebnf_compiled = _compile_byte_level_max_chars(max_chars)
+        for content in contents:
+            tokens = _single_bytes(f"<think>{content}</think>".encode())
+            expected = len(content) <= max_chars
+            assert _byte_level_accepts(ebnf_compiled, tokens) == expected, (max_chars, content)
+            assert _byte_level_accepts(compiled, tokens) == expected, (max_chars, content)
+
+
 def test_any_text_token_and_character_budgets_combine():
     _, compiled = _compile_any_text_budget(max_tokens=2, max_chars=3)
     end = ["</", "think>"]
