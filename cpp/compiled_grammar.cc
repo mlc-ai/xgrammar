@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "compiled_grammar_impl.h"
+#include "grammar_functor.h"
 #include "support/int_set.h"
 #include "support/json_parse.h"
 #include "support/json_serializer.h"
@@ -129,13 +130,11 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
 ) {
   const int32_t num_rules = grammar->NumRules();
   std::vector<std::optional<ByteSet>> first_bytes(num_rules);
+  // The repetition bounds do not decide a token when another rule limits its characters.
+  const std::vector<bool> is_char_limited = CharLimitedRulesAnalyzer::Apply(grammar);
   for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
-    // The matcher bypasses the fast path when character budgets are enforced.
-    if (grammar->GetRule(rule_id).max_chars >= 0) {
-      return std::vector<std::optional<RepetitionFollowBytes>>(num_rules);
-    }
     ByteSet bytes;
-    if (IsPlainCharacterClassRule(grammar, rule_id, &bytes)) {
+    if (!is_char_limited[rule_id] && IsPlainCharacterClassRule(grammar, rule_id, &bytes)) {
       first_bytes[rule_id] = bytes;
     }
   }

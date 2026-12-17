@@ -788,7 +788,7 @@ class EarleyParser {
   }
 
   bool HasEnteredCharBudget() const {
-    return has_char_budget_rules_ && char_budget_entry_history_.back();
+    return !char_budget_entry_history_.empty() && char_budget_entry_history_.back();
   }
 
   /*! \brief Whether the grammar has any captured rule. */

@@ -856,13 +856,20 @@ class UsedRulesAnalyzer : public GrammarVisitor<std::vector<int32_t>> {
   UsedRulesAnalyzer() = default;
 
   std::vector<int32_t> Apply(const Grammar& grammar) final {
+    return Apply(grammar, {grammar->GetRootRuleId()}, /*visit_lookahead=*/true);
+  }
+
+  /*! \brief The given rules and the rules they refer to, directly or not. */
+  std::vector<int32_t> Apply(
+      const Grammar& grammar, const std::vector<int32_t>& root_rule_ids, bool visit_lookahead
+  ) {
     InitGrammar(grammar);
 
     std::set<int32_t> visited;
 
     std::queue<int32_t>().swap(visit_queue_);
 
-    visit_queue_.push(base_grammar_->GetRootRuleId());
+    for (int32_t rule_id : root_rule_ids) visit_queue_.push(rule_id);
     while (!visit_queue_.empty()) {
       auto rule_id = visit_queue_.front();
       visit_queue_.pop();
@@ -872,7 +879,7 @@ class UsedRulesAnalyzer : public GrammarVisitor<std::vector<int32_t>> {
       visited.insert(rule_id);
       auto rule = base_grammar_->GetRule(rule_id);
       VisitExpr(rule.body_expr_id);
-      if (rule.lookahead_assertion_id != -1) {
+      if (visit_lookahead && rule.lookahead_assertion_id != -1) {
         VisitExpr(rule.lookahead_assertion_id);
       }
       if (const auto* suffix_stop_info = base_grammar_->GetSuffixStopInfo(rule_id);
@@ -2264,16 +2271,12 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
       bool counted
   );
 
-  /*! \brief Whether any rule of the grammar has a character budget. */
-  bool HasCharBudgetRules() {
-    if (!has_char_budget_rules_.has_value()) {
-      has_char_budget_rules_ = false;
-      for (int32_t i = 0; i < base_grammar_->NumRules(); ++i) {
-        has_char_budget_rules_ =
-            *has_char_budget_rules_ || base_grammar_->GetRule(i).max_chars >= 0;
-      }
+  /*! \brief Whether the rule being visited is below a rule that limits its characters. */
+  bool IsCharLimited() {
+    if (!char_limited_rules_.has_value()) {
+      char_limited_rules_ = CharLimitedRulesAnalyzer::Apply(base_grammar_);
     }
-    return *has_char_budget_rules_;
+    return (*char_limited_rules_)[builder_->GetRuleId(cur_rule_name_)];
   }
 
   /*! \brief Whether any rule of the grammar is lazy. */
@@ -2293,8 +2296,8 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   /*! \brief Set by HandleRepetitionRange when it keeps the repetition as a counted repeat edge. */
   bool counted_repetition_ = false;
 
-  /*! \brief Cache of HasCharBudgetRules. */
-  std::optional<bool> has_char_budget_rules_;
+  /*! \brief Cache of CharLimitedRulesAnalyzer. */
+  std::optional<std::vector<bool>> char_limited_rules_;
 
   /*! \brief Cache of HasLazyRules. */
   std::optional<bool> has_lazy_rules_;
@@ -2420,15 +2423,15 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   // one counted repeat edge when the byte after it is one the class excludes: the matcher then
   // decides most tokens in the body from the repetition bounds alone
   // (PopulateRepeatInteriorBitsets). Anywhere else the counted edge would be slower than the
-  // expansion below, which keeps a separate mask per position; that includes grammars with
-  // character budgets, where the matcher never takes the fast path. In grammars with lazy rules
-  // a repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
+  // expansion below, which keeps a separate mask per position; that includes the body of a rule
+  // with max_chars, where the fast path does not apply. In grammars with lazy rules a
+  // repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
   // body flattener flattens that expansion but not a counted edge.
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
   bool counted = false;
   if (repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
       repeated_expr[0] != 0 && follow_byte_.has_value() && *follow_byte_ < 0x80 &&
-      !HasCharBudgetRules() && ((lower == 0 && upper != -1) || !HasLazyRules())) {
+      !IsCharLimited() && ((lower == 0 && upper != -1) || !HasLazyRules())) {
     bool excluded = false;
     for (int i = 1; i + 1 < repeated_expr.size(); i += 2) {
       excluded =
@@ -3322,6 +3325,7 @@ class GrammarFSMHasherImpl {
   static constexpr int16_t kSimpleCycleFlag = -0x400;
   static constexpr int16_t kUnKnownFlag = -0x500;
   static constexpr int16_t kLazyFlag = -0x600;
+  static constexpr int16_t kCharLimitFlag = -0x700;
 
  private:
   Grammar* grammar_;
@@ -3735,8 +3739,13 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashFsm(int fsm_index, bool allow_
   }
   grammar_->ImplPtr()->per_rule_fsm_new_state_ids[fsm_index] = new_id_mapping;
   // A lazy rule has other token masks than the same fsm without it.
-  if ((*grammar_)->GetRule(fsm_index).is_lazy) {
+  const auto& rule = (*grammar_)->GetRule(fsm_index);
+  if (rule.is_lazy) {
     hash_result = HashCombineMixed(hash_result, kLazyFlag);
+  }
+  // So does a rule with a limited number of characters.
+  if (rule.max_chars >= 0) {
+    hash_result = HashCombineMixed(hash_result, kCharLimitFlag, rule.max_chars);
   }
   return hash_result;
 }
@@ -4126,6 +4135,19 @@ std::vector<int32_t> AllowEmptyRuleAnalyzer::Apply(const Grammar& grammar) {
 }
 
 void RuleInliner::Apply(Grammar* grammar) { RuleInlinerImpl().Apply(grammar); }
+
+std::vector<bool> CharLimitedRulesAnalyzer::Apply(const Grammar& grammar) {
+  std::vector<int32_t> limiting_rules;
+  for (int32_t i = 0; i < grammar->NumRules(); ++i) {
+    if (grammar->GetRule(i).max_chars >= 0) limiting_rules.push_back(i);
+  }
+  std::vector<bool> result(grammar->NumRules(), false);
+  for (int32_t rule_id :
+       UsedRulesAnalyzer().Apply(grammar, limiting_rules, /*visit_lookahead=*/false)) {
+    result[rule_id] = true;
+  }
+  return result;
+}
 
 Grammar DeadCodeEliminator::Apply(const Grammar& grammar) {
   return DeadCodeEliminatorImpl().Apply(grammar);

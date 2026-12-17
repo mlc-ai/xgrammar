@@ -2063,11 +2063,11 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
     if (!adaptive_token_mask.repeat_interior_bitsets.empty() ||
         !adaptive_token_mask.repeat_exit_tokens.empty()) {
       // PopulateRepeatInteriorBitsets only fills the bitsets of body rules that are entered
-      // through repeat edges alone, and none when character budgets are enforced. The mask lists
-      // none of these tokens as accepted, so without a repetition parent this state would
+      // through repeat edges alone, and that no rule limits the characters of. The mask lists none
+      // of these tokens as accepted, so without a repetition parent this state would
       // silently reject all of them.
       XGRAMMAR_CHECK(
-          !has_char_budget_rules_ && state.rule_start_pos != ParserState::kNoPrevInputPos
+          state.char_budget_deadline < 0 && state.rule_start_pos != ParserState::kNoPrevInputPos
       ) << "The counted-repetition fast path does not apply to this state";
       int32_t remaining = -1;
       bool on_repeat = false;

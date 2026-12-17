@@ -422,6 +422,14 @@ class GrammarFSMBuilder {
 };
 
 /*!
+ * \brief For each rule, whether it has max_chars, or is used in the body of such a rule.
+ */
+class CharLimitedRulesAnalyzer {
+ public:
+  static std::vector<bool> Apply(const Grammar& grammar);
+};
+
+/*!
  * \brief Normalize the repetition expression. If the context of
  * repetition expression is nullable, then the repetition range will be
  * normalized from {m, n} to {0, n} to reduce uncertainty.

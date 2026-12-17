@@ -556,6 +556,7 @@ ParserState EarleyParser::RootInitialState() const {
 
 void EarleyParser::PushStateAndExpand(const ParserState& state) {
   tmp_states_visited_in_queue_.Clear();
+  tmp_char_budget_entered_ = HasEnteredCharBudget();
   tmp_accept_stop_token_ = false;
   tmp_states_to_be_added_.clear();
   tmp_completed_lazy_occurrences_.clear();

@@ -158,11 +158,11 @@ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
   int prev_matched_size = 0;
   int last_rejected_range = 0;
   int last_uncertain_range = 0;
-  if (is_root_rule) {
+  if (is_root_rule && !has_char_budget_rules_) {
     tmp_rejected_indices_ = cache.uncertain_indices;
   } else {
     const auto& lookahead_id = grammar_->GetRule(init_rule_id_).lookahead_assertion_id;
-    if (lookahead_id == -1) {
+    if (lookahead_id == -1 && !is_root_rule) {
       return;
     }
     for (const auto& uncertain_index : cache.uncertain_indices) {
@@ -223,12 +223,14 @@ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
       XGRAMMAR_DCHECK(!tmp_can_reach_end_prefix_or_stack_.empty());
       bool can_reach_end = tmp_can_reach_end_prefix_or_stack_.back();
 
-      XGRAMMAR_DCHECK(!accepted) << "All the tokens are at least uncertain!";
-      if (can_reach_end && prev_matched_size > 0) {
+      if (accepted) {
+        XGRAMMAR_DCHECK(HasEnteredCharBudget()) << "All the tokens are at least uncertain!";
+        tmp_uncertain_indices_.push_back(uncertain_index);
+      } else if (can_reach_end && prev_matched_size > 0) {
         auto [lookahead_accepted, lookahead_completed] =
             IsTokenPassLookaheadAssertion(token, tmp_can_reach_end_stack_);
         if ((!is_root_rule) && lookahead_accepted) {
-          if (lookahead_completed || !is_exact_lookahead) {
+          if (lookahead_completed || !is_exact_lookahead || HasEnteredCharBudget()) {
             tmp_uncertain_indices_.push_back(uncertain_index);
           } else {
             tmp_accepted_indices_.push_back(uncertain_index);
@@ -353,8 +355,9 @@ std::pair<bool, bool> GrammarMatcherForTokenMaskCache::IsTokenPassLookaheadAsser
     }
     // Case 2. The whole token is accepted
     if (last_accept_pos == token_len - 1) {
+      // A token that enters a character budget has to be checked at runtime.
+      can_reach_end = HasEnteredCharBudget();
       PopLastStates(last_accept_pos - i + 2);
-      can_reach_end = false;
       return {accepted, can_reach_end};
     }
     // Case 3. The token is not accepted, unless a free-text region in the lookahead may still
@@ -533,7 +536,9 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
 
   XGRAMMAR_DCHECK(init_rule_id_ != -1 && grammar_->per_rule_fsms[init_rule_id_].has_value());
   auto [speculative_calculation, speculative_mask] = GetSpeculativeCalculation();
-  if (has_char_budget_rules_) {
+  // A speculatively accepted token stays in the initial rule (case B re-enters it) and so enters
+  // no other budgeted rule. The matcher cuts the mask at an enclosing rule's budget boundary.
+  if (grammar_->GetRule(init_rule_id_).max_chars >= 0) {
     speculative_calculation = false;
   }
 
@@ -829,8 +834,7 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
   // Try to get the crossing cache. A partial hash leaves out the rule referenced at the start
   // state, whose tokens the mask of the start state includes.
   bool rule_level_cache_is_available =
-      !has_char_budget_rules_ && rule_level_cache_.has_value() &&
-      grammar_->per_rule_fsm_hashes[init_rule_id_].has_value() &&
+      rule_level_cache_.has_value() && grammar_->per_rule_fsm_hashes[init_rule_id_].has_value() &&
       !(grammar_->per_rule_fsm_hash_is_partial[init_rule_id_] &&
         initial_state_.element_id == grammar_->per_rule_fsms[init_rule_id_]->GetFsm().GetStart());
   std::optional<uint64_t> fsm_hash = std::nullopt;
@@ -843,6 +847,10 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
     lookahead_hash = GrammarFSMHasher::HashSequence(grammar_, lookahead_id);
     const auto& original_to_new_id = grammar_->per_rule_fsm_new_state_ids[init_rule_id_];
     fsm_hash = grammar_->per_rule_fsm_hashes[init_rule_id_].value();
+    if (has_char_budget_rules_) {
+      // Token edges are handled differently in a grammar with character budgets; see below.
+      fsm_hash = HashCombine(fsm_hash.value(), has_char_budget_rules_);
+    }
     for (const auto& original_new_pair : original_to_new_id) {
       if (original_new_pair.first == initial_state_.element_id) {
         new_state_id = original_new_pair.second;

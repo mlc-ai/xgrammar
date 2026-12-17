@@ -394,12 +394,18 @@ def test_lazy_rule_elsewhere_keeps_the_counted_repetition() -> None:
         _assert_mask_matches_replay(compiled, tokenizer_info, '"' + "a" * consumed)
 
 
-def test_character_budget_grammar_keeps_the_expanded_repetition() -> None:
-    """With a character budget anywhere the matcher never uses the counted fast path, so the
-    repetition is expanded as before instead of becoming a counted edge on the slow path."""
+@pytest.mark.parametrize(
+    "grammar, counted",
+    [
+        ('root ::= "\\"" [^"\\\\]{0,3} "\\"" | t\nt[max_chars=2] ::= [a-z]*', True),
+        ('root ::= t "!"?\nt[max_chars=4] ::= "\\"" [^"\\\\]{0,3} "\\""', False),
+    ],
+)
+def test_character_limit_expands_only_the_repetitions_below_it(grammar, counted) -> None:
+    """Below max_chars the repetition bounds do not decide a token, so the repetition
+    is expanded there. Elsewhere in the grammar it stays a counted edge."""
     tokenizer_info = xgr.TokenizerInfo(list(EXIT_VOCAB))
-    grammar = 'root ::= "\\"" [^"\\\\]{0,3} "\\"" | t\nt[max_chars=2] ::= [a-z]*'
     compiled = xgr.GrammarCompiler(tokenizer_info).compile_grammar(grammar)
-    assert "{0, 3}" not in str(compiled.grammar)
+    assert ("{0, 3}" in str(compiled.grammar)) == counted
     for consumed in range(4):
         _assert_mask_matches_replay(compiled, tokenizer_info, '"' + "a" * consumed)
