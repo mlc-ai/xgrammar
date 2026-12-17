@@ -544,6 +544,75 @@ def test_reasoning_stag(case):
 
 
 @pytest.mark.hf_token_required
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("token_markers", [False, True])
+@pytest.mark.parametrize("policy", ["auto", "required", "forced"])
+def test_glm_builtin_tool_tokenizer_roundtrip(reasoning, token_markers, policy):
+    """Replay a builtin call rendered by the official GLM template alongside a function tool."""
+    tokenizer = load_tokenizer("zai-org/GLM-4.7-Flash")
+    builtin = {
+        "type": "web_search_preview",
+        "name": "browser.search",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    }
+    tools = [TOOL_A, builtin]
+    message = {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": REASONING_CONTENT if reasoning else "",
+        "tool_calls": [{"name": builtin["name"], "arguments": {"query": "北京天气"}}],
+    }
+    kwargs = {"tools": tools, "tokenize": False, "enable_thinking": reasoning}
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template([USER_MSG, message], add_generation_prompt=False, **kwargs)
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    assert "<tool_call>browser.search<arg_key>query</arg_key>" in output
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert tokenizer.decode(token_ids, skip_special_tokens=False) == output
+    assert tokenizer.encode(full, add_special_tokens=False) == (
+        tokenizer.encode(prompt, add_special_tokens=False) + token_ids
+    )
+
+    tag = get_model_structural_tag(
+        "glm_4_7",
+        tools=tools,
+        tool_choice={"type": builtin["type"]} if policy == "forced" else policy,
+        reasoning=reasoning,
+        token_markers=token_markers,
+    )
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(tag)
+    matcher = xgr.GrammarMatcher(compiled)
+    bitmask = xgr.allocate_token_bitmask(1, info.vocab_size)
+    eos = tokenizer.eos_token_id
+    call_start = token_ids.index(tokenizer.convert_tokens_to_ids("<tool_call>"))
+    for index, token_id in enumerate(token_ids):
+        matcher.fill_next_token_bitmask(bitmask)
+        # Only auto may stop after reasoning and before the call starts.
+        can_stop = policy == "auto" and index == call_start
+        assert bool((int(bitmask[0, eos // 32]) >> (eos % 32)) & 1) == can_stop, index
+        assert (int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1, (index, token_id)
+        assert matcher.accept_token(token_id), (index, token_id)
+    assert matcher.is_completed()
+    matcher.fill_next_token_bitmask(bitmask)
+    assert (int(bitmask[0, eos // 32]) >> (eos % 32)) & 1
+    assert matcher.accept_token(eos)
+    assert matcher.is_terminated()
+
+    # The builtin must reject the function tool's argument key.
+    invalid = output.replace("<arg_key>query</arg_key>", "<arg_key>location</arg_key>")
+    matcher = xgr.GrammarMatcher(compiled)
+    assert not all(
+        matcher.accept_token(t) for t in tokenizer.encode(invalid, add_special_tokens=False)
+    )
+
+
+@pytest.mark.hf_token_required
 @pytest.mark.parametrize(
     "policy,scenario",
     [

@@ -2542,6 +2542,7 @@ def get_glm_4_7_structural_tag(
 
     - ``tools``: a list of function tools. Each tool should have a ``function``
       object containing ``name`` and ``parameters`` fields.
+    - ``builtin_tools``: builtin tools use their output name, defaulting to their type.
     - ``reasoning``: selects enabled, disabled, or automatic reasoning mode.
 
     Supported models:
@@ -2574,7 +2575,21 @@ def get_glm_4_7_structural_tag(
     TEXT_EXCLUDES = THINK_EXCLUDE_TOKENS + [TOOL_CALL_END] + ARG_TOKENS
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        # GLM uses the same XML name for both kinds of calls, with no type discriminator.
+        tools = list(tools)
+        names = {tool.function.name for tool in tools}
+        for builtin in builtin_tools:
+            name = _get_builtin_tool_name(builtin)
+            if name in names:
+                raise ValueError(f"Duplicate GLM tool name: {name}")
+            names.add(name)
+            tools.append(
+                FunctionToolParam(
+                    function=FunctionDefinition(name=name, parameters=builtin.parameters)
+                )
+            )
+
     if tool_choice == "auto":
         tags = []
         for tool in tools:
