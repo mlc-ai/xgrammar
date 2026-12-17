@@ -1186,7 +1186,7 @@ const std::unordered_map<std::string, std::string>& CommonRegexes() {
       {"common.SIGNED_NUMBER",
        "(\\+|-)?(([0-9]+)|([0-9]+\\.[0-9]*|\\.[0-9]+)([eE](\\+|-)?[0-9]+)?|[0-9]+[eE](\\+|-)?[0-9]+"
        ")"},
-      {"common.ESCAPED_STRING", "\\\"([^\\\"\\\\]|\\\\.)*\\\""},
+      {"common.ESCAPED_STRING", "\\\"([^\\\"\\\\\\n]|\\\\.)*\\\""},
       {"common.LCASE_LETTER", "[a-z]"},
       {"common.UCASE_LETTER", "[A-Z]"},
       {"common.LETTER", "[A-Za-z]"},

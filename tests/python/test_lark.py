@@ -435,7 +435,7 @@ def test_lark_repetition_forms(
         pytest.param(
             "ESCAPED_STRING",
             ['""', '"abc"', '"a\\"b"', '"a\\nb"'],
-            ["", "abc", '"unterminated'],
+            ["", "abc", '"unterminated', '"a\nb"', '"a\\\nb"'],
             id="ESCAPED_STRING",
         ),
         pytest.param("LCASE_LETTER", ["a", "z"], ["", "A", "aa"], id="LCASE_LETTER"),
