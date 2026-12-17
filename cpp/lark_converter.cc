@@ -508,6 +508,8 @@ struct Node {
 
   Kind kind = Kind::kSequence;
   Location location;
+  // For kGrammarRef: the group depth of the reference, which the named grammar continues from.
+  int depth = 0;
   std::string text;
   std::string text2;
   std::string flags;
@@ -553,10 +555,23 @@ struct Document {
 
 class LarkParser {
  public:
-  LarkParser(const std::string& source, std::vector<Token> tokens)
-      : source_(source), tokens_(std::move(tokens)) {}
+  LarkParser(const std::string& source, std::vector<Token> tokens, int group_depth = 0)
+      : source_(source), tokens_(std::move(tokens)), group_depth_(group_depth) {}
 
   Document Parse() { return ParseDocument(false); }
+
+  // Nesting recurses through the parser once per level. A plain group costs about 1.6 KB of
+  // stack per level. A nested %lark grammar, and a named grammar reference, also recurse
+  // through ParseDocument and, when compiled, through a nested LarkCompiler::Compile, so they
+  // cost about 2.7 KB per level. The budget is therefore counted in group-equivalent levels: a
+  // group costs 1, a nested grammar costs 2. 200 units keep the parser recursion at about
+  // 320 KB, which is the envelope that the 1 MB main-thread stack of Windows already handles.
+  static constexpr int kMaxNestingBudget = 200;
+  static constexpr int kGroupNestingCost = 1;
+  static constexpr int kNestedGrammarNestingCost = 2;
+  // The deepest pure nesting of each construct, reported in the error messages.
+  static constexpr int kMaxGroupDepth = kMaxNestingBudget / kGroupNestingCost;
+  static constexpr int kMaxNestedGrammarDepth = kMaxNestingBudget / kNestedGrammarNestingCost;
 
  private:
   const Token& Peek(size_t offset = 0) const {
@@ -1027,16 +1042,16 @@ class LarkParser {
   // the depth instead of overflowing the stack. Each level uses a few KB of stack; the limit keeps
   // a wide margin below the 1 MB main-thread stack of Windows.
   Node ParseGroupBody(const Token& open) {
-    if (group_depth_ >= kMaxGroupDepth) {
+    if (group_depth_ + kGroupNestingCost > kMaxNestingBudget) {
       RaiseLarkError(
           source_,
           open.location,
           "groups are nested deeper than " + std::to_string(kMaxGroupDepth) + " levels"
       );
     }
-    ++group_depth_;
+    group_depth_ += kGroupNestingCost;
     Node result = ParseChoice();
-    --group_depth_;
+    group_depth_ -= kGroupNestingCost;
     return result;
   }
 
@@ -1126,14 +1141,28 @@ class LarkParser {
       result.kind = Node::Kind::kGrammarRef;
       result.location = token.location;
       result.text = token.text;
+      result.depth = group_depth_;
       return result;
     }
     if (Match(TokenType::kLark)) {
       Consume(TokenType::kLBrace, "expected '{' after %lark");
+      // A nested grammar recurses through ParseDocument back into ParseAtom, and through a
+      // nested LarkCompiler::Compile when compiled, so it shares the nesting budget and costs
+      // more of it than a plain group.
+      if (group_depth_ + kNestedGrammarNestingCost > kMaxNestingBudget) {
+        RaiseLarkError(
+            source_,
+            token.location,
+            "%lark grammars are nested deeper than " + std::to_string(kMaxNestedGrammarDepth) +
+                " levels"
+        );
+      }
       Node result;
       result.kind = Node::Kind::kNestedLark;
       result.location = token.location;
+      group_depth_ += kNestedGrammarNestingCost;
       result.nested = std::make_shared<Document>(ParseDocument(true));
+      group_depth_ -= kNestedGrammarNestingCost;
       Consume(TokenType::kRBrace, "expected '}' after nested Lark grammar");
       return result;
     }
@@ -1167,7 +1196,6 @@ class LarkParser {
   std::vector<Token> tokens_;
   size_t position_ = 0;
   int group_depth_ = 0;
-  static constexpr int kMaxGroupDepth = 200;
 };
 
 const std::unordered_map<std::string, std::string>& CommonRegexes() {
@@ -1944,7 +1972,7 @@ class LarkCompiler {
     return builder_.AddRuleRef(rule_id);
   }
 
-  const Grammar& ResolveNamedGrammar(const std::string& name, const Location& location) {
+  const Grammar& ResolveNamedGrammar(const std::string& name, const Location& location, int depth) {
     auto input_it = named_grammars_.inputs.find(name);
     if (input_it == named_grammars_.inputs.end()) {
       RaiseLarkError(source_, location, "unknown named grammar '@" + name + "'");
@@ -1969,12 +1997,24 @@ class LarkCompiler {
       cycle << " -> @" << name;
       RaiseLarkError(source_, location, "circular named grammar reference: " + cycle.str());
     }
+    // The named grammar is parsed and compiled while the referencing grammar is still on the
+    // stack, so it continues from the depth of the reference instead of starting a new budget.
+    if (depth + LarkParser::kNestedGrammarNestingCost > LarkParser::kMaxNestingBudget) {
+      RaiseLarkError(
+          source_,
+          location,
+          "named grammars are nested deeper than " +
+              std::to_string(LarkParser::kMaxNestedGrammarDepth) + " levels"
+      );
+    }
 
     named_grammars_.active.push_back(name);
     try {
       const std::string& named_source = std::get<std::string>(input_it->second);
       auto tokens = LarkLexer(named_source).Tokenize();
-      auto document = LarkParser(named_source, std::move(tokens)).Parse();
+      auto document =
+          LarkParser(named_source, std::move(tokens), depth + LarkParser::kNestedGrammarNestingCost)
+              .Parse();
       Grammar compiled =
           LarkCompiler(named_source, std::move(document), tokenizer_info_, named_grammars_)
               .Compile();
@@ -2142,8 +2182,9 @@ class LarkCompiler {
         std::string name = node.text.substr(1);
         auto root_it = named_grammar_roots_.find(name);
         if (root_it == named_grammar_roots_.end()) {
-          int32_t root =
-              SubGrammarAdder::Apply(&builder_, ResolveNamedGrammar(name, node.location));
+          int32_t root = SubGrammarAdder::Apply(
+              &builder_, ResolveNamedGrammar(name, node.location, node.depth)
+          );
           root_it = named_grammar_roots_.emplace(name, root).first;
         }
         int32_t result = builder_.AddRuleRef(root_it->second);
