@@ -235,6 +235,12 @@ class GrammarBuilder {
   /*! \brief Update the character budget of the rule referred by the given name. -1 means none. */
   void UpdateMaxChars(std::string rule_name, int32_t max_chars);
 
+  /*! \brief Update the minimum number of characters of a rule (0 means no minimum). */
+  void UpdateMinChars(int32_t rule_id, int32_t min_chars);
+
+  /*! \brief Update the minimum number of characters of a rule (0 means no minimum). */
+  void UpdateMinChars(std::string rule_name, int32_t min_chars);
+
   /*!
    * \brief Update the capture group name of the rule referred by the given rule_id. An empty
    * string means no capture.

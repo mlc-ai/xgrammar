@@ -12,23 +12,6 @@ XMLWrapper GetGLMXMLWrapper() { return {"<arg_key>", "</arg_key>", "<arg_value>"
 
 }  // namespace converter_ext
 
-int32_t XMLToolCallingConverter::GenerateGLMBoundedString(
-    const StringSpec& spec, const std::string& rule_name
-) {
-  // Keep the raw value delimiter-aware. A finite repetition of all Unicode
-  // characters also consumes argument and tool delimiters, retaining old parses.
-  auto original_excludes = excludes_;
-  excludes_.push_back(xml_wrapper_.parameter_suffix);
-  const auto regex = "[\\s\\S]{" + std::to_string(spec.min_length) + ",}";
-  auto body = ExcludingString(regex, rule_name, false, {});
-  excludes_ = std::move(original_excludes);
-  const auto bounded_rule = builder_.AddRuleWithHint(rule_name + "_bounded_xml", body);
-  if (spec.max_length != -1) {
-    builder_.UpdateMaxChars(bounded_rule, spec.max_length);
-  }
-  return RuleRef(bounded_rule);
-}
-
 int32_t XMLToolCallingConverter::FormatGLMValue(
     const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
 ) {

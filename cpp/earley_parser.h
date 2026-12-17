@@ -326,6 +326,9 @@ class EarleyParser {
   /*! \brief The grammar to be parsed. */
   Grammar grammar_;
 
+  /*! \brief Whether the parser starts at the root rule, instead of at a given state. */
+  bool starts_at_root_ = true;
+
   /*! \brief In this round of advancing, check if the stop token can be accepted. */
   bool tmp_accept_stop_token_ = false;
 
@@ -410,7 +413,8 @@ class EarleyParser {
   /*! \brief The number of Unicode codepoints accepted at every parser history row. */
   std::vector<int32_t> char_count_history_;
 
-  /*! \brief Whether any rule of the grammar has a character budget. */
+  /*! \brief Whether any rule of the grammar has a character budget or a minimum number of
+   * characters. Both need the character counts. */
   bool has_char_budget_rules_ = false;
 
   /*! \brief Whether a character-budgeted occurrence was entered since the initial parser row. */
@@ -440,20 +444,55 @@ class EarleyParser {
 
   /*! \brief The character deadline for a newly predicted rule occurrence. */
   int32_t CharDeadlineForRule(int32_t rule_id, int32_t parent_deadline) const {
+    return CharDeadlineForRule(rule_id, parent_deadline, GetCurrentCharIndex());
+  }
+
+  int32_t CharDeadlineForRule(int32_t rule_id, int32_t parent_deadline, int32_t start_char_index)
+      const {
     int32_t own = grammar_->GetRule(rule_id).max_chars;
     if (own < 0) {
       return parent_deadline;
     }
-    int32_t current_char_index = GetCurrentCharIndex();
-    int32_t deadline = own > std::numeric_limits<int32_t>::max() - current_char_index
+    int32_t deadline = own > std::numeric_limits<int32_t>::max() - start_char_index
                            ? std::numeric_limits<int32_t>::max()
-                           : current_char_index + own;
+                           : start_char_index + own;
     return parent_deadline >= 0 ? std::min(deadline, parent_deadline) : deadline;
   }
 
   /*! \brief Whether the state's derivation may not consume another Unicode codepoint. */
   bool IsCharExpiredState(const ParserState& state) const {
     return state.char_budget_deadline >= 0 && GetCurrentCharIndex() >= state.char_budget_deadline;
+  }
+
+  bool RuleHasMinChars(int32_t rule_id) const {
+    return rule_id != -1 && grammar_->GetRule(rule_id).min_chars > 0;
+  }
+
+  bool RuleHasCharBudget(int32_t rule_id) const {
+    return rule_id != -1 &&
+           (grammar_->GetRule(rule_id).max_chars >= 0 || grammar_->GetRule(rule_id).min_chars > 0);
+  }
+
+  /*! \brief The number of codepoints before the row. */
+  int32_t GetCharIndexOfRow(int32_t row) const {
+    // The count of the latest row may not be pushed yet. It equals the previous one then.
+    return row < static_cast<int32_t>(char_count_history_.size()) ? char_count_history_[row]
+                                                                  : GetCurrentCharIndex();
+  }
+
+  /*! \brief Whether the rule occurrence of the state has enough characters to end here. */
+  bool HasMinChars(const ParserState& state) const {
+    if (!RuleHasMinChars(state.rule_id)) {
+      return true;
+    }
+    if (state.rule_start_pos == ParserState::kNoPrevInputPos && !starts_at_root_) {
+      // The occurrence started before this parser did, so its length is unknown.
+      return true;
+    }
+    const int32_t start_char_index = state.rule_start_pos == ParserState::kNoPrevInputPos
+                                         ? 0
+                                         : GetCharIndexOfRow(state.rule_start_pos);
+    return GetCurrentCharIndex() - start_char_index >= grammar_->GetRule(state.rule_id).min_chars;
   }
 
   static bool StartsUTF8Codepoint(uint8_t byte) { return (byte & 0xC0) != 0x80; }
@@ -773,7 +812,7 @@ class EarleyParser {
   }
 
   bool HasEnteredCharBudget() const {
-    return has_char_budget_rules_ && char_budget_entry_history_.back();
+    return !char_budget_entry_history_.empty() && char_budget_entry_history_.back();
   }
 
   /*! \brief Whether the grammar has any captured rule. */

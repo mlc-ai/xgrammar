@@ -147,7 +147,8 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
   }
 
   // A rule definition may carry an attribute block before ::=, e.g.
-  // name[max_tokens=10] ::= ..., name[max_chars=10] ::= ..., name[capture] ::= ...,
+  // name[max_tokens=10] ::= ..., name[max_chars=10] ::= ..., name[min_chars=1] ::= ...,
+  // name[capture] ::= ...,
   // name[capture="x"] ::= ...,
   // name[capture_hidden_suffix_bytes=3] ::= ..., name[capture_hidden_stop_bytes=3] ::= ...,
   // name[capture_hidden_body_rule_id=1, capture_hidden_marker_rule_id=2] ::= ...,
@@ -177,6 +178,7 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
     bool matched = true;
     bool has_max_tokens = false;
     bool has_max_chars = false;
+    bool has_min_chars = false;
     bool has_capture = false;
     bool has_capture_hidden_suffix_bytes = false;
     bool has_capture_hidden_stop_bytes = false;
@@ -188,6 +190,7 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
     double temperature_value = 0;
     int64_t max_tokens_value = -1;
     int64_t max_chars_value = -1;
+    int64_t min_chars_value = 0;
     int64_t capture_hidden_suffix_bytes_value = 0;
     int64_t capture_hidden_stop_bytes_value = 0;
     int64_t capture_hidden_body_rule_id_value = -1;
@@ -270,6 +273,9 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
       } else if (!has_max_chars && match_keyword("max_chars")) {
         has_max_chars = true;
         matched = parse_integer_value(&max_chars_value);
+      } else if (!has_min_chars && match_keyword("min_chars")) {
+        has_min_chars = true;
+        matched = parse_integer_value(&min_chars_value);
       } else if (!has_capture_hidden_suffix_bytes && match_keyword("capture_hidden_suffix_bytes")) {
         has_capture_hidden_suffix_bytes = true;
         matched = parse_integer_value(&capture_hidden_suffix_bytes_value);
@@ -356,7 +362,13 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
             "The max_chars rule attribute must be non-negative", start_line, start_column
         );
       }
+      if (has_max_chars && has_min_chars && min_chars_value > max_chars_value) {
+        ReportLexerError(
+            "The min_chars rule attribute must not exceed max_chars", start_line, start_column
+        );
+      }
       if ((has_max_chars && max_chars_value > kMaxInt32) ||
+          (has_min_chars && min_chars_value > kMaxInt32) ||
           (has_capture_hidden_suffix_bytes && capture_hidden_suffix_bytes_value > kMaxInt32) ||
           (has_capture_hidden_stop_bytes && capture_hidden_stop_bytes_value > kMaxInt32) ||
           (has_capture_hidden_body_rule_id && capture_hidden_body_rule_id_value > kMaxInt32) ||
@@ -373,6 +385,7 @@ EBNFLexer::Token EBNFLexer::Impl::ParseIdentifierOrBooleanToken() {
       Token token{TokenType::Identifier, identifier, identifier, start_line, start_column};
       token.max_tokens = static_cast<int32_t>(max_tokens_value);
       token.max_chars = static_cast<int32_t>(max_chars_value);
+      token.min_chars = static_cast<int32_t>(min_chars_value);
       token.capture_name = capture_value;
       token.capture_hidden_suffix_bytes = static_cast<int32_t>(capture_hidden_suffix_bytes_value);
       token.capture_hidden_stop_bytes = static_cast<int32_t>(capture_hidden_stop_bytes_value);
@@ -1501,6 +1514,7 @@ EBNFParser::ParsedRule EBNFParser::ParseRule() {
   cur_rule_name_ = std::any_cast<std::string>(Peek().value);
   int32_t max_tokens = Peek().max_tokens;
   int32_t max_chars = Peek().max_chars;
+  int32_t min_chars = Peek().min_chars;
   std::string capture_name = Peek().capture_name;
   int32_t capture_hidden_suffix_bytes = Peek().capture_hidden_suffix_bytes;
   int32_t capture_hidden_stop_bytes = Peek().capture_hidden_stop_bytes;
@@ -1524,6 +1538,7 @@ EBNFParser::ParsedRule EBNFParser::ParseRule() {
   result.rule = Rule{cur_rule_name_, body_id, lookahead_id};
   result.rule.max_tokens = max_tokens;
   result.rule.max_chars = max_chars;
+  result.rule.min_chars = min_chars;
   result.rule.capture_name = capture_name;
   result.rule.is_lazy = is_lazy;
   result.rule.temperature = temperature;
@@ -1574,6 +1589,7 @@ Grammar EBNFParser::Parse(
     builder_.UpdateLookaheadAssertion(rule.name, rule.lookahead_assertion_id);
     builder_.UpdateMaxTokens(rule.name, rule.max_tokens);
     builder_.UpdateMaxChars(rule.name, rule.max_chars);
+    builder_.UpdateMinChars(rule.name, rule.min_chars);
     builder_.UpdateCaptureName(rule.name, rule.capture_name);
     builder_.UpdateSuffixStopInfo(rule.name, parsed_rule.suffix_stop_info);
     builder_.UpdateLazy(rule.name, rule.is_lazy);
