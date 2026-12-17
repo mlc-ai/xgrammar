@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "grammar_builder.h"
+#include "support/encoding.h"
 #include "support/utils.h"
 
 namespace xgrammar {
@@ -587,6 +588,12 @@ class JSONSchemaConverter {
   std::unordered_map<std::string, int32_t> byte_string_expr_ids_;
   std::unordered_map<int32_t, int32_t> rule_ref_expr_ids_;
   std::optional<int32_t> whitespace_expr_id_;
+  // One rule per codepoint matching all its JSON spellings, shared by enum/const strings.
+  std::unordered_map<TCodepoint, int32_t> json_string_char_rules_;
+
+  int32_t JSONStringCharRule(TCodepoint codepoint);
+  int32_t JSONStringLiteral(const std::string& value);
+  int32_t JSONValueLiteral(const std::string& json_value);
 
   // Helper for integer/number range regex generation
   static std::string GenerateRangeRegex(std::optional<int64_t> start, std::optional<int64_t> end);
