@@ -292,6 +292,7 @@ def test_reasoning_boolean_aliases(boolean_value: bool, mode: Literal["enabled",
         "minimax",
         "minimax_m3",
         "glm_4_7",
+        "hydra_1_flash",
         "deepseek_v4",
         "deepseek_v4_1",
         "cohere",
@@ -318,6 +319,7 @@ def test_reasoning_auto_builds_for_every_model(model: str):
         "minimax",
         "minimax_m3",
         "glm_4_7",
+        "hydra_1_flash",
         "deepseek_v4",
         "deepseek_v4_1",
         "cohere",
@@ -340,6 +342,7 @@ def test_reasoning_auto_uses_an_optional_complete_prefix(model: str):
         "deepseek_v4",
         "deepseek_v4_1",
         "glm_4_7",
+        "hydra_1_flash",
     ],
 )
 def test_standard_reasoning_auto_accepts_complete_reasoning_or_direct_response(model: str):
@@ -2340,6 +2343,46 @@ _GLM_REQUIRED_TOOLS = [
 def _glm_tool_call(name: str, arg: str, value: str) -> str:
     """Render a single GLM-4.7 XML tool call."""
     return f"<tool_call>{name}<arg_key>{arg}</arg_key><arg_value>{value}</arg_value></tool_call>"
+
+
+@pytest.mark.parametrize("reasoning", ["enabled", "auto"])
+@pytest.mark.parametrize(
+    "tool_choice", ["auto", "required", {"type": "function", "function": {"name": "get_weather"}}]
+)
+def test_hydra_matches_glm_tool_calls(reasoning, tool_choice):
+    kwargs = {"tools": _GLM_REQUIRED_TOOLS, "reasoning": reasoning, "tool_choice": tool_choice}
+    assert get_model_structural_tag("hydra_1_flash", **kwargs) == get_model_structural_tag(
+        "glm_4_7", **kwargs
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled"])
+def test_hydra_prefilled_reasoning(reasoning):
+    tag = get_model_structural_tag("hydra_1_flash", reasoning=reasoning)
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    assert _is_grammar_accept_string(grammar, "</think>answer")
+    assert _is_grammar_accept_string(grammar, "plan</think>answer") == (reasoning == "enabled")
+    assert not _is_grammar_accept_string(grammar, "answer")
+    assert not _is_grammar_accept_string(grammar, "<think></think>answer")
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_hydra_disabled_tool_calls(parallel):
+    tag = get_model_structural_tag(
+        "hydra_1_flash",
+        tools=_GLM_REQUIRED_TOOLS,
+        tool_choice="required",
+        reasoning="disabled",
+        parallel_tool_calls=parallel,
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    weather = _glm_tool_call("get_weather", "city", "Leon")
+    time_call = _glm_tool_call("get_time", "tz", "EET")
+    assert _is_grammar_accept_string(grammar, "</think>" + weather)
+    assert _is_grammar_accept_string(grammar, "</think>" + weather + time_call) == parallel
+    assert not _is_grammar_accept_string(grammar, weather)
+    assert not _is_grammar_accept_string(grammar, "</think>answer")
+    assert not _is_grammar_accept_string(grammar, "</think>" + weather.replace("city", "tz"))
 
 
 @pytest.mark.parametrize("reasoning", [False, True])
@@ -4821,6 +4864,34 @@ def _accepts_tokens(compiler, structural_tag: StructuralTag, token_ids: List[int
 def _completes(compiler, structural_tag: StructuralTag, token_ids: List[int]) -> bool:
     matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(structural_tag))
     return all(matcher.accept_token(token_id) for token_id in token_ids) and matcher.is_completed()
+
+
+def test_hydra_disabled_token_markers():
+    fmt = _token_marker_tag_format("hydra_1_flash", "required")
+    assert isinstance(fmt, SequenceFormat)
+    prefix, calls = fmt.elements
+    assert prefix == TokenFormat(token="</think>")
+    assert calls == _token_marker_tag_format("glm_4_7", "required")
+
+
+@pytest.mark.hf_token_required
+def test_hydra_official_token_markers():
+    tokenizer = load_tokenizer("perplexity-ai/hydra-1-flash")
+    for marker in _structural_tag_marker_tokens["hydra_1_flash"]:
+        assert tokenizer.encode(marker, add_special_tokens=False) == [
+            tokenizer.convert_tokens_to_ids(marker)
+        ]
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tokenizer))
+    tag = get_model_structural_tag(
+        "hydra_1_flash",
+        tools=_GLM_REQUIRED_TOOLS,
+        tool_choice="required",
+        reasoning="disabled",
+        token_markers=True,
+    )
+    call = _glm_tool_call("get_weather", "city", "Leon")
+    assert _completes(compiler, tag, tokenizer.encode("</think>" + call, add_special_tokens=False))
+    assert not _accepts_tokens(compiler, tag, tokenizer.encode(call, add_special_tokens=False))
 
 
 @pytest.mark.hf_token_required
