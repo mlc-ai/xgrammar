@@ -74,6 +74,9 @@ struct AnySpec {
   // numeric_schema with constrain_number set means only non-numbers are allowed.
   bool constrain_number = false;
   SchemaSpecPtr numeric_schema;
+  // Array keywords (items, prefixItems, ...) apply only to arrays when no type
+  // was declared. A null array_schema leaves arrays unconstrained.
+  SchemaSpecPtr array_schema;
 
   std::string ToString() const;
 };

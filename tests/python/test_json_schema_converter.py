@@ -4271,5 +4271,81 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+@pytest.mark.parametrize("strict_mode", [True, False])
+def test_items_without_type_keeps_non_array_values(strict_mode: bool):
+    # Regression for issue #1142: `items` applies only when the instance is an
+    # array, so non-array instances remain valid when no type is declared.
+    schema = {"items": {"type": "integer"}}
+    for instance in ("{}", '"x"', "42", "2.5", "true", "null", "[]", "[1, 2]"):
+        check_schema_with_instance(schema, instance, is_accepted=True, strict_mode=strict_mode)
+    for instance in ('[1, "a"]', '["a"]', "[1.5]", "[true]"):
+        check_schema_with_instance(schema, instance, is_accepted=False, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize("strict_mode", [True, False])
+def test_prefix_items_without_type_keeps_non_array_values(strict_mode: bool):
+    # Regression for issue #1142: `prefixItems` is positional and likewise
+    # constrains only arrays.
+    schema = {"prefixItems": [{"type": "integer"}]}
+    for instance in ("{}", '"x"', "42", "true", "null", "[]", "[1]"):
+        check_schema_with_instance(schema, instance, is_accepted=True, strict_mode=strict_mode)
+    for instance in ('["a"]', '["a", 1]'):
+        check_schema_with_instance(schema, instance, is_accepted=False, strict_mode=strict_mode)
+    # Without `items`, extra elements are unconstrained only outside strict mode.
+    check_schema_with_instance(
+        schema, "[1, 2]", is_accepted=not strict_mode, strict_mode=strict_mode
+    )
+
+
+def test_items_without_type_token_mask_and_roundtrip():
+    schema = {"items": {"type": "integer"}}
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=False)
+
+    for restored in (
+        grammar,
+        xgr.Grammar.deserialize_json(grammar.serialize_json()),
+        xgr.Grammar.from_ebnf(str(grammar)),
+    ):
+        assert _is_grammar_accept_string(restored, "{}")
+        assert _is_grammar_accept_string(restored, '"x"')
+        assert _is_grammar_accept_string(restored, "[1, 2]")
+        assert not _is_grammar_accept_string(restored, '[1, "a"]')
+        assert not _is_grammar_accept_string(restored, '["a"]')
+
+    vocab = ["[", "]", "1", '"a"', "{", "}", '"x"', "[EOS]"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[7])
+    compiler = xgr.GrammarCompiler(tokenizer_info, cache_enabled=False)
+    compiled = compiler.compile_grammar(grammar)
+    matcher = xgr.GrammarMatcher(compiled)
+    mask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+
+    def allowed(token_id: int) -> bool:
+        return bool(int(mask[0, token_id // 32]) & (1 << (token_id % 32)))
+
+    # At the root, non-array starts ("1", '"a"', "{", '"x"') and "[" are all valid.
+    matcher.fill_next_token_bitmask(mask)
+    for token_id in (0, 2, 3, 4, 6):
+        assert allowed(token_id)
+    for token_id in (1, 5):
+        assert not allowed(token_id)
+
+    assert matcher.accept_token(0)  # "["
+    matcher.fill_next_token_bitmask(mask)
+    assert allowed(1)  # "]"
+    assert allowed(2)  # "1"
+    assert not allowed(3)  # '"a"' is not an integer item
+
+    assert matcher.accept_token(2)  # "1"
+    matcher.fill_next_token_bitmask(mask)
+    assert allowed(1)  # "]"
+    assert not allowed(3)
+
+    assert matcher.accept_token(1)  # "]"
+    matcher.fill_next_token_bitmask(mask)
+    assert allowed(7)  # "[EOS]"
+    assert matcher.accept_token(7)
+    assert matcher.is_terminated()
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
