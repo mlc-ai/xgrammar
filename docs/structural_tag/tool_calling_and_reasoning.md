@@ -94,7 +94,8 @@ grammar = Grammar.from_structural_tag(structural_tag)
 ### Builtin tools
 
 Both `harmony` and `glm_4_7` accept builtin tools alongside function tools in the same `tools` list.
-GLM uses the same XML format for both. Select a builtin by its `type` in `tool_choice`. The model emits its `name` (or `type` if omitted) after `<tool_call>`, so use distinct output names across both kinds of tools.
+GLM uses the same XML format for both. Select a builtin by its `type` in `tool_choice`. The model emits its `name` (or `type` if omitted) after `<tool_call>`.
+If a selected builtin shares its output name with another selected tool, the GLM builder raises `ValueError`.
 
 ```python
 structural_tag = get_model_structural_tag(

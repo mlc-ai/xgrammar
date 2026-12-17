@@ -2376,6 +2376,12 @@ def test_glm_mixed_builtin_and_function_tools(parallel: bool):
     assert _is_grammar_accept_string(grammar, "plan</think>" + weather + search) == parallel
 
 
+def test_glm_rejects_builtin_name_collision():
+    tools = [*_GLM_REQUIRED_TOOLS, {**_GLM_BUILTIN, "name": "get_weather"}]
+    with pytest.raises(ValueError, match="Duplicate GLM tool name: get_weather"):
+        get_model_structural_tag("glm_4_7", tools=tools, tool_choice="required")
+
+
 def test_glm_forced_builtin_filters_function_tools():
     tag = get_model_structural_tag(
         "glm_4_7",
