@@ -1959,6 +1959,12 @@ def get_harmony_structural_tag(
             json_schema=parameters, any_order=any_order, max_whitespace_cnt=max_whitespace_cnt
         )
         return [
+            # The Harmony renderer writes a space before <|constrain|>; accept both spellings.
+            TagFormat(
+                begin=f"<|channel|>commentary to=functions.{name} <|constrain|>json<|message|>",
+                content=content,
+                end=CALL_END,
+            ),
             TagFormat(
                 begin=f"<|channel|>commentary to=functions.{name}<|constrain|>json<|message|>",
                 content=content,
