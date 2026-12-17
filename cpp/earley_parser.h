@@ -440,20 +440,35 @@ class EarleyParser {
 
   /*! \brief The character deadline for a newly predicted rule occurrence. */
   int32_t CharDeadlineForRule(int32_t rule_id, int32_t parent_deadline) const {
+    return CharDeadlineForRule(rule_id, parent_deadline, GetCurrentCharIndex());
+  }
+
+  int32_t CharDeadlineForRule(int32_t rule_id, int32_t parent_deadline, int32_t start_char_index)
+      const {
     int32_t own = grammar_->GetRule(rule_id).max_chars;
     if (own < 0) {
       return parent_deadline;
     }
-    int32_t current_char_index = GetCurrentCharIndex();
-    int32_t deadline = own > std::numeric_limits<int32_t>::max() - current_char_index
+    int32_t deadline = own > std::numeric_limits<int32_t>::max() - start_char_index
                            ? std::numeric_limits<int32_t>::max()
-                           : current_char_index + own;
+                           : start_char_index + own;
     return parent_deadline >= 0 ? std::min(deadline, parent_deadline) : deadline;
   }
 
   /*! \brief Whether the state's derivation may not consume another Unicode codepoint. */
   bool IsCharExpiredState(const ParserState& state) const {
     return state.char_budget_deadline >= 0 && GetCurrentCharIndex() >= state.char_budget_deadline;
+  }
+
+  bool RuleHasCharBudget(int32_t rule_id) const {
+    return rule_id != -1 && grammar_->GetRule(rule_id).max_chars >= 0;
+  }
+
+  /*! \brief The number of codepoints before the row. */
+  int32_t GetCharIndexOfRow(int32_t row) const {
+    // The count of the latest row may not be pushed yet. It equals the previous one then.
+    return row < static_cast<int32_t>(char_count_history_.size()) ? char_count_history_[row]
+                                                                  : GetCurrentCharIndex();
   }
 
   static bool StartsUTF8Codepoint(uint8_t byte) { return (byte & 0xC0) != 0x80; }

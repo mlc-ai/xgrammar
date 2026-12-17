@@ -153,6 +153,16 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
     if (ref_id != state.rule_id) {
       continue;
     }
+    // Parents with different character budgets can refer to the rule at the same position. An
+    // occurrence only completes the parents whose budget it was parsed under.
+    if (has_char_budget_rules_ && state.rule_id != -1 &&
+        state.char_budget_deadline != CharDeadlineForRule(
+                                          state.rule_id,
+                                          parent_state.char_budget_deadline,
+                                          GetCharIndexOfRow(state.rule_start_pos)
+                                      )) {
+      continue;
+    }
     XGRAMMAR_DCHECK(
         parent_state.rule_id == -1 || grammar_->per_rule_fsms[parent_state.rule_id].has_value()
     );
@@ -468,7 +478,7 @@ EarleyParser::EarleyParser(const Grammar& grammar, std::optional<ParserState> in
   }
   for (int32_t i = 0; i < grammar_->NumRules(); ++i) {
     has_budget_rules_ = has_budget_rules_ || grammar_->GetRule(i).max_tokens >= 0;
-    has_char_budget_rules_ = has_char_budget_rules_ || grammar_->GetRule(i).max_chars >= 0;
+    has_char_budget_rules_ = has_char_budget_rules_ || RuleHasCharBudget(i);
     if (has_budget_rules_ && has_char_budget_rules_) {
       break;
     }
@@ -616,11 +626,12 @@ void EarleyParser::ExpandNextRuleRefElement(
   bool right_recursion_to_root = false;
   // The right-recursion optimization elides the completion of the parent rule (and, in the
   // to-root case, corrupts the start position of the child rule), so it must be disabled when
-  // either rule produces capture-history events.
+  // either rule produces capture-history events, or when their characters are counted.
   if (state.element_id != grammar_expr.size() - 1 ||
       sub_grammar_expr->type == GrammarExprType::kRepeat ||
       (state.rule_start_pos == rule_id_to_completable_states_.size() - 1) ||
-      RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id)) {
+      RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id) ||
+      RuleHasCharBudget(state.rule_id)) {
     // It's not the right recursion, or it's the root rule.
     rule_id_to_completable_states_.PushBackInLatestRow(std::make_pair(ref_rule_id, state));
   } else {
@@ -670,7 +681,7 @@ void EarleyParser::ExpandNextRuleRefElement(
 
   // If the reference rule is not visited, we need to add it to the queue.
   const auto& ref_rule = grammar_->GetRule(ref_rule_id);
-  if (ref_rule.max_chars >= 0) {
+  if (RuleHasCharBudget(ref_rule_id)) {
     tmp_char_budget_entered_ = true;
   }
   const auto& ref_grammar_expr_id = ref_rule.body_expr_id;
@@ -757,10 +768,12 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
     const uint8_t target_flags = GetFsmStateFlags(state.rule_id, target);
     if (!is_repeat && !(target_flags & kFsmStateHasEdges) && (target_flags & kFsmStateEnd) &&
         state.rule_start_pos != static_cast<int32_t>(rule_id_to_completable_states_.size() - 1) &&
-        !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id)) {
+        !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id) &&
+        !RuleHasCharBudget(state.rule_id)) {
       // It's a right recursion. We can optimize it. The optimization elides the completion of
-      // the parent rule, so it is disabled when either rule produces capture-history events.
-      // If it's the right recursion, we need to add the ancestors of the parent state.
+      // the parent rule, so it is disabled when either rule produces capture-history events, or
+      // when their characters are counted. If it's the right recursion, we need to add the
+      // ancestors of the parent state.
       if (state.rule_start_pos == ParserState::kNoPrevInputPos) {
         // In this case, we can mark the new state as the root state to speed up.
         right_recursion_to_root = true;
@@ -843,7 +856,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
 
     // If the reference rule is not visited, we need to add it to the queue.
     const auto& ref_rule = grammar_->GetRule(ref_rule_id);
-    if (ref_rule.max_chars >= 0) {
+    if (RuleHasCharBudget(ref_rule_id)) {
       tmp_char_budget_entered_ = true;
     }
     const auto& ref_grammar_expr_id = ref_rule.body_expr_id;
