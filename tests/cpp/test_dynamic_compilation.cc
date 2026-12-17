@@ -317,5 +317,96 @@ TEST(DynamicCompilation, MemorySizeIsSafeDuringMaskGeneration) {
   EXPECT_EQ(mask[0] & 0xf, 0xf);
 }
 
+TEST(CountedRepeat, DeepSeekBoundedArgument) {
+  TokenizerInfo info({"a", "ab", "a</｜DSML｜ parameter>", "a</｜DSML｜ p", "a<xyz", " word"});
+  auto compiled = GrammarCompiler(info, 1, false, -1).CompileStructuralTag(R"({
+    "type": "structural_tag",
+    "format": {
+      "type": "json_schema", "style": "deepseek_v4_1_xml",
+      "json_schema": {
+        "type": "object", "required": ["summary"],
+        "properties": {"summary": {"type": "string", "minLength": 1, "maxLength": 3200}}
+      }
+    }
+  })");
+  GrammarMatcher matcher(compiled);
+  ASSERT_TRUE(matcher.AcceptString(
+      "<｜DSML｜ parameter name=\"summary\" string=\"true\">" + std::string(3199, 'a')
+  ));
+  // Only one more character fits, but a token may enter or finish the delimiter.
+  EXPECT_EQ(Mask(&matcher, info.GetVocabSize())[0] & 0x3f, 0b001101);
+  int optimized = 0;
+  for (const auto& entry : compiled->adaptive_token_mask_cache) {
+    if (!entry.second.repeat_interior_bitsets.empty()) {
+      ++optimized;
+      EXPECT_EQ(entry.second.uncertain_indices.size(), 2u);
+    }
+  }
+  EXPECT_EQ(optimized, 1);
+}
+
+TEST(CountedRepeat, UnicodeBodyWithOverlappingDelimiter) {
+  const std::vector<std::string> vocab = {
+      "a",
+      "aa",
+      "中",
+      "🔥",
+      "a中",
+      " a",
+      "a ",
+      "a<",
+      "a</",
+      "a</x>",
+      "a</y>",
+      "a </x>",
+      "</x>",
+      "x>",
+      "a</x>!",
+      "a</x>tail",
+      "a\xE4",
+      "\xB8\xAD",
+      "\n"
+  };
+  TokenizerInfo info(vocab);
+  for (bool dynamic : {false, true}) {
+    GrammarCompiler compiler(info, 1, false, -1, dynamic);
+    auto compiled = compiler.CompileGrammar(R"(root ::= "<x>" value [ \n\t]* "</x>" "!"
+value ::= [\x00-\U0010ffff]{2,130}
+)");
+    auto check = [&](GrammarMatcher& matcher) {
+      const auto mask = Mask(&matcher, info.GetVocabSize());
+      for (int i = 0; i < info.GetVocabSize(); ++i) {
+        EXPECT_EQ((mask[i / 32] >> (i % 32)) & 1, matcher.Fork().AcceptToken(i)) << i;
+      }
+    };
+    for (int n : {0, 1, 2, 126, 127, 128, 129, 130}) {
+      SCOPED_TRACE(n);
+      GrammarMatcher matcher(compiled);
+      ASSERT_TRUE(matcher.AcceptString("<x>" + std::string(n, 'a')));
+      check(matcher);
+      if (n < 130) {
+        ASSERT_TRUE(matcher.AcceptToken(7));  // One content character followed by '<'.
+        check(matcher);
+        matcher.Rollback(1);
+        check(matcher);
+      }
+    }
+    // A completed delimiter can still be ordinary content on the longer parse.
+    GrammarMatcher matcher(compiled);
+    ASSERT_TRUE(matcher.AcceptString("<x>ab</x>tail</x>!"));
+    auto restored = CompiledGrammar::DeserializeJSON(compiled.SerializeJSON(), info);
+    ASSERT_TRUE(std::holds_alternative<CompiledGrammar>(restored));
+    auto roundtrip = std::get<CompiledGrammar>(restored);
+    GrammarMatcher resumed(roundtrip);
+    ASSERT_TRUE(resumed.AcceptString("<x>" + std::string(129, 'a')));
+    check(resumed);
+    bool optimized = false;
+    for (const auto& entry : roundtrip->adaptive_token_mask_cache) {
+      optimized |= !entry.second.repeat_interior_bitsets.empty();
+    }
+    EXPECT_TRUE(optimized);
+  }
+}
+
 }  // namespace
 }  // namespace xgrammar
