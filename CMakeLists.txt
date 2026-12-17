@@ -45,9 +45,7 @@ message(STATUS "Build C++ tests: ${XGRAMMAR_BUILD_CXX_TESTS}")
 message(STATUS "CUDA architectures: ${XGRAMMAR_CUDA_ARCHITECTURES}")
 message(STATUS "Enable C++ trace: ${XGRAMMAR_ENABLE_CPPTRACE}")
 
-if(MSVC)
-  set(CMAKE_CXX_FLAGS "/Wall ${CMAKE_CXX_FLAGS}")
-else()
+if(NOT MSVC)
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "-O3 ${CMAKE_CXX_FLAGS}")
   endif()
@@ -79,6 +77,9 @@ file(GLOB_RECURSE XGRAMMAR_SOURCES_PATH CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}
 list(FILTER XGRAMMAR_SOURCES_PATH EXCLUDE REGEX "/cpp/tvm_ffi/.*\\.cc$")
 
 add_library(xgrammar STATIC ${XGRAMMAR_SOURCES_PATH})
+if(MSVC)
+  target_compile_options(xgrammar PRIVATE /Wall)
+endif()
 target_include_directories(xgrammar PUBLIC include)
 target_include_directories(xgrammar SYSTEM PUBLIC ${XGRAMMAR_INCLUDE_PATH})
 
