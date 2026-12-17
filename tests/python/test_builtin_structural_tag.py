@@ -2342,6 +2342,54 @@ def _glm_tool_call(name: str, arg: str, value: str) -> str:
     return f"<tool_call>{name}<arg_key>{arg}</arg_key><arg_value>{value}</arg_value></tool_call>"
 
 
+_GLM_BUILTIN = {
+    "type": "web_search_preview",
+    "name": "browser.search",
+    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+}
+
+
+@pytest.mark.parametrize("choice", ["auto", "required", {"type": "web_search_preview"}])
+def test_glm_builtin_tool(choice):
+    tag = get_model_structural_tag(
+        "glm_4_7", tools=[_GLM_BUILTIN], tool_choice=choice, reasoning="disabled"
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    call = _glm_tool_call("browser.search", "q", "weather")
+    assert _is_grammar_accept_string(grammar, call)
+    assert _is_grammar_accept_string(grammar, "answer") == (choice == "auto")
+    assert not _is_grammar_accept_string(grammar, _glm_tool_call("web_search_preview", "q", "x"))
+    assert not _is_grammar_accept_string(grammar, _glm_tool_call("browser.search", "city", "x"))
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_glm_mixed_builtin_and_function_tools(parallel: bool):
+    tools = [*_GLM_REQUIRED_TOOLS, {"type": "search", "parameters": SIMPLE_SCHEMA}]
+    tag = get_model_structural_tag(
+        "glm_4_7", tools=tools, tool_choice="required", parallel_tool_calls=parallel
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    search = _glm_tool_call("search", "q", "weather")
+    weather = _glm_tool_call("get_weather", "city", "Leon")
+    assert _is_grammar_accept_string(grammar, "plan</think>" + search)
+    assert _is_grammar_accept_string(grammar, "plan</think>" + weather)
+    assert _is_grammar_accept_string(grammar, "plan</think>" + weather + search) == parallel
+
+
+def test_glm_forced_builtin_filters_function_tools():
+    tag = get_model_structural_tag(
+        "glm_4_7",
+        tools=[*_GLM_REQUIRED_TOOLS, _GLM_BUILTIN],
+        tool_choice={"type": "web_search_preview"},
+        reasoning="disabled",
+    )
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    call = _glm_tool_call("browser.search", "q", "weather")
+    assert _is_grammar_accept_string(grammar, call)
+    assert not _is_grammar_accept_string(grammar, call + call)
+    assert not _is_grammar_accept_string(grammar, _glm_tool_call("get_weather", "city", "Leon"))
+
+
 @pytest.mark.parametrize("reasoning", [False, True])
 def test_glm_required_allows_termination_with_trailing_text(reasoning: bool):
     """Regression: required tool calls must accept trailing free text.
