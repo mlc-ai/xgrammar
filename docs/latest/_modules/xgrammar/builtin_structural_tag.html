@@ -519,8 +519,8 @@
 <span class="sd">    token_markers : bool</span>
 <span class="sd">        Whether to match the control markers (``&lt;tool_call&gt;``, ``&lt;/think&gt;``, ...) as their</span>
 <span class="sd">        dedicated tokens instead of as strings, for output parsers that recognise the markers by</span>
-<span class="sd">        token ID. Supported for ``"glm_4_7"``, ``"inkling_2"``, ``"muse"``, ``"qwen_3"``,</span>
-<span class="sd">        ``"qwen_3_5"`` and ``"qwen_3_coder"``. Default: ``False``.</span>
+<span class="sd">        token ID. Supported for ``"glm_4_7"``, ``"hydra_1_flash"``, ``"inkling_2"``, ``"muse"``,</span>
+<span class="sd">        ``"qwen_3"``, ``"qwen_3_5"`` and ``"qwen_3_coder"``. Default: ``False``.</span>
 
 <span class="sd">    Notes</span>
 <span class="sd">    -----</span>
@@ -2982,6 +2982,46 @@
         <span class="n">reasoning_exclude_tokens</span><span class="o">=</span><span class="n">REASONING_EXCLUDES</span><span class="p">,</span>
     <span class="p">)</span>
     <span class="k">return</span> <span class="n">_assemble_structural_tag</span><span class="p">(</span><span class="n">prefix_tag</span><span class="p">,</span> <span class="n">suffix_tag</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="get_hydra_1_flash_structural_tag">
+<a class="viewcode-back" href="../../api/python/builtin_structural_tag.html#xgrammar.builtin_structural_tag.get_hydra_1_flash_structural_tag">[docs]</a>
+<span class="nd">@register_model_structural_tag</span><span class="p">(</span><span class="s2">"hydra_1_flash"</span><span class="p">,</span> <span class="n">marker_tokens</span><span class="o">=</span><span class="n">_GLM_4_7_MARKER_TOKENS</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_hydra_1_flash_structural_tag</span><span class="p">(</span>
+    <span class="n">tools</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">FunctionToolParam</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">builtin_tools</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">BuiltinToolParam</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">tool_choice</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"required"</span><span class="p">,</span> <span class="s2">"forced"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"auto"</span><span class="p">,</span>
+    <span class="n">reasoning</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"enabled"</span><span class="p">,</span> <span class="s2">"disabled"</span><span class="p">,</span> <span class="s2">"auto"</span><span class="p">]</span> <span class="o">=</span> <span class="s2">"enabled"</span><span class="p">,</span>
+    <span class="n">any_order</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">exclude_special_tokens</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="n">max_whitespace_cnt</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">parallel_tool_calls</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">StructuralTag</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Get the Perplexity Hydra-1-Flash structural tag for ``"hydra_1_flash"``.</span>
+
+<span class="sd">    Hydra uses GLM-4.7 tool calls and always prefills ``&lt;think&gt;`` in its generation</span>
+<span class="sd">    prompt. With ``reasoning="enabled"`` the model continues that block. With</span>
+<span class="sd">    ``reasoning="disabled"`` the grammar closes it immediately. Use ``reasoning="auto"``</span>
+<span class="sd">    only with a prompt that omits the opening tag.</span>
+
+<span class="sd">    Reference: https://huggingface.co/perplexity-ai/hydra-1-flash/blob/main/chat_template.jinja</span>
+<span class="sd">    """</span>
+    <span class="n">tag</span> <span class="o">=</span> <span class="n">get_glm_4_7_structural_tag</span><span class="p">(</span>
+        <span class="n">tools</span><span class="o">=</span><span class="n">tools</span><span class="p">,</span>
+        <span class="n">builtin_tools</span><span class="o">=</span><span class="n">builtin_tools</span><span class="p">,</span>
+        <span class="n">tool_choice</span><span class="o">=</span><span class="n">tool_choice</span><span class="p">,</span>
+        <span class="n">reasoning</span><span class="o">=</span><span class="n">reasoning</span><span class="p">,</span>
+        <span class="n">any_order</span><span class="o">=</span><span class="n">any_order</span><span class="p">,</span>
+        <span class="n">exclude_special_tokens</span><span class="o">=</span><span class="n">exclude_special_tokens</span><span class="p">,</span>
+        <span class="n">max_whitespace_cnt</span><span class="o">=</span><span class="n">max_whitespace_cnt</span><span class="p">,</span>
+        <span class="n">parallel_tool_calls</span><span class="o">=</span><span class="n">parallel_tool_calls</span><span class="p">,</span>
+        <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">reasoning</span> <span class="o">==</span> <span class="s2">"disabled"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_assemble_structural_tag</span><span class="p">(</span><span class="n">ConstStringFormat</span><span class="p">(</span><span class="n">value</span><span class="o">=</span><span class="s2">"&lt;/think&gt;"</span><span class="p">),</span> <span class="n">tag</span><span class="o">.</span><span class="n">format</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">tag</span></div>
 
 
 
