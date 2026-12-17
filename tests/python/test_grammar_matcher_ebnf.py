@@ -2,7 +2,10 @@
 a unoptimized, non-simplified EBNF string. This is to test the robustness of the grammar matcher.
 """
 
+import json
+import subprocess
 import sys
+import textwrap
 import time
 from typing import List
 
@@ -72,6 +75,57 @@ def test_repetition_with_empty(input: str, accepted: bool):
     """
     grammar = xgr.Grammar.from_ebnf(grammar_str)
     assert _is_grammar_accept_string(grammar, input) == accepted
+
+
+@pytest.mark.parametrize(
+    "grammar_str, accepted, rejected",
+    [
+        ('root ::= "a"\nr ::= r{0,2}', ["a"], ["", "aa"]),
+        ('root ::= r "a"\nr ::= r{0,2}', ["a"], ["", "aa"]),
+        ('root ::= r "a" | "b"\nr ::= r{1,2}', ["b"], ["a", ""]),
+        ('root ::= r "a"\nr ::= r{3}', [], ["a", ""]),
+        ('root ::= r "a"\nr ::= r{2,}', [], ["a", ""]),
+        ('root ::= r "a"\nr ::= s{0,2}\ns ::= r', ["a"], ["", "aa"]),
+        ('root ::= r "a"\nr ::= s{1,2}\ns ::= r{0,2}', ["a"], ["", "aa"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= b "z"\na ::= b{0,2}\nb ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= b{2,}\nb ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z" | "y"\na ::= b{1,2}\nb ::= a{1,2}', ["y"], ["z", ""]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= c{1,2}\nc ::= a{0,3}', ["z"], ["", "zz"]),
+        ('root ::= a "z" | "y"\na ::= b{1,2}\nb ::= c{1,2}\nc ::= a{2,3}', ["y"], ["z"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= c\nc ::= a{0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= (a){0,2}', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= (b{0,2}){0,2}\nb ::= a', ["z"], ["", "zz"]),
+        ('root ::= a "z"\na ::= b{0,2}\nb ::= "x" | a{0,2}', ["z", "xz", "xxxxz"], ["zz"]),
+    ],
+)
+def test_repetition_of_itself(grammar_str: str, accepted: List[str], rejected: List[str]):
+    """A rule whose body is a repetition of itself is expanded without recursing forever.
+
+    Run in a subprocess so a regression shows up as a non-zero return code instead of
+    crashing the whole pytest session with a stack overflow.
+    """
+    script = textwrap.dedent(
+        """
+        import json
+        import sys
+
+        import xgrammar as xgr
+        from xgrammar.testing import _is_grammar_accept_string
+
+        grammar = xgr.Grammar.from_ebnf(sys.argv[1])
+        print(json.dumps([_is_grammar_accept_string(grammar, s) for s in json.loads(sys.argv[2])]))
+        """
+    )
+    inputs = accepted + rejected
+    result = subprocess.run(
+        [sys.executable, "-c", script, grammar_str, json.dumps(inputs)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, f"returncode={result.returncode}\n{result.stderr[-2000:]}"
+    assert json.loads(result.stdout) == [True] * len(accepted) + [False] * len(rejected)
 
 
 def test_utf8():

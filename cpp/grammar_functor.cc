@@ -2293,6 +2293,9 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   /*! \brief Set by HandleRepetitionRange when it keeps the repetition as a counted repeat edge. */
   bool counted_repetition_ = false;
 
+  /*! \brief The rules HandleRepetitionRange is currently inlining. */
+  std::set<int32_t> inlining_rule_ids_;
+
   /*! \brief Cache of HasCharBudgetRules. */
   std::optional<bool> has_char_budget_rules_;
 
@@ -2403,15 +2406,18 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
       base_grammar_->GetSuffixStopInfo(rule_id) == nullptr && !ref_rule.is_lazy &&
       !ref_rule.temperature.has_value() &&
       ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
-      ref_rule_body.size() == 1) {
+      ref_rule_body.size() == 1 && inlining_rule_ids_.count(rule_id) == 0) {
     const auto& ref_choice = base_grammar_->GetGrammarExpr(ref_rule_body[0]);
     if (ref_choice.size() == 1) {
       // Visit the element instead of copying it verbatim: a nested repetition such as
       // b ::= a{2,} must be expanded too, or an unbounded kRepeat reaches the parser. The byte
-      // after this repetition does not follow a nested one.
+      // after this repetition does not follow a nested one. A rule reached again while it is
+      // being inlined, as in r ::= r{0,2}, is kept as a reference instead of recursing forever.
       const auto follow_byte = follow_byte_;
       follow_byte_ = std::nullopt;
+      inlining_rule_ids_.insert(rule_id);
       grammar_expr_id = VisitExpr(ref_choice[0]);
+      inlining_rule_ids_.erase(rule_id);
       follow_byte_ = follow_byte;
     }
   }
