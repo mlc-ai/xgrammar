@@ -374,9 +374,6 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
   static std::string SerializeGemma(const picojson::value& value);
   /*! \brief The Gemma spelling of a JSON literal as a byte string, or Unsatisfiable. */
   int32_t GemmaLiteral(const std::string& json_value);
-
-  // Whether the caller supplied JSONSchemaFormat.excludes beyond the delimiter.
-  bool has_user_excludes_;
 };
 
 namespace converter_ext {

@@ -4180,7 +4180,12 @@ def test_gemma_enum_schema(input_str: str, accepted: bool):
 gemma_additional_properties_input_str_accepted = (
     ('{name:<|"|>Bob<|"|>,extra:5}', True),
     ('{name:<|"|>Bob<|"|>}', True),
-    ('{name:<|"|>Bob<|"|>,123bad:5}', False),
+    # Keys are bare text, not identifiers.
+    ('{name:<|"|>Bob<|"|>,2fa-code:5}', True),
+    ('{name:<|"|>Bob<|"|>,name-x:5}', True),
+    ('{name:<|"|>Bob<|"|>,<|"|>extra<|"|>:5}', False),
+    # Spaces inside a key are allowed only in an object without declared properties.
+    ('{name:<|"|>Bob<|"|>,extra key:5}', False),
     ('{name:<|"|>Bob<|"|>,extra:<|"|>5<|"|>}', False),
     # A declared key cannot be repeated as an additional property.
     ('{name:<|"|>Bob<|"|>,name:5}', False),
@@ -4196,6 +4201,30 @@ def test_gemma_additional_properties_schema(input_str: str, accepted: bool):
         "additionalProperties": {"type": "integer"},
     }
     _check_gemma_grammar(schema, input_str, accepted)
+
+
+@pytest.mark.parametrize(
+    "key, accepted",
+    [
+        ("Content-Type", True),
+        ("user.name", True),
+        ("$ref", True),
+        ("2024", True),
+        ("城市", True),
+        ("Basic LLM Chain", True),
+        ("", False),
+        ("a:b", False),
+        ("a,b", False),
+        ("a{b", False),
+        ('"a"', False),
+        ("a\nb", False),
+        # Parsers trim U+0085, so it must not be part of a key.
+        ("\u0085a", False),
+    ],
+)
+def test_gemma_free_form_object_keys(key: str, accepted: bool):
+    schema = {"type": "object", "properties": {"o": {"type": "object"}}, "required": ["o"]}
+    _check_gemma_grammar(schema, f"{{o:{{{key}:1}}}}", accepted)
 
 
 def test_gemma_empty_schema():
@@ -4401,6 +4430,15 @@ def test_gemma_structural_tag_excludes():
     assert _is_grammar_accept_string(grammar, '{s:<|"|>fine<|"|>}')
     assert not _is_grammar_accept_string(grammar, '{s:<|"|>a<channel|>b<|"|>}')
     assert not _is_grammar_accept_string(grammar, '{s:<|"|>a<|"|>b<|"|>}')
+
+
+def test_gemma_structural_tag_excludes_in_free_form_keys():
+    stag = StructuralTag(
+        format=JSONSchemaFormat(json_schema={"type": "object"}, style="gemma", excludes=["-x-"])
+    )
+    grammar = Grammar.from_structural_tag(stag)
+    assert _is_grammar_accept_string(grammar, "{a-b:1}")
+    assert not _is_grammar_accept_string(grammar, "{a-x-b:1}")
 
 
 if __name__ == "__main__":
