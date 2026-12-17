@@ -376,6 +376,30 @@ def test_apply_token_bitmask_inplace_indices_out_of_bounds(bad_index: int):
         xgr.apply_token_bitmask_inplace(logits, bitmask, indices=[bad_index])
 
 
+@pytest.mark.parametrize("vocab_size", [100, 128000])
+@pytest.mark.parametrize("layout", ["1d", "expanded"])
+def test_apply_token_bitmask_inplace_triton_row_stride_below_width(layout: str, vocab_size: int):
+    """A 1D bitmask has stride()[0] == 1 and an expanded one has stride()[0] == 0. Neither is the
+    number of words in a row."""
+    if not _is_cuda_available:
+        pytest.skip(reason="CUDA is not installed")
+
+    bool_mask = (torch.arange(vocab_size) % 3 == 0).unsqueeze(0)
+    bitmask = bool_mask_to_bitmask(bool_mask)
+    bitmask_gpu = bitmask.to("cuda")
+    if layout == "1d":
+        logits = torch.randn(vocab_size)
+        bitmask, bitmask_gpu = bitmask[0], bitmask_gpu[0]
+    else:
+        logits = torch.randn(4, vocab_size)
+        bitmask, bitmask_gpu = bitmask.expand(4, -1), bitmask_gpu.expand(4, -1)
+    logits_gpu = logits.to("cuda")
+
+    get_apply_token_bitmask_kernel("cpu")(logits, bitmask)
+    get_apply_token_bitmask_kernel("triton")(logits_gpu, bitmask_gpu)
+    assert torch.equal(logits_gpu.cpu(), logits)
+
+
 def test_bitmask_to_boolmask():
     # 0xFFFF0000, 0x0000FFFF
     bitmask = torch.tensor([[-65536, 65535]], dtype=torch.int32)
