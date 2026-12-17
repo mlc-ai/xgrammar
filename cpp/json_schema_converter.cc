@@ -3244,7 +3244,7 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleTrackingRequired(
 }
 
 int32_t JSONSchemaConverter::GetPartialRuleForProperties(
-    const std::vector<ObjectSpec::Property>& properties,
+    const std::vector<ObjectSpec::Property>& properties_in,
     const std::unordered_set<std::string>& required,
     const SchemaSpecPtr& additional,
     const std::string& rule_name,
@@ -3258,7 +3258,7 @@ int32_t JSONSchemaConverter::GetPartialRuleForProperties(
   }
   if (any_order_) {
     return GetAnyOrderRuleForProperties(
-        properties,
+        properties_in,
         required,
         additional,
         rule_name,
@@ -3267,6 +3267,27 @@ int32_t JSONSchemaConverter::GetPartialRuleForProperties(
         max_properties,
         additional_property_override
     );
+  }
+
+  // Required keys that are not declared in `properties` but are allowed by additionalProperties
+  // must still appear in fixed-order output. Treat them as declared properties (validated by the
+  // additionalProperties schema), placed after the declared ones in sorted order.
+  std::vector<ObjectSpec::Property> properties = properties_in;
+  if (additional != nullptr && !additional_property_override.has_value()) {
+    std::unordered_set<std::string> declared;
+    for (const auto& property : properties_in) {
+      declared.insert(property.name);
+    }
+    std::vector<std::string> extra_required;
+    for (const auto& name : required) {
+      if (!declared.count(name)) {
+        extra_required.push_back(name);
+      }
+    }
+    std::sort(extra_required.begin(), extra_required.end());
+    for (const auto& name : extra_required) {
+      properties.push_back({name, additional});
+    }
   }
 
   int32_t first_separator = NextSeparatorExpression();
