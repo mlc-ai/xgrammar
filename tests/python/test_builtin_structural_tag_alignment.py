@@ -908,6 +908,56 @@ def test_mimo_official_tokenizer_masks(model_id, revision, reasoning, policy, sc
     assert matcher.is_terminated()
 
 
+@pytest.fixture(scope="module")
+def hydra_tokenizer_and_compiler():
+    tokenizer = load_tokenizer("perplexity-ai/hydra-1-flash")
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+    return tokenizer, xgr.GrammarCompiler(info), info.vocab_size
+
+
+@pytest.mark.hf_token_required
+@pytest.mark.parametrize("token_markers", [False, True])
+@pytest.mark.parametrize("case", [c for c in TEST_CASES if c[0] == "hydra_1_flash"], ids=case_id)
+def test_hydra_official_tokenizer_masks(hydra_tokenizer_and_compiler, case, token_markers):
+    """Round-trip the official template's completion and replay it through the token masks."""
+    tokenizer, compiler, vocab_size = hydra_tokenizer_and_compiler
+    model, _, reasoning, content, num_tools, policy, template_kwargs, num_calls = case
+    tools = make_tools(num_tools)
+    message = make_assistant_msg(model, content, num_calls)
+    kwargs = dict(tools=tools, tokenize=False, **template_kwargs)
+    prompt = tokenizer.apply_chat_template([USER_MSG], add_generation_prompt=True, **kwargs)
+    full = tokenizer.apply_chat_template([USER_MSG, message], add_generation_prompt=False, **kwargs)
+    assert prompt.endswith("<think>")
+    assert full.startswith(prompt)
+    output = full[len(prompt) :]
+    token_ids = tokenizer.encode(output, add_special_tokens=False)
+    assert tokenizer.decode(token_ids, skip_special_tokens=False) == output
+    assert tokenizer.encode(full, add_special_tokens=False) == (
+        tokenizer.encode(prompt, add_special_tokens=False) + token_ids
+    )
+
+    tag = get_model_structural_tag(
+        model,
+        tools=tools or [],
+        tool_choice=make_tool_choice(policy, tools or []),
+        reasoning=reasoning,
+        token_markers=token_markers,
+    )
+    matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(tag))
+    bitmask = xgr.allocate_token_bitmask(1, vocab_size)
+    # Hydra leaves the stop token out of the rendered assistant turn.
+    eos = tokenizer.eos_token_id
+    required_end = "</think>" if policy == "auto" else "</tool_call>"
+    first_end = token_ids.index(tokenizer.convert_tokens_to_ids(required_end))
+    for index, token_id in enumerate(token_ids + [eos]):
+        matcher.fill_next_token_bitmask(bitmask)
+        if index <= first_end:
+            assert not (int(bitmask[0, eos // 32]) >> (eos % 32)) & 1
+        assert (int(bitmask[0, token_id // 32]) >> (token_id % 32)) & 1, (index, token_id)
+        assert matcher.accept_token(token_id), (index, token_id)
+    assert matcher.is_terminated()
+
+
 if __name__ == "__main__":
     pytest.main(["-v", __file__])
 
