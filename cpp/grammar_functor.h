@@ -71,6 +71,7 @@ class GrammarFunctor {
         builder_->UpdateLookaheadAssertion(i, VisitLookaheadAssertion(rule.lookahead_assertion_id));
         builder_->UpdateMaxTokens(i, rule.max_tokens);
         builder_->UpdateMaxChars(i, rule.max_chars);
+        builder_->UpdateMinChars(i, rule.min_chars);
         builder_->UpdateCaptureName(i, rule.capture_name);
         if (const auto* suffix_stop_info = base_grammar_->GetSuffixStopInfo(i)) {
           builder_->UpdateSuffixStopInfo(i, *suffix_stop_info);
@@ -422,7 +423,8 @@ class GrammarFSMBuilder {
 };
 
 /*!
- * \brief For each rule, whether it has max_chars, or is used in the body of such a rule.
+ * \brief For each rule, whether it has max_chars or min_chars, or is used in the body of such a
+ * rule.
  */
 class CharLimitedRulesAnalyzer {
  public:

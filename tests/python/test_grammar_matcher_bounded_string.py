@@ -399,10 +399,11 @@ def test_lazy_rule_elsewhere_keeps_the_counted_repetition() -> None:
     [
         ('root ::= "\\"" [^"\\\\]{0,3} "\\"" | t\nt[max_chars=2] ::= [a-z]*', True),
         ('root ::= t "!"?\nt[max_chars=4] ::= "\\"" [^"\\\\]{0,3} "\\""', False),
+        ('root ::= t "!"?\nt[min_chars=4] ::= "\\"" [^"\\\\]{0,3} "\\"" [a-z]*', False),
     ],
 )
 def test_character_limit_expands_only_the_repetitions_below_it(grammar, counted) -> None:
-    """Below max_chars the repetition bounds do not decide a token, so the repetition
+    """Below max_chars or min_chars the repetition bounds do not decide a token, so the repetition
     is expanded there. Elsewhere in the grammar it stays a counted edge."""
     tokenizer_info = xgr.TokenizerInfo(list(EXIT_VOCAB))
     compiled = xgr.GrammarCompiler(tokenizer_info).compile_grammar(grammar)

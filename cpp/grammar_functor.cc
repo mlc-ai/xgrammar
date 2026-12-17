@@ -73,6 +73,7 @@ class SubGrammarAdderImpl : public GrammarMutator {
       builder_->UpdateLookaheadAssertion(new_rule_ids_names[i].first, new_lookahead_assertion_id);
       builder_->UpdateMaxTokens(new_rule_ids_names[i].first, rule.max_tokens);
       builder_->UpdateMaxChars(new_rule_ids_names[i].first, rule.max_chars);
+      builder_->UpdateMinChars(new_rule_ids_names[i].first, rule.min_chars);
       builder_->UpdateCaptureName(new_rule_ids_names[i].first, rule.capture_name);
       if (const auto* suffix_stop_info = base_grammar_->GetSuffixStopInfo(i)) {
         auto remapped_info = *suffix_stop_info;
@@ -290,6 +291,7 @@ class StructureNormalizerImpl : public GrammarMutator {
       builder_->UpdateLookaheadAssertion(i, VisitLookaheadAssertion(rule.lookahead_assertion_id));
       builder_->UpdateMaxTokens(i, rule.max_tokens);
       builder_->UpdateMaxChars(i, rule.max_chars);
+      builder_->UpdateMinChars(i, rule.min_chars);
       builder_->UpdateCaptureName(i, rule.capture_name);
       if (const auto* suffix_stop_info = base_grammar_->GetSuffixStopInfo(i)) {
         builder_->UpdateSuffixStopInfo(i, *suffix_stop_info);
@@ -806,9 +808,9 @@ class RuleInlinerImpl : public InPlaceGrammarRewriter {
     // capture-relevant rule would eliminate its completion events, so its capture or hidden span
     // would never be recorded. Inlining a lazy rule would erase its committed-shortest semantics.
     // Inlining a temperature rule would erase the rule its sampling temperature applies to.
-    if (rule.max_tokens >= 0 || rule.max_chars >= 0 || !rule.capture_name.empty() ||
-        (*grammar_)->GetSuffixStopInfo(rule_id) != nullptr || rule.is_lazy ||
-        rule.temperature.has_value()) {
+    if (rule.max_tokens >= 0 || rule.max_chars >= 0 || rule.min_chars > 0 ||
+        !rule.capture_name.empty() || (*grammar_)->GetSuffixStopInfo(rule_id) != nullptr ||
+        rule.is_lazy || rule.temperature.has_value()) {
       can_rule_be_inlined_[rule_id] = false;
       return false;
     }
@@ -936,6 +938,7 @@ class DeadCodeEliminatorImpl : public GrammarMutator {
       );
       builder_->UpdateMaxTokens(rule_id_map_[rule_id], rule.max_tokens);
       builder_->UpdateMaxChars(rule_id_map_[rule_id], rule.max_chars);
+      builder_->UpdateMinChars(rule_id_map_[rule_id], rule.min_chars);
       builder_->UpdateCaptureName(rule_id_map_[rule_id], rule.capture_name);
       if (const auto* suffix_stop_info = grammar->GetSuffixStopInfo(rule_id)) {
         auto remapped_info = *suffix_stop_info;
@@ -1008,13 +1011,14 @@ class LookaheadAssertionAnalyzerImpl : public GrammarMutator {
         continue;
       }
       if (rule.lookahead_assertion_id != -1) {
-        builder_->UpdateLookaheadExact(i, IsExactLookaheadAssertion(i));
+        builder_->UpdateLookaheadExact(i, IsExactLookaheadAssertion(i) && rule.min_chars <= 0);
         continue;
       }
       auto look_head_assertion_id = DetectLookaheadAssertion(i);
       if (look_head_assertion_id != -1) {
         builder_->UpdateLookaheadAssertion(i, look_head_assertion_id);
-        builder_->UpdateLookaheadExact(i);
+        // Passing the lookahead does not imply that the rule has its minimum number of characters.
+        builder_->UpdateLookaheadExact(i, rule.min_chars <= 0);
       }
     }
     return builder_->Get(grammar->GetRootRuleId());
@@ -1182,6 +1186,7 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
   void FindExplicitEmptyRules(std::unordered_set<int32_t>* empty_rule_id_set) {
     for (int i = 0; i < static_cast<int>(base_grammar_->NumRules()); ++i) {
       auto rule = base_grammar_->GetRule(i);
+      if (rule.min_chars > 0) continue;
       auto grammar_expr = base_grammar_->GetGrammarExpr(rule.body_expr_id);
       if (grammar_expr.type == GrammarExprType::kTagDispatch ||
           grammar_expr.type == GrammarExprType::kTokenTagDispatch) {
@@ -1260,6 +1265,9 @@ class AllowEmptyRuleAnalyzerImpl : public GrammarVisitor<std::vector<int32_t>> {
           continue;
         }
         auto rule = base_grammar_->GetRule(referer_rule_id);
+        if (rule.min_chars > 0) {
+          continue;
+        }
         auto grammar_expr = base_grammar_->GetGrammarExpr(rule.body_expr_id);
 
         XGRAMMAR_DCHECK(
@@ -2402,7 +2410,7 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   const auto& ref_rule_body = base_grammar_->GetGrammarExpr(ref_rule.body_expr_id);
   // Keep the reference to budgeted, suffix/stop, lazy, and temperature rules: replacing it with
   // the rule's content would erase the rule that the runtime semantics apply to.
-  if (ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&
+  if (ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 && ref_rule.min_chars <= 0 &&
       base_grammar_->GetSuffixStopInfo(rule_id) == nullptr && !ref_rule.is_lazy &&
       !ref_rule.temperature.has_value() &&
       ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
@@ -2424,7 +2432,7 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   // decides most tokens in the body from the repetition bounds alone
   // (PopulateRepeatInteriorBitsets). Anywhere else the counted edge would be slower than the
   // expansion below, which keeps a separate mask per position; that includes the body of a rule
-  // with max_chars, where the fast path does not apply. In grammars with lazy rules a
+  // with max_chars or min_chars, where the fast path does not apply. In grammars with lazy rules a
   // repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
   // body flattener flattens that expansion but not a counted edge.
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
@@ -2631,6 +2639,7 @@ class LazyBodyFlattenerImpl : public GrammarMutator {
       builder_->UpdateLookaheadAssertion(i, VisitLookaheadAssertion(rule.lookahead_assertion_id));
       builder_->UpdateMaxTokens(i, rule.max_tokens);
       builder_->UpdateMaxChars(i, rule.max_chars);
+      builder_->UpdateMinChars(i, rule.min_chars);
       builder_->UpdateCaptureName(i, rule.capture_name);
       if (const auto* suffix_stop_info = base_grammar_->GetSuffixStopInfo(i)) {
         builder_->UpdateSuffixStopInfo(i, *suffix_stop_info);
@@ -3744,8 +3753,8 @@ std::optional<uint64_t> GrammarFSMHasherImpl::HashFsm(int fsm_index, bool allow_
     hash_result = HashCombineMixed(hash_result, kLazyFlag);
   }
   // So does a rule with a limited number of characters.
-  if (rule.max_chars >= 0) {
-    hash_result = HashCombineMixed(hash_result, kCharLimitFlag, rule.max_chars);
+  if (rule.max_chars >= 0 || rule.min_chars > 0) {
+    hash_result = HashCombineMixed(hash_result, kCharLimitFlag, rule.max_chars, rule.min_chars);
   }
   return hash_result;
 }
@@ -4139,7 +4148,8 @@ void RuleInliner::Apply(Grammar* grammar) { RuleInlinerImpl().Apply(grammar); }
 std::vector<bool> CharLimitedRulesAnalyzer::Apply(const Grammar& grammar) {
   std::vector<int32_t> limiting_rules;
   for (int32_t i = 0; i < grammar->NumRules(); ++i) {
-    if (grammar->GetRule(i).max_chars >= 0) limiting_rules.push_back(i);
+    const auto& rule = grammar->GetRule(i);
+    if (rule.max_chars >= 0 || rule.min_chars > 0) limiting_rules.push_back(i);
   }
   std::vector<bool> result(grammar->NumRules(), false);
   for (int32_t rule_id :

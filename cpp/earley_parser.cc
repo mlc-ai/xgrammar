@@ -124,6 +124,9 @@ void EarleyParser::PopLastStates(int32_t cnt) {
 }
 
 void EarleyParser::Complete(const ParserState& state, bool debug_print, bool marker_present) {
+  if (has_char_budget_rules_ && !HasMinChars(state)) {
+    return;
+  }
   // Record capture and hidden-span events. This is only enabled during definitive advances;
   // speculative completions (mask computation, lookahead) never record events.
   if (capture_recording_ && RuleNeedsCaptureEvent(state.rule_id)) {
@@ -470,6 +473,7 @@ void EarleyParser::RemoveCommittedLazyStates() {
 
 EarleyParser::EarleyParser(const Grammar& grammar, std::optional<ParserState> initial_state)
     : grammar_(grammar),
+      starts_at_root_(!initial_state.has_value()),
       fsm_state_flags_cache_(grammar->NumRules()),
       rule_is_nullable_(grammar->NumRules(), 0) {
   if (!grammar->optimized) {
@@ -632,7 +636,7 @@ void EarleyParser::ExpandNextRuleRefElement(
       sub_grammar_expr->type == GrammarExprType::kRepeat ||
       (state.rule_start_pos == rule_id_to_completable_states_.size() - 1) ||
       RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id) ||
-      RuleHasCharBudget(state.rule_id)) {
+      RuleHasCharBudget(state.rule_id) || RuleHasMinChars(ref_rule_id)) {
     // It's not the right recursion, or it's the root rule.
     rule_id_to_completable_states_.PushBackInLatestRow(std::make_pair(ref_rule_id, state));
   } else {
@@ -770,7 +774,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
     if (!is_repeat && !(target_flags & kFsmStateHasEdges) && (target_flags & kFsmStateEnd) &&
         state.rule_start_pos != static_cast<int32_t>(rule_id_to_completable_states_.size() - 1) &&
         !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id) &&
-        !RuleHasCharBudget(state.rule_id)) {
+        !RuleHasCharBudget(state.rule_id) && !RuleHasMinChars(ref_rule_id)) {
       // It's a right recursion. We can optimize it. The optimization elides the completion of
       // the parent rule, so it is disabled when either rule produces capture-history events, or
       // when their characters are counted. If it's the right recursion, we need to add the

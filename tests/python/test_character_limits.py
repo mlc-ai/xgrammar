@@ -1,6 +1,8 @@
-"""The max_chars rule option."""
+"""The max_chars and min_chars rule options."""
 
 from typing import List
+
+import pytest
 
 import xgrammar as xgr
 from xgrammar.testing import _get_masked_tokens_from_bitmask
@@ -82,3 +84,40 @@ def test_budget_ends_inside_a_split_character():
         assert _check_mask(matcher) == before
     assert matcher.accept_token(VOCAB.index("先".encode()[1:]))
     assert {VOCAB[i] for i in _check_mask(matcher)} == {b"<"}  # The budget is used up.
+
+
+def test_min_chars_attribute():
+    compiled = _compile_ebnf(
+        'root ::= "<" a ">" b\na[min_chars=2, max_chars=3] ::= [a-z]*\nb ::= a | ""\n'
+    )
+    for text, expected in (
+        ("<>", False),
+        ("<a>", False),
+        ("<ab>", True),
+        ("<abc>", True),
+        ("<abcd>", False),
+        ("<ab>a", False),
+        ("<ab>ab", True),
+    ):
+        assert _accepts(compiled, text) == expected, text
+
+
+def test_min_chars_of_the_root_rule():
+    compiled = _compile_ebnf("root[min_chars=3] ::= [a-z先]*")
+    matcher = xgr.GrammarMatcher(compiled)
+    for text, expected in (("a", False), ("先", False), ("b", True), ("c", True)):
+        assert matcher.accept_string(text)
+        _check_mask(matcher)
+        assert matcher.is_completed() == expected
+
+
+def test_min_chars_of_a_recursive_rule():
+    # Every level of the right recursion is an occurrence with its own minimum.
+    compiled = _compile_ebnf('root ::= a "."\na ::= "x" a | b\nb[min_chars=2] ::= [y]*\n')
+    for text, expected in ((".", False), ("xx.", False), ("xxy.", False), ("xxyy.", True)):
+        assert _accepts(compiled, text) == expected, text
+
+
+def test_min_chars_cannot_exceed_max_chars():
+    with pytest.raises(RuntimeError, match="min_chars"):
+        xgr.Grammar.from_ebnf("root[min_chars=3, max_chars=2] ::= [a-z]*")
