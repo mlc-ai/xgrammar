@@ -3076,6 +3076,33 @@ def test_lark_suffix_stop_max_tokens_closes_expired_parent(attribute: str) -> No
     assert matcher.accept_token(2) and matcher.is_terminated()
 
 
+@pytest.mark.parametrize("attribute", ["suffix", "stop"])
+def test_lark_forced_budget_close_survives_rollback_and_reaccept(attribute: str) -> None:
+    grammar = xgr.Grammar.from_lark(
+        f"""
+        start[capture="all"]: value ">"
+        value[max_tokens=2, capture="body", {attribute}="!", stop_capture="marker"]: /[ab]*/
+        """,
+        tokenizer_info=STOP_SUFFIX_COMBINED_TOKENIZER,
+    )
+    compiled = xgr.GrammarCompiler(
+        STOP_SUFFIX_COMBINED_TOKENIZER, cache_enabled=False
+    ).compile_grammar(grammar)
+    matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+    assert matcher.accept_token(5) and matcher.accept_token(6)  # "a", "b"
+    assert _allowed_token_ids(matcher, STOP_SUFFIX_COMBINED_TOKENIZER) == [2]
+    assert matcher.accept_token(2) and matcher.is_terminated()
+
+    # The forced close was committed on the row before ">"; re-accepting ">" after a rollback,
+    # with or without a new mask, must take the same path.
+    for refill in [False, True]:
+        matcher.rollback(1)
+        if refill:
+            assert _allowed_token_ids(matcher, STOP_SUFFIX_COMBINED_TOKENIZER) == [2]
+        assert matcher.accept_token(2) and matcher.is_terminated()
+        assert matcher.get_captures() == [("body", b"ab"), ("all", b"ab>")]
+
+
 @pytest.mark.parametrize(
     "attribute, expected_marker_outer",
     [pytest.param("suffix", b"ab!>", id="suffix"), pytest.param("stop", b"ab>", id="stop")],
