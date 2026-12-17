@@ -157,7 +157,7 @@ characters_and_embrace ::= (
     "\"" [ \n\r\t]* "}" |
     [^"\\\x00-\x1F] characters_and_embrace |
     "\\" escape characters_and_embrace
-) (=[ \n\r\t]* [},])
+) (=[ \n\r\t]* [},\]])
 characters_item ::= (
     "\"" |
     [^"\\\x00-\x1F] characters_item |

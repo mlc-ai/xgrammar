@@ -326,5 +326,37 @@ def test_fill_next_token_bitmask(
     assert len(rejected_token_ids) == expected_rejected_sizes[-1]
 
 
+@pytest.mark.parametrize(
+    "prefix, token",
+    [
+        ('[{"a": "b"', "}]"),
+        ('[{"a": "b"', " }]"),
+        ('[{"a": "b"', "}\n]"),
+        ('[{"a": "b', '"}]'),
+        ('[[{"a": "b"', "}],"),
+        ('{"x": [{"a": "b"', "}]}"),
+    ],
+)
+def test_fill_next_token_bitmask_object_closed_inside_array(prefix: str, token: str):
+    """After a string value that ends an object inside an array, tokens such as "}]" are valid
+    JSON, so the mask must allow them. The mask must agree with accept_token on every token."""
+    vocab = ["</s>", "{", "}", "[", "]", '"', ":", ",", " ", "a", "b", "x"]
+    vocab += ["}]", " }]", "}\n]", '"}]', "}],", "}]}"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[0])
+    compiled_grammar = xgr.GrammarCompiler(tokenizer_info).compile_builtin_json_grammar()
+    matcher = xgr.GrammarMatcher(compiled_grammar)
+    assert matcher.accept_string(prefix)
+
+    token_bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+    matcher.fill_next_token_bitmask(token_bitmask)
+    rejected_token_ids = _get_masked_tokens_from_bitmask(token_bitmask, tokenizer_info.vocab_size)
+    assert vocab.index(token) not in rejected_token_ids
+    for token_id in range(len(vocab)):
+        accepted = matcher.accept_token(token_id)
+        if accepted:
+            matcher.rollback(1)
+        assert (token_id not in rejected_token_ids) == accepted, vocab[token_id]
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
