@@ -42,3 +42,26 @@ TEST(XGrammarContainerTest, ListEraseThenReuseSlot) {
   EXPECT_EQ(fresh.use_count(), 2);
   EXPECT_EQ(list.begin(), it);
 }
+
+TEST(XGrammarContainerTest, NodePoolRecyclesWithoutConstructingNodes) {
+  struct Node {
+    explicit Node() {
+      if (FailConstruction()) throw std::bad_alloc();
+    }
+    static bool& FailConstruction() {
+      static bool fail = false;
+      return fail;
+    }
+  };
+  details::NodePool<Node> pool;
+  static_assert(noexcept(pool.Deallocate(0)));
+  std::vector<int> slots;
+  for (int i = 0; i < 32; ++i) slots.push_back(pool.Allocate());
+  Node::FailConstruction() = true;
+  for (int slot : slots) pool.Deallocate(slot);
+  for (auto it = slots.rbegin(); it != slots.rend(); ++it) EXPECT_EQ(pool.Allocate(), *it);
+  EXPECT_THROW(static_cast<void>(pool.Allocate()), std::bad_alloc);
+  Node::FailConstruction() = false;
+  pool.Clear();
+  EXPECT_EQ(pool.Allocate(), 0);
+}
