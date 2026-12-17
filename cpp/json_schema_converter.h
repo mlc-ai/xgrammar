@@ -26,6 +26,8 @@
 
 namespace xgrammar {
 
+class FSMWithStartEnd;
+
 // ==================== SchemaSpec: Intermediate Representation for JSON Schema ====================
 
 // Forward declaration
@@ -57,11 +59,15 @@ struct StringSpec {
   std::optional<std::string> format;
   int min_length = 0;
   int max_length = -1;  // -1 means no limit
+  std::vector<std::string> excluded_values;
 
   std::string ToString() const;
 };
 
 struct BooleanSpec {
+  bool allow_true = true;
+  bool allow_false = true;
+
   std::string ToString() const;
 };
 
@@ -74,6 +80,13 @@ struct AnySpec {
   // numeric_schema with constrain_number set means only non-numbers are allowed.
   bool constrain_number = false;
   SchemaSpecPtr numeric_schema;
+  bool allow_string = true;
+  bool allow_boolean = true;
+  bool allow_null = true;
+  bool allow_array = true;
+  bool allow_object = true;
+  SchemaSpecPtr string_schema;
+  SchemaSpecPtr boolean_schema;
 
   std::string ToString() const;
 };
@@ -459,6 +472,25 @@ class JSONSchemaConverter {
       const std::string& rule_name,
       bool close_json_string,
       const std::vector<std::string>& excluded_keys = {}
+  );
+  /*!
+   * \brief Lower an already-filtered string-body FSM into EBNF rules.
+   */
+  int32_t EmitStringBodyFromFSM(
+      const FSMWithStartEnd& fsm,
+      const std::string& rule_name,
+      bool close_json_string,
+      bool share_continuations
+  );
+  /*!
+   * \brief Rules matching a raw (non-JSON-escaped) string regex minus substring_excludes and minus
+   * exact_excludes as whole strings.
+   */
+  int32_t ExcludeRawString(
+      const std::string& regex,
+      const std::string& rule_name,
+      const std::vector<std::string>& substring_excludes,
+      const std::vector<std::string>& exact_excludes
   );
   bool IsAllowedString(const std::string& text) const;
   bool IsAllowedLiteral(const picojson::value& value, bool raw_string = false) const;

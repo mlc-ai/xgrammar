@@ -92,6 +92,9 @@ int32_t MiniMaxM3XMLToolCallingConverter::GenerateString(
       spec.max_length == -1
   ) << "String pattern, recognized format, and length constraints are not supported by "
        "minimax_m3_xml because they cannot be combined with the namespace-marker exclusion";
+  if (!spec.excluded_values.empty()) {
+    return ExcludeRawString(".*", rule_name, {kMiniMaxM3Namespace}, spec.excluded_values);
+  }
   return RuleRef(kBasicString);
 }
 

@@ -104,19 +104,35 @@ int32_t GemmaToolCallingConverter::GemmaRegexBody(
 int32_t GemmaToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
+  auto finish = [&](int32_t body) {
+    return body == Unsatisfiable() ? Unsatisfiable() : GemmaString(body);
+  };
   if (spec.format.has_value()) {
     auto regex = JSONFormatToRegexPattern(*spec.format, /*raw_string=*/true);
     if (regex.has_value()) {
+      if (!spec.excluded_values.empty() && GrammarFSMBuilder::Regex(*regex, false).IsOk()) {
+        return finish(
+            ExcludeRawString(*regex, rule_name + "_format", excludes_, spec.excluded_values)
+        );
+      }
       return GemmaString(GemmaRegexBody(*regex, rule_name + "_format"));
     }
   }
   if (spec.pattern.has_value()) {
+    if (!spec.excluded_values.empty() && GrammarFSMBuilder::Regex(*spec.pattern, false).IsOk()) {
+      return finish(
+          ExcludeRawString(*spec.pattern, rule_name + "_pattern", excludes_, spec.excluded_values)
+      );
+    }
     return GemmaString(GemmaRegexBody(*spec.pattern, rule_name + "_pattern"));
   }
   if (spec.min_length != 0 || spec.max_length != -1) {
     // The delimiter is an exclusion, so the bounds are dropped as in the other styles: unrolling
     // the exclusion automaton per character costs the compiler ~35 ms per character of the bound.
     WarnDroppedLengthConstraints(spec, rule_name);
+  }
+  if (!spec.excluded_values.empty()) {
+    return finish(ExcludeRawString(".*", rule_name, excludes_, spec.excluded_values));
   }
   return GemmaString(RuleRef(kGemmaStringContent));
 }
