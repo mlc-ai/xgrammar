@@ -1107,7 +1107,7 @@ CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
     // Work on a private entry: masks already used by other matchers must remain immutable.
     decltype(adaptive_token_mask_cache) generated_cache;
     generated_cache.try_emplace(cache_state, std::move(generated_mask));
-    PopulateRepeatInteriorBitsets(grammar, tokenizer_info, &generated_cache);
+    PopulateRepeatInteriorBitsets(&generated_cache);
     {
       std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex);
       pending->result = &adaptive_token_mask_cache
@@ -1245,6 +1245,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   auto compiled_grammar_impl = std::make_shared<CompiledGrammar::Impl>();
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
   compiled_grammar_impl->tokenizer_info = tokenizer_info_;
+  compiled_grammar_impl->InitializeRepetitionInfo();
   compiled_grammar_impl->enable_dynamic_compilation = enable_dynamic_compilation_;
   if (enable_dynamic_compilation_ && rule_level_cache_.has_value()) {
     compiled_grammar_impl->rule_level_cache =
@@ -1335,9 +1336,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
     thread_pool->Join();
   }
 
-  PopulateRepeatInteriorBitsets(
-      compiled_grammar_impl->grammar,
-      tokenizer_info_,
+  compiled_grammar_impl->PopulateRepeatInteriorBitsets(
       &compiled_grammar_impl->adaptive_token_mask_cache
   );
 
