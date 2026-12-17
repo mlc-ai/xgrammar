@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -249,5 +250,63 @@ namespace {
 //     EXPECT_EQ(futures[i].get(), std::to_string(-i));
 //   }
 // }
+
+struct TestComputer {
+  std::shared_ptr<std::atomic<int>> calls;
+  std::shared_ptr<const int> operator()(int key) const {
+    ++*calls;
+    return std::make_shared<const int>(key);
+  }
+};
+struct TestSize {
+  size_t operator()(const std::shared_ptr<const int>&) const { return 64; }
+};
+using TestCache = ThreadSafeLRUCache<int, std::shared_ptr<const int>, TestComputer, TestSize>;
+
+TEST(ThreadSafeLRUCacheTest, ClearAccountingAndOutstandingOwners) {
+  for (size_t budget : {size_t(-1), size_t(128)}) {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    TestCache cache(budget, TestComputer{calls});
+    auto first = cache.Get(1);
+    EXPECT_EQ(cache.Get(1), first);
+    EXPECT_EQ(cache.MemorySize(), 64u);
+    cache.Clear();
+    EXPECT_EQ(cache.MemorySize(), 0u);
+    EXPECT_EQ(*first, 1);
+    EXPECT_NE(cache.Get(1), first);
+    EXPECT_EQ(*calls, 2);
+    cache.Clear();
+    EXPECT_EQ(cache.MemorySize(), 0u);
+  }
+}
+
+TEST(ThreadSafeLRUCacheTest, ConcurrentSameKeyComputesOnce) {
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  TestCache cache(1024, TestComputer{calls});
+  std::atomic<bool> start{false};
+  std::vector<std::future<std::shared_ptr<const int>>> workers;
+  for (int i = 0; i < 8; ++i) {
+    workers.push_back(std::async(std::launch::async, [&] {
+      while (!start.load()) std::this_thread::yield();
+      return cache.Get(3);
+    }));
+  }
+  start.store(true);
+  auto first = workers.front().get();
+  for (size_t i = 1; i < workers.size(); ++i) EXPECT_EQ(workers[i].get(), first);
+  EXPECT_EQ(*calls, 1);
+}
+
+TEST(ThreadSafeLRUCacheTest, EvictionRebuildsAndPreservesOutstandingValue) {
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  TestCache cache(64, TestComputer{calls});
+  auto first = cache.Get(1);
+  cache.Get(2);
+  cache.Get(3);  // Existing LRU evicts at the next insertion, before computation.
+  EXPECT_EQ(*first, 1);
+  EXPECT_NE(cache.Get(1), first);
+  EXPECT_EQ(*calls, 4);
+  EXPECT_LE(cache.MemorySize(), 128u);  // Budget plus one newly computed value.
+}
 
 }  // namespace

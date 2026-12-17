@@ -6,12 +6,14 @@
 #include <xgrammar/compiler.h>
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -20,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "character_class_token_summary.h"
 #include "compiled_grammar_impl.h"
 #include "earley_parser.h"
 #include "fsm.h"
@@ -37,7 +40,138 @@
 
 namespace xgrammar {
 
+struct CharacterClassSummaryKey {
+  std::vector<int32_t> values;
+  bool operator==(const CharacterClassSummaryKey& other) const { return values == other.values; }
+};
+}  // namespace xgrammar
+
+namespace std {
+template <>
+struct hash<xgrammar::CharacterClassSummaryKey> {
+  size_t operator()(const xgrammar::CharacterClassSummaryKey& key) const {
+    uint64_t hash = 0;
+    for (int32_t value : key.values) {
+      xgrammar::HashCombineBinary(hash, static_cast<uint64_t>(value));
+    }
+    return hash;
+  }
+};
+}  // namespace std
+
+namespace xgrammar {
 /************** AdaptiveTokenMaskCache Generator **************/
+class CharacterClassTokenSummaryCache {
+ public:
+  struct Result {
+    std::vector<CharacterClassTokenSummary> summaries;
+    DynamicBitset consumed_whole_token_bitset;
+    std::vector<int32_t> small_consumed_whole_token_indices;
+    std::vector<int32_t> completed_prefix_unconsumed_indices;
+    std::vector<int32_t> small_rejected_indices;
+    int32_t consumed_whole_token_count;
+  };
+
+  using Key = CharacterClassSummaryKey;
+  using Value = std::shared_ptr<const Result>;
+
+ private:
+  static Value Build(
+      const std::vector<int32_t>& character_class, const TokenizerInfo& tokenizer_info
+  ) {
+    const auto& vocab = tokenizer_info.GetSortedDecodedVocab();
+    const int32_t sorted_vocab_size = static_cast<int32_t>(vocab.size());
+    auto summaries = BuildCharacterClassTokenSummaries(
+        character_class,
+        vocab,
+        tokenizer_info.ImplPtr()->GetSortedVocabLCPWithPrevious(),
+        tokenizer_info.ImplPtr()->GetAsciiStringSafeBitset(),
+        &tokenizer_info.ImplPtr()->GetFirstByteTokenCounts()
+    );
+    DynamicBitset accepted(tokenizer_info.GetVocabSize());
+    std::vector<int32_t> small_accepted;
+    std::vector<int32_t> uncertain;
+    int32_t accepted_count = 0;
+    const int32_t rejected_count = sorted_vocab_size - static_cast<int32_t>(summaries.size());
+    const bool collect_rejected = rejected_count < AdaptiveTokenMask::USE_BITSET_THRESHOLD;
+    std::vector<int32_t> small_rejected;
+    if (collect_rejected) {
+      small_rejected.reserve(rejected_count);
+    }
+    int32_t next_sorted_vocab_index = 0;
+    for (const auto& summary : summaries) {
+      if (collect_rejected) {
+        for (; next_sorted_vocab_index < summary.sorted_vocab_index; ++next_sorted_vocab_index) {
+          small_rejected.push_back(next_sorted_vocab_index);
+        }
+      }
+      next_sorted_vocab_index = summary.sorted_vocab_index + 1;
+      if (summary.consumed_whole_token) {
+        accepted.Set(vocab[summary.sorted_vocab_index].first);
+        ++accepted_count;
+        if (accepted_count < AdaptiveTokenMask::USE_BITSET_THRESHOLD) {
+          small_accepted.push_back(summary.sorted_vocab_index);
+        }
+      } else {
+        uncertain.push_back(summary.sorted_vocab_index);
+      }
+    }
+    if (collect_rejected) {
+      for (; next_sorted_vocab_index < sorted_vocab_size; ++next_sorted_vocab_index) {
+        small_rejected.push_back(next_sorted_vocab_index);
+      }
+    }
+    if (accepted_count >= AdaptiveTokenMask::USE_BITSET_THRESHOLD) {
+      small_accepted.clear();
+    }
+    return std::make_shared<const Result>(Result{
+        std::move(summaries),
+        std::move(accepted),
+        std::move(small_accepted),
+        std::move(uncertain),
+        std::move(small_rejected),
+        accepted_count
+    });
+  }
+
+  struct Computer {
+    TokenizerInfo tokenizer_info;
+    Value operator()(const Key& key) const { return Build(key.values, tokenizer_info); }
+  };
+
+  struct SizeEstimator {
+    size_t operator()(const Value& result) const {
+      return sizeof(Result) + result->summaries.capacity() * sizeof(CharacterClassTokenSummary) +
+             MemorySize(result->consumed_whole_token_bitset) +
+             (result->small_consumed_whole_token_indices.capacity() +
+              result->completed_prefix_unconsumed_indices.capacity() +
+              result->small_rejected_indices.capacity()) *
+                 sizeof(int32_t);
+    }
+  };
+
+ public:
+  CharacterClassTokenSummaryCache(const TokenizerInfo& tokenizer_info, size_t max_bytes)
+      : tokenizer_info_(tokenizer_info), cache_(max_bytes, Computer{tokenizer_info}) {}
+
+  Value GetOrCreate(
+      const Grammar::Impl::GrammarExpr& character_class, const TokenizerInfo& tokenizer_info
+  ) {
+    XGRAMMAR_DCHECK(tokenizer_info.ImplPtr() == tokenizer_info_.ImplPtr());
+    Key key{{character_class.begin(), character_class.end()}};
+    // A disabled cache still uses the direct builder, without retaining summaries.
+    if (cache_.MaxMemorySize() == 0) return Build(key.values, tokenizer_info_);
+    return cache_.Get(key);
+  }
+
+  void Clear() { cache_.Clear(); }
+  size_t MemorySizeBytes() const { return cache_.MemorySize(); }
+  size_t MaxMemorySize() const { return cache_.MaxMemorySize(); }
+
+ private:
+  const TokenizerInfo tokenizer_info_;
+  ThreadSafeLRUCache<Key, Value, Computer, SizeEstimator> cache_;
+};
 
 /*! \brief The concrete implementation of GrammarMatcherNode. */
 class GrammarMatcherForTokenMaskCache : public EarleyParser {
@@ -48,7 +182,8 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
       const std::unordered_map<int32_t, DynamicBitset>&
           tag_dispatch_rule_id_to_second_slicing_bitset,
       const TokenizerInfo& tokenizer_info,
-      std::optional<RuleLevelCache>& rule_level_cache
+      std::optional<RuleLevelCache>& rule_level_cache,
+      std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache = nullptr
   )
       : EarleyParser(grammar, init_state),
         init_rule_id_(init_state.rule_id),
@@ -56,7 +191,8 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
         tag_dispatch_rule_id_to_second_slicing_bitset_(tag_dispatch_rule_id_to_second_slicing_bitset
         ),
         tokenizer_info_(tokenizer_info),
-        rule_level_cache_(rule_level_cache) {}
+        rule_level_cache_(rule_level_cache),
+        character_class_token_summary_cache_(std::move(character_class_token_summary_cache)) {}
   /*!
    * \brief Get the adaptive token mask for the given ParserState.
    * \param is_root_rule Whether to consider the parent rule. If false, there will be
@@ -113,6 +249,13 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
    */
   const std::vector<int32_t>& GetTokenEdgeAcceptedIndices();
 
+  /*!
+   * \brief Build the mask of a rule that is one character class, or one-or-more of the same
+   * class, from the shared vocabulary classification instead of the general parser scan.
+   * Returns std::nullopt when the state is not eligible; the generic builder is then used.
+   */
+  std::optional<AdaptiveTokenMask> GetSingleCharacterClassDirectMask(bool is_root_rule) const;
+
   // The id of the initial rule.
   int32_t init_rule_id_;
 
@@ -133,6 +276,7 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
   const TokenizerInfo& tokenizer_info_;
 
   std::optional<RuleLevelCache> rule_level_cache_;
+  std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache_;
 
   // Temporary data for GetAdaptiveTokenMask.
   std::vector<int32_t> tmp_accepted_indices_;
@@ -813,6 +957,128 @@ const std::vector<int32_t>& GrammarMatcherForTokenMaskCache::GetTokenEdgeAccepte
   return tmp_token_edge_accepted_;
 }
 
+std::optional<AdaptiveTokenMask> GrammarMatcherForTokenMaskCache::GetSingleCharacterClassDirectMask(
+    bool is_root_rule
+) const {
+  using GrammarExprType = Grammar::Impl::GrammarExprType;
+  if (character_class_token_summary_cache_ == nullptr || has_char_budget_rules_ || is_root_rule ||
+      initial_state_.sub_element_id != 0 ||
+      initial_state_.element_id != grammar_->per_rule_fsms[init_rule_id_]->GetFsm().GetStart()) {
+    return std::nullopt;
+  }
+  const auto& rule = grammar_->GetRule(init_rule_id_);
+  if (rule.lookahead_assertion_id != -1) {
+    return std::nullopt;
+  }
+  const auto& body = grammar_->GetGrammarExpr(rule.body_expr_id);
+  if (body.type != GrammarExprType::kChoices) {
+    return std::nullopt;
+  }
+  int32_t character_class_expr_id = -1;
+  bool is_character_class_plus = false;
+  if (body.size() == 1) {
+    const auto& sequence = grammar_->GetGrammarExpr(body[0]);
+    if (sequence.type != GrammarExprType::kSequence || sequence.size() != 1) {
+      return std::nullopt;
+    }
+    character_class_expr_id = sequence[0];
+  } else if (body.size() == 2) {
+    int32_t base_character_class_id = -1;
+    int32_t recursive_character_class_id = -1;
+    for (int32_t sequence_id : body) {
+      const auto& sequence = grammar_->GetGrammarExpr(sequence_id);
+      if (sequence.type != GrammarExprType::kSequence) {
+        return std::nullopt;
+      }
+      if (sequence.size() == 1 &&
+          grammar_->GetGrammarExpr(sequence[0]).type == GrammarExprType::kCharacterClass) {
+        base_character_class_id = sequence[0];
+      } else if (sequence.size() == 2 &&
+                 grammar_->GetGrammarExpr(sequence[0]).type == GrammarExprType::kCharacterClass) {
+        const auto& recursive_reference = grammar_->GetGrammarExpr(sequence[1]);
+        if (recursive_reference.type != GrammarExprType::kRuleRef ||
+            recursive_reference[0] != init_rule_id_) {
+          return std::nullopt;
+        }
+        recursive_character_class_id = sequence[0];
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (base_character_class_id == -1 || recursive_character_class_id == -1) {
+      return std::nullopt;
+    }
+    const auto& base_character_class = grammar_->GetGrammarExpr(base_character_class_id);
+    const auto& recursive_character_class = grammar_->GetGrammarExpr(recursive_character_class_id);
+    if (base_character_class.size() != recursive_character_class.size() ||
+        !std::equal(
+            base_character_class.begin(),
+            base_character_class.end(),
+            recursive_character_class.begin()
+        )) {
+      return std::nullopt;
+    }
+    character_class_expr_id = base_character_class_id;
+    is_character_class_plus = true;
+  } else {
+    return std::nullopt;
+  }
+  const auto& character_class = grammar_->GetGrammarExpr(character_class_expr_id);
+  if (character_class.type != GrammarExprType::kCharacterClass) {
+    return std::nullopt;
+  }
+  XGRAMMAR_DCHECK(character_class_token_summary_cache_ != nullptr);
+  const auto& sorted_vocab = tokenizer_info_.GetSortedDecodedVocab();
+  const auto summaries =
+      character_class_token_summary_cache_->GetOrCreate(character_class, tokenizer_info_);
+  if (is_character_class_plus) {
+    const auto rejected_count = sorted_vocab.size() - summaries->consumed_whole_token_count -
+                                summaries->completed_prefix_unconsumed_indices.size();
+    if (rejected_count < AdaptiveTokenMask::USE_BITSET_THRESHOLD &&
+        rejected_count <= static_cast<size_t>(summaries->consumed_whole_token_count)) {
+      AdaptiveTokenMask mask;
+      mask.store_type = AdaptiveTokenMask::StoreType::kRejected;
+      mask.rejected_indices = summaries->small_rejected_indices;
+      mask.uncertain_indices = summaries->completed_prefix_unconsumed_indices;
+      return mask;
+    }
+    return summaries->consumed_whole_token_count >= AdaptiveTokenMask::USE_BITSET_THRESHOLD
+               ? AdaptiveTokenMask(
+                     summaries->consumed_whole_token_bitset,
+                     summaries->completed_prefix_unconsumed_indices
+                 )
+               : AdaptiveTokenMask(
+                     tokenizer_info_.GetVocabSize(),
+                     sorted_vocab,
+                     summaries->small_consumed_whole_token_indices,
+                     summaries->completed_prefix_unconsumed_indices
+                 );
+  }
+  std::vector<int32_t> accepted_indices;
+  std::vector<int32_t> uncertain_indices;
+  accepted_indices.reserve(summaries->summaries.size() / 16);
+  uncertain_indices.reserve(summaries->summaries.size());
+  for (const auto& summary : summaries->summaries) {
+    if (summary.consumed_whole_token && summary.locally_consumed_characters <= 1)
+      accepted_indices.push_back(summary.sorted_vocab_index);
+    else
+      uncertain_indices.push_back(summary.sorted_vocab_index);
+  }
+  const size_t rejected_count =
+      sorted_vocab.size() - summaries->summaries.size();  // tokens with no summary
+  if (rejected_count < AdaptiveTokenMask::USE_BITSET_THRESHOLD &&
+      rejected_count <= accepted_indices.size()) {
+    AdaptiveTokenMask mask;
+    mask.store_type = AdaptiveTokenMask::StoreType::kRejected;
+    mask.rejected_indices = summaries->small_rejected_indices;
+    mask.uncertain_indices = std::move(uncertain_indices);
+    return mask;
+  }
+  return AdaptiveTokenMask(
+      tokenizer_info_.GetVocabSize(), sorted_vocab, accepted_indices, uncertain_indices
+  );
+}
+
 AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_root_rule) {
   tmp_accepted_indices_.clear();
   tmp_rejected_indices_.clear();
@@ -871,6 +1137,10 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
       AdaptCacheWithLookahead(&crossing_cache.value(), is_root_rule);
       return std::move(crossing_cache.value());
     }
+  }
+
+  if (auto direct_mask = GetSingleCharacterClassDirectMask(is_root_rule)) {
+    return std::move(*direct_mask);
   }
 
   std::bitset<256> first_character_mask;
@@ -1100,7 +1370,8 @@ CompiledGrammar::Impl::GetAdaptiveTokenMaskOnCacheMiss(
                               cache_state,
                               tag_dispatch_rule_id_to_second_slicing_bitset,
                               tokenizer_info,
-                              retained_rule_level_cache
+                              retained_rule_level_cache,
+                              character_class_token_summary_cache
     )
                               .GetAdaptiveTokenMask(state.rule_id == grammar->GetRootRuleId());
     // Apply the same repetition classification as eager compilation before publishing the mask.
@@ -1162,9 +1433,11 @@ class GrammarCompilerSub {
       const TokenizerInfo& tokenizer_info,
       int max_threads,
       std::optional<RuleLevelCache> rule_level_cache,
-      bool enable_dynamic_compilation
+      bool enable_dynamic_compilation,
+      std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache
   )
-      : tokenizer_info_(tokenizer_info),
+      : character_class_token_summary_cache_(std::move(character_class_token_summary_cache)),
+        tokenizer_info_(tokenizer_info),
         max_threads_(max_threads),
         rule_level_cache_(rule_level_cache),
         enable_dynamic_compilation_(enable_dynamic_compilation) {}
@@ -1207,6 +1480,8 @@ class GrammarCompilerSub {
   );
 
   /*! \brief The vocabulary associated with this storage class. */
+  std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache_;
+
   const TokenizerInfo tokenizer_info_;
   /*! \brief The maximum number of threads to use. */
   const int max_threads_;
@@ -1246,6 +1521,10 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
   compiled_grammar_impl->tokenizer_info = tokenizer_info_;
   compiled_grammar_impl->enable_dynamic_compilation = enable_dynamic_compilation_;
+  if (enable_dynamic_compilation_) {
+    compiled_grammar_impl->character_class_token_summary_cache =
+        character_class_token_summary_cache_;
+  }
   if (enable_dynamic_compilation_ && rule_level_cache_.has_value()) {
     compiled_grammar_impl->rule_level_cache =
         std::make_shared<RuleLevelCache>(rule_level_cache_.value());
@@ -1606,16 +1885,33 @@ class GrammarCompiler::Impl {
   )
       : cache_enabled_(cache_enabled && (!enable_dynamic_compilation || max_memory_bytes == -1)),
         rule_level_cache_(
-            cache_enabled
-                ? std::optional<RuleLevelCache>(
-                      max_memory_bytes == -1
-                          ? static_cast<std::size_t>(-1)
-                          : static_cast<std::size_t>(max_memory_bytes - max_memory_bytes / 3 * 2)
+            cache_enabled ? std::optional<RuleLevelCache>(
+                                max_memory_bytes == -1
+                                    ? static_cast<std::size_t>(-1)
+                                    : static_cast<std::size_t>(
+                                          (max_memory_bytes - max_memory_bytes / 3 * 2) -
+                                          (enable_dynamic_compilation ? max_memory_bytes / 6 : 0)
+                                      )
+                            )
+                          : std::nullopt
+        ),
+        character_class_token_summary_cache_(
+            enable_dynamic_compilation
+                ? std::make_shared<CharacterClassTokenSummaryCache>(
+                      tokenizer_info,
+                      !cache_enabled
+                          ? 0
+                          : (max_memory_bytes == -1 ? static_cast<size_t>(-1)
+                                                    : static_cast<size_t>(max_memory_bytes / 6))
                   )
-                : std::nullopt
+                : nullptr
         ),
         no_cache_compiler_(
-            tokenizer_info, max_threads, rule_level_cache_, enable_dynamic_compilation
+            tokenizer_info,
+            max_threads,
+            rule_level_cache_,
+            enable_dynamic_compilation,
+            character_class_token_summary_cache_
         ),
         grammar_level_cache_(
             max_memory_bytes == -1 ? static_cast<std::size_t>(-1)
@@ -1686,6 +1982,9 @@ class GrammarCompiler::Impl {
 
   /*! \brief The crossing cache manager for compiled grammars. */
   std::optional<RuleLevelCache> rule_level_cache_ = std::nullopt;
+
+  /*! \brief Shared JIT summaries; uses half the cross-grammar budget when bounded. */
+  std::shared_ptr<CharacterClassTokenSummaryCache> character_class_token_summary_cache_;
 
   /*! \brief The no cache compiler. */
   GrammarCompilerSub no_cache_compiler_;
@@ -1826,6 +2125,9 @@ CompiledGrammar GrammarCompiler::Impl::CompileGrammar(
 
 void GrammarCompiler::Impl::ClearCache() {
   grammar_level_cache_.Clear();
+  if (character_class_token_summary_cache_ != nullptr) {
+    character_class_token_summary_cache_->Clear();
+  }
   if (rule_level_cache_.has_value()) {
     rule_level_cache_->ClearCache();
   }
@@ -1833,15 +2135,21 @@ void GrammarCompiler::Impl::ClearCache() {
 
 int64_t GrammarCompiler::Impl::GetCacheSizeBytes() const {
   return static_cast<int64_t>(grammar_level_cache_.MemorySize()) +
-         static_cast<int64_t>(MemorySize(rule_level_cache_));
+         static_cast<int64_t>(MemorySize(rule_level_cache_)) +
+         (character_class_token_summary_cache_ == nullptr
+              ? 0
+              : static_cast<int64_t>(character_class_token_summary_cache_->MemorySizeBytes()));
 }
 
 int64_t GrammarCompiler::Impl::CacheLimitBytes() const {
   const auto size = grammar_level_cache_.MaxMemorySize();
   if (size == grammar_level_cache_.kUnlimitedSize) return -1;
-  return static_cast<int64_t>(size) + (rule_level_cache_.has_value()
-                                           ? static_cast<int64_t>(rule_level_cache_->GetMaxSize())
-                                           : 0);
+  return static_cast<int64_t>(size) +
+         (rule_level_cache_.has_value() ? static_cast<int64_t>(rule_level_cache_->GetMaxSize()) : 0
+         ) +
+         (character_class_token_summary_cache_ == nullptr
+              ? 0
+              : static_cast<int64_t>(character_class_token_summary_cache_->MaxMemorySize()));
 }
 
 /******************* GrammarCompiler *******************/
