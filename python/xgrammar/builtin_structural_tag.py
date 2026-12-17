@@ -1536,6 +1536,7 @@ def get_deepseek_v3_1_structural_tag(
 
 
 _QWEN_MARKER_TOKENS = ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+_QWEN_TEXT_EXCLUDES = [marker for marker in _QWEN_MARKER_TOKENS if marker != "<tool_call>"]
 
 
 @register_model_structural_tag("qwen_3_5", marker_tokens=_QWEN_MARKER_TOKENS)
@@ -1584,7 +1585,6 @@ def get_qwen_3_5_structural_tag(
     THINK_TAG_BEGIN = "<think>"
     THINK_TAG_END = "</think>"
     THINK_SUFFIX = "\n\n"
-    THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
     tools = tools or []
     builtin_tools = builtin_tools or []
     if tool_choice == "auto":
@@ -1610,12 +1610,12 @@ def get_qwen_3_5_structural_tag(
             suffix_tag = TriggeredTagsFormat(
                 triggers=[TOOL_CALL_TRIGGER],
                 tags=tags,
-                excludes=_text_excludes(exclude_special_tokens, THINK_EXCLUDE_TOKENS),
+                excludes=_text_excludes(exclude_special_tokens, _QWEN_TEXT_EXCLUDES),
                 stop_after_first=not parallel_tool_calls,
             )
         else:
             suffix_tag = AnyTextFormat(
-                excludes=_text_excludes(exclude_special_tokens, THINK_EXCLUDE_TOKENS)
+                excludes=_text_excludes(exclude_special_tokens, _QWEN_MARKER_TOKENS)
             )
 
     elif tool_choice == "forced":
@@ -1656,7 +1656,7 @@ def get_qwen_3_5_structural_tag(
         suffix_tag = TriggeredTagsFormat(
             triggers=[TOOL_CALL_TRIGGER],
             tags=tags,
-            excludes=_text_excludes(exclude_special_tokens, THINK_EXCLUDE_TOKENS),
+            excludes=_text_excludes(exclude_special_tokens, _QWEN_TEXT_EXCLUDES),
             at_least_one=True,
             stop_after_first=not parallel_tool_calls,
         )
@@ -1666,7 +1666,7 @@ def get_qwen_3_5_structural_tag(
         think_tag_begin=THINK_TAG_BEGIN,
         think_tag_end=THINK_TAG_END,
         exclude_special_tokens=exclude_special_tokens,
-        reasoning_exclude_tokens=THINK_EXCLUDE_TOKENS,
+        reasoning_exclude_tokens=_QWEN_MARKER_TOKENS,
         reasoning_suffix=THINK_SUFFIX,
     )
     return _assemble_structural_tag(prefix_tag, suffix_tag)
@@ -1823,7 +1823,6 @@ def get_qwen_3_structural_tag(
     THINK_TAG_BEGIN = "<think>"
     THINK_TAG_END = "</think>"
     THINK_SUFFIX = "\n\n"
-    THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
     builtin_tools = builtin_tools or []
@@ -1848,12 +1847,12 @@ def get_qwen_3_structural_tag(
             suffix_tag = TriggeredTagsFormat(
                 triggers=[TOOL_CALL_TRIGGER],
                 tags=tags,
-                excludes=_text_excludes(exclude_special_tokens, THINK_EXCLUDE_TOKENS),
+                excludes=_text_excludes(exclude_special_tokens, _QWEN_TEXT_EXCLUDES),
                 stop_after_first=not parallel_tool_calls,
             )
         else:
             suffix_tag = AnyTextFormat(
-                excludes=_text_excludes(exclude_special_tokens, THINK_EXCLUDE_TOKENS)
+                excludes=_text_excludes(exclude_special_tokens, _QWEN_MARKER_TOKENS)
             )
 
     elif tool_choice == "forced":
@@ -1892,7 +1891,7 @@ def get_qwen_3_structural_tag(
         suffix_tag = TriggeredTagsFormat(
             triggers=[TOOL_CALL_TRIGGER],
             tags=tags,
-            excludes=_text_excludes(exclude_special_tokens, THINK_EXCLUDE_TOKENS),
+            excludes=_text_excludes(exclude_special_tokens, _QWEN_TEXT_EXCLUDES),
             at_least_one=True,
             stop_after_first=not parallel_tool_calls,
         )
@@ -1902,7 +1901,7 @@ def get_qwen_3_structural_tag(
         think_tag_begin=THINK_TAG_BEGIN,
         think_tag_end=THINK_TAG_END,
         exclude_special_tokens=exclude_special_tokens,
-        reasoning_exclude_tokens=THINK_EXCLUDE_TOKENS,
+        reasoning_exclude_tokens=_QWEN_MARKER_TOKENS,
         reasoning_suffix=THINK_SUFFIX,
     )
     return _assemble_structural_tag(prefix_tag, suffix_tag)

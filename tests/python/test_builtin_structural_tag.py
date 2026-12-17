@@ -1595,6 +1595,172 @@ def test_exclude_special_tokens_passed_to_specific_function():
     flat = [token for excludes in _collect_excludes(on) for token in excludes]
     assert "<think>" in flat
     assert "</think>" in flat
+    assert "<tool_call>" in flat
+    assert "</tool_call>" in flat
+
+
+def _qwen_tool_call(model: str, arg_value: str = "NY") -> str:
+    if model == "qwen_3":
+        return f'<tool_call>\n{{"name": "get_weather", "arguments": {{"city": {json.dumps(arg_value)}}}}}\n</tool_call>'
+    return (
+        "<tool_call>\n<function=get_weather>\n"
+        f"<parameter=city>{arg_value}</parameter>\n</function>\n</tool_call>"
+    )
+
+
+@pytest.mark.parametrize("model", ["qwen_3", "qwen_3_5", "qwen_3_coder"])
+@pytest.mark.parametrize("exclude_special_tokens", [True, False])
+def test_qwen_excludes_tool_call_markers(model: str, exclude_special_tokens: bool):
+    """Qwen builders exclude <tool_call> and </tool_call> from reasoning, free text, and no-tool responses."""
+    tools = make_tools(
+        ["get_weather"],
+        {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    )
+    call = _qwen_tool_call(model)
+    allowed = not exclude_special_tokens
+
+    # tool_choice="none" and empty tools block <tool_call> and </tool_call>.
+    for choice, tool_list in [("none", tools), ("auto", [])]:
+        tag = get_model_structural_tag(
+            model,
+            tools=tool_list,
+            tool_choice=choice,
+            reasoning="disabled",
+            exclude_special_tokens=exclude_special_tokens,
+        )
+        check_stag_with_instance(tag, "plain answer", True)
+        check_stag_with_instance(tag, call, allowed)
+        check_stag_with_instance(tag, "stray </tool_call>", allowed)
+
+    # Reasoning blocks exclude both <tool_call> and </tool_call>, including under forced calls.
+    forced_tag = get_model_structural_tag(
+        model,
+        tools=tools,
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        reasoning="enabled",
+        parallel_tool_calls=False,
+        exclude_special_tokens=exclude_special_tokens,
+    )
+    check_stag_with_instance(forced_tag, f"plan</think>\n\n{call}", True)
+    check_stag_with_instance(forced_tag, f"{call}</think>\n\n{call}", allowed)
+    check_stag_with_instance(forced_tag, f"plan </tool_call></think>\n\n{call}", allowed)
+
+    auto_think_tag = get_model_structural_tag(
+        model,
+        tools=tools,
+        tool_choice="auto",
+        reasoning="auto",
+        exclude_special_tokens=exclude_special_tokens,
+    )
+    check_stag_with_instance(auto_think_tag, f"<think>{call}</think>\n\nanswer", allowed)
+    check_stag_with_instance(auto_think_tag, f"<think>plan</think>\n\n{call}", True)
+
+    # Free text around tool calls excludes stray </tool_call> while allowing valid calls and prose.
+    for choice in ("auto", "required"):
+        tag = get_model_structural_tag(
+            model,
+            tools=tools,
+            tool_choice=choice,
+            reasoning="disabled",
+            exclude_special_tokens=exclude_special_tokens,
+        )
+        check_stag_with_instance(tag, call, True)
+        check_stag_with_instance(tag, f"{call}\n{call}", True)
+        check_stag_with_instance(tag, f"{call}\n</tool_call>", allowed)
+        check_stag_with_instance(tag, f"{call}\n</tool_call>\n{call}", allowed)
+        if choice == "auto":
+            check_stag_with_instance(tag, "text </tool_call> more", allowed)
+        if model == "qwen_3":
+            check_stag_with_instance(tag, f"{call} <tool_call> not a call", False)
+
+        # Literal marker text inside tool argument values remains unaffected.
+        quoted_call = _qwen_tool_call(model, "mentions <tool_call> and </tool_call>")
+        check_stag_with_instance(tag, quoted_call, True)
+
+
+@pytest.mark.parametrize("model", ["qwen_3", "qwen_3_5", "qwen_3_coder"])
+def test_token_markers_qwen_excludes_tool_call_tokens(model: str):
+    """With token_markers=True, Qwen rejects stray dedicated tool-call tokens in reasoning and free text."""
+    vocab = [bytes([i]) for i in range(256)]
+    vocab.extend([b"<think>", b"</think>", b"<tool_call>", b"</tool_call>", b"<eos>"])
+    compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab, stop_token_ids=[vocab.index(b"<eos>")]))
+    tok = {
+        t: vocab.index(t.encode()) for t in ("<think>", "</think>", "<tool_call>", "</tool_call>")
+    }
+
+    def enc_bytes(text: str) -> List[int]:
+        return list(text.encode("utf-8"))
+
+    body = (
+        '\n{"name": "get_weather", "arguments": {"city": "Leon"}}\n'
+        if model == "qwen_3"
+        else "\n<function=get_weather>\n<parameter=city>Leon</parameter>\n</function>\n"
+    )
+    atomic_call = [tok["<tool_call>"], *enc_bytes(body), tok["</tool_call>"]]
+
+    # Auto / required free text excludes dedicated </tool_call> token while allowing spelled text.
+    for choice in ("auto", "required"):
+        tag = get_model_structural_tag(
+            model,
+            tools=_TOKEN_MARKER_TOOLS,
+            tool_choice=choice,
+            reasoning="disabled",
+            token_markers=True,
+        )
+        assert isinstance(tag.format, TokenTriggeredTagsFormat)
+        assert set(tag.format.exclude_tokens) == {"<think>", "</think>", "</tool_call>"}
+        assert _completes(compiler, tag, atomic_call)
+        assert not _accepts_tokens(compiler, tag, [*atomic_call, tok["</tool_call>"]])
+        assert _completes(compiler, tag, [*atomic_call, *enc_bytes(" </tool_call>")])
+        if choice == "auto":
+            assert not _accepts_tokens(compiler, tag, [*enc_bytes("hi "), tok["</tool_call>"]])
+
+    # Reasoning excludes dedicated <tool_call> and </tool_call> tokens while allowing spelled text.
+    think_tag = get_model_structural_tag(
+        model,
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice="required",
+        reasoning="enabled",
+        token_markers=True,
+    )
+    assert isinstance(think_tag.format, SequenceFormat)
+    reasoning_seq = think_tag.format.elements[0]
+    assert isinstance(reasoning_seq, SequenceFormat)
+    reasoning_block = reasoning_seq.elements[0]
+    assert isinstance(reasoning_block, TagFormat)
+    assert isinstance(reasoning_block.content, AnyTokensFormat)
+    assert set(reasoning_block.content.exclude_tokens) == {
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    }
+    assert _completes(
+        compiler,
+        think_tag,
+        [
+            *enc_bytes("plan <tool_call> </tool_call>"),
+            tok["</think>"],
+            *enc_bytes("\n\n"),
+            *atomic_call,
+        ],
+    )
+    assert not _accepts_tokens(compiler, think_tag, [*enc_bytes("plan "), tok["<tool_call>"]])
+    assert not _accepts_tokens(compiler, think_tag, [*enc_bytes("plan "), tok["</tool_call>"]])
+
+    # tool_choice="none" keeps string-level AnyTextFormat excluding all four markers.
+    none_tag = get_model_structural_tag(
+        model,
+        tools=_TOKEN_MARKER_TOOLS,
+        tool_choice="none",
+        reasoning="disabled",
+        token_markers=True,
+    )
+    assert isinstance(none_tag.format, AnyTextFormat)
+    assert set(none_tag.format.excludes) == {"<think>", "</think>", "<tool_call>", "</tool_call>"}
+    assert _completes(compiler, none_tag, enc_bytes("plain answer"))
+    assert not _accepts_tokens(compiler, none_tag, atomic_call)
+    assert not _accepts_tokens(compiler, none_tag, [*enc_bytes("hi "), tok["</tool_call>"]])
 
 
 @pytest.mark.parametrize(
@@ -4905,7 +5071,7 @@ def test_token_markers_reasoning_block_closes_on_dedicated_think_token():
         "Qwen/Qwen3-Coder-30B-A3B-Instruct", use_fast=True, trust_remote_code=True
     )
     compiler = xgr.GrammarCompiler(xgr.TokenizerInfo.from_huggingface(tokenizer))
-    atomic, _ = _marker_encodings(
+    atomic, split = _marker_encodings(
         tokenizer, "\n<function=get_weather>\n<parameter=city>\nLeon\n</parameter>\n</function>\n"
     )
 
@@ -4922,12 +5088,22 @@ def test_token_markers_reasoning_block_closes_on_dedicated_think_token():
     )
 
     dedicated = [*enc("plan"), think_end, *enc("\n\n"), *atomic]
-    spelled = [*enc("plan"), *enc("</"), *enc("think"), *enc(">"), *enc("\n\n"), *atomic]
+    spelled = [*enc("plan"), *enc("</"), *enc("think"), *enc(">"), *enc("\n\n"), *split]
+    spelled_with_dedicated_call = [
+        *enc("plan"),
+        *enc("</"),
+        *enc("think"),
+        *enc(">"),
+        *enc("\n\n"),
+        *atomic,
+    ]
     assert tokenizer.decode(dedicated) == tokenizer.decode(spelled)
     assert _completes(compiler, structural_tag, dedicated)
     # The spelled form is reasoning text: accepted, but the block never closes.
     assert _accepts_tokens(compiler, structural_tag, spelled)
     assert not _completes(compiler, structural_tag, spelled)
+    # Dedicated tool-call tokens are excluded inside reasoning.
+    assert not _accepts_tokens(compiler, structural_tag, spelled_with_dedicated_call)
 
 
 @pytest.mark.hf_token_required
