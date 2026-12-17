@@ -13,6 +13,7 @@
 #include "grammar_functor.h"
 #include "grammar_parser.h"
 #include "grammar_printer.h"
+#include "json_literal_decoder.h"
 #include "json_schema_converter.h"
 #include "lark_converter.h"
 #include "regex_converter.h"
@@ -205,7 +206,7 @@ std::optional<std::string> Grammar::Impl::Validate() const {
     if (len < 0 || start + 2 + len > data_size) {
       return "The length of grammar expr " + std::to_string(expr_id) + " is out of range";
     }
-    if (type < 0 || type > static_cast<int64_t>(GrammarExprType::kSubstring)) {
+    if (type < 0 || type > static_cast<int64_t>(GrammarExprType::kJSONEscapeRange)) {
       return "Unknown type of grammar expr " + std::to_string(expr_id);
     }
   }
@@ -261,6 +262,14 @@ std::optional<std::string> Grammar::Impl::Validate() const {
         }
         break;
       }
+      case GrammarExprType::kJSONEscapeRange:
+        ok = size == 2 && expr[0] >= 0 && expr[0] <= expr[1] && expr[1] <= 0xffff;
+        break;
+      case GrammarExprType::kJSONStringLiteral:
+        for (int64_t i = 0; ok && i < size; ++i) {
+          ok = expr[i] >= 0 && expr[i] <= 0x10ffff && !(expr[i] >= 0xd800 && expr[i] <= 0xdfff);
+        }
+        break;
       case GrammarExprType::kRegex:
         ok = size >= 1;
         break;
@@ -313,6 +322,29 @@ std::optional<std::string> Grammar::Impl::Validate() const {
     }
     return true;
   };
+  // Deserialization bypasses ToCompact. Check the partition required by SplitJSONEdges
+  // and bound the scalar ranges before expanding them in the escape decoder.
+  if (!complete_fsm.IsNull()) {
+    for (int state = 0; state < complete_fsm.NumStates(); ++state) {
+      bool saw_scalar = false;
+      for (const auto& edge : complete_fsm.GetEdges(state)) {
+        if (edge.min >= kJSONUnitEdgeBase) {
+          if (edge.max < edge.min || edge.max > kJSONUnitEdgeBase + 0xffff)
+            return "Invalid JSON escape range";
+          saw_scalar = true;
+        } else if (edge.min >= kJSONScalarEdgeBase) {
+          if (edge.max < edge.min || edge.max > kJSONScalarEdgeBase + 0x10ffff ||
+              (edge.min <= kJSONScalarEdgeBase + 0xdfff && edge.max >= kJSONScalarEdgeBase + 0xd800
+              )) {
+            return "Invalid JSON scalar edge";
+          }
+          saw_scalar = true;
+        } else if (saw_scalar || (edge.IsCharRange() && edge.max > 255)) {
+          return "Invalid byte edge in complete_fsm";
+        }
+      }
+    }
+  }
   if (!complete_fsm.IsNull() && !fsm_rules_ok(complete_fsm)) {
     return "complete_fsm refers to a rule out of range";
   }

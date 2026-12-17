@@ -135,6 +135,8 @@ class Grammar::Impl {
         << "rule_id " << rule_id << " is out of bound";
     return rules_[rule_id];
   }
+  bool HasSuffixStopInfo() const { return !suffix_stop_infos_.empty(); }
+
   /*! \brief Get sparse suffix/stop metadata for a rule, or nullptr when none exists. */
   const SuffixStopInfo* GetSuffixStopInfo(int32_t rule_id) const {
     auto it = std::lower_bound(
@@ -203,6 +205,11 @@ class Grammar::Impl {
     // and is carried through the grammar passes as-is; when GrammarFSMBuilder runs, it is
     // compiled into an automaton via a chunk-level suffix automaton (see SuffixAutomata).
     kSubstring,
+    // data format: decoded Unicode scalar values. Matches the complete quoted JSON
+    // string, including every legal escape spelling.
+    kJSONStringLiteral,
+    // Inclusive UTF-16 unit bounds. Matches one JSON escape, including short spellings.
+    kJSONEscapeRange,
   };
 
   /*! \brief The object representing a grammar expr. */

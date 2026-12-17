@@ -506,6 +506,25 @@ def test_deserialize_compiled_grammar_rejects_corrupted_fsm(path, value):
         xgr.CompiledGrammar.deserialize_json(json.dumps(obj), tokenizer_info)
 
 
+@pytest.mark.parametrize("corruption", ["unsorted", "invalid_scalar"])
+def test_deserialize_rejects_malformed_json_edge_partition(corruption):
+    info = construct_tokenizer_info()
+    grammar = xgr.Grammar.from_ebnf('root ::= JSONStringLiteral("a")')
+    compiled = xgr.GrammarCompiler(info).compile_grammar(grammar)
+    obj = json.loads(compiled.serialize_json())
+    edges = obj["grammar"]["complete_fsm"]["edges"]
+    data = edges["data_"]
+    offsets = edges["indptr_"]
+    start = next(a for a, b in zip(offsets, offsets[1:]) if b - a == 2)
+    assert data[start][0] == ord("a") and data[start + 1][0] > 255
+    if corruption == "unsorted":
+        data[start], data[start + 1] = data[start + 1], data[start]
+    else:
+        data[start + 1][1] = 2**31 - 1
+    with pytest.raises(xgr.DeserializeFormatError):
+        xgr.CompiledGrammar.deserialize_json(json.dumps(obj), info)
+
+
 @pytest.mark.parametrize(
     "fields",
     [

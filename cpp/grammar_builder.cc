@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "support/encoding.h"
 #include "support/logging.h"
 
 namespace xgrammar {
@@ -86,6 +87,30 @@ int32_t GrammarBuilder::AddByteString(const std::string& str) {
   }
   return AddGrammarExpr(
       {GrammarExprType::kByteString, bytes.data(), static_cast<int32_t>(bytes.size())}
+  );
+}
+
+int32_t GrammarBuilder::AddJSONEscapeRange(int32_t lower, int32_t upper) {
+  XGRAMMAR_CHECK(0 <= lower && lower <= upper && upper <= 0xffff);
+  int32_t data[] = {lower, upper};
+  return AddGrammarExpr({GrammarExprType::kJSONEscapeRange, data, 2});
+}
+
+int32_t GrammarBuilder::AddJSONStringLiteral(const std::string& decoded) {
+  XGRAMMAR_CHECK(ValidUTF8PrefixLength(decoded) == decoded.size())
+      << "JSON string literal contains invalid UTF-8";
+  std::vector<int32_t> codepoints;
+  for (size_t i = 0; i < decoded.size();) {
+    auto [cp, length] = ParseNextUTF8(decoded.data() + i);
+    XGRAMMAR_CHECK(cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff))
+        << "JSON string literal contains a non-scalar codepoint";
+    codepoints.push_back(cp);
+    i += length;
+  }
+  return AddGrammarExpr(
+      {GrammarExprType::kJSONStringLiteral,
+       codepoints.data(),
+       static_cast<int32_t>(codepoints.size())}
   );
 }
 

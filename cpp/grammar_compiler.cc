@@ -25,6 +25,7 @@
 #include "fsm.h"
 #include "grammar_functor.h"
 #include "grammar_impl.h"
+#include "json_literal_decoder.h"
 #include "support/dynamic_bitset.h"
 #include "support/int_set.h"
 #include "support/logging.h"
@@ -440,6 +441,8 @@ int GetPossibleTokenIntervals(
 
 std::pair<bool, std::bitset<256>> GrammarMatcherForTokenMaskCache::GetSpeculativeCalculation() {
   using GrammarExprType = Grammar::Impl::GrammarExprType;
+  // A partial escape must finish before any loop at its resume state is legal.
+  if (initial_state_.sub_element_id != 0) return {false, {}};
   // If the initial rule is a tag dispatch, we will check if it can achieve its initial state.
   const auto& rule = grammar_->GetRule(init_rule_id_);
   if (rule.is_lazy) {
@@ -452,7 +455,8 @@ std::pair<bool, std::bitset<256>> GrammarMatcherForTokenMaskCache::GetSpeculativ
     std::bitset<256> speculative_mask;
     XGRAMMAR_DCHECK(grammar_->per_rule_fsms[init_rule_id_].has_value());
     const auto& fsm = grammar_->per_rule_fsms[init_rule_id_].value();
-    for (const auto& edge : fsm.GetFsm().GetFsm().GetEdges(initial_state_.element_id)) {
+    for (const auto& edge :
+         SplitJSONEdges(grammar_->complete_fsm.GetEdges(initial_state_.element_id)).ordinary) {
       if (edge.target != fsm.GetFsm().GetStart()) {
         continue;
       }
@@ -473,7 +477,8 @@ std::pair<bool, std::bitset<256>> GrammarMatcherForTokenMaskCache::GetSpeculativ
   const auto& fsm = grammar_->per_rule_fsms[init_rule_id_].value();
   XGRAMMAR_DCHECK(initial_state_.element_id < fsm.GetFsm().NumStates())
       << "Initial State's element id cannot exceed the whole FSM's number of states.";
-  for (const auto& edge : fsm.GetFsm().GetFsm().GetEdges(initial_state_.element_id)) {
+  for (const auto& edge :
+       SplitJSONEdges(grammar_->complete_fsm.GetEdges(initial_state_.element_id)).ordinary) {
     if (edge.IsCharRange()) {
       // Case A: The edge is towards itself.
       if (edge.target == initial_state_.element_id) {
@@ -729,9 +734,17 @@ void GrammarMatcherForTokenMaskCache::GetFirstCharacterMask(std::bitset<256>& fi
 ) {
   first_character_mask.reset();
   XGRAMMAR_DCHECK(grammar_->per_rule_fsms[init_rule_id_].has_value());
-  const auto& fsm = grammar_->per_rule_fsms[init_rule_id_].value();
-  const auto& edges = fsm.GetFsm().GetFsm().GetEdges(initial_state_.element_id);
-  for (const auto& edge : edges) {
+  if (initial_state_.sub_element_id != 0) {
+    for (int c = 0; c < 256; ++c) {
+      first_character_mask[c] = CanAdvanceJSONEscape(
+          grammar_->complete_fsm, initial_state_.element_id, initial_state_.sub_element_id, c
+      );
+    }
+    return;
+  }
+  auto edges = SplitJSONEdges(grammar_->complete_fsm.GetEdges(initial_state_.element_id));
+  if (edges.escapes.size() != 0) first_character_mask['\\'] = true;
+  for (const auto& edge : edges.ordinary) {
     if (edge.IsCharRange()) {
       for (int c = edge.min; c <= edge.max; ++c) {
         first_character_mask[c] = true;
@@ -746,10 +759,10 @@ const std::vector<int32_t>& GrammarMatcherForTokenMaskCache::GetTokenEdgeAccepte
 
   tmp_token_edge_accepted_.clear();
   tmp_token_edge_excluded_.clear();
+  if (initial_state_.sub_element_id != 0) return tmp_token_edge_accepted_;
 
   XGRAMMAR_DCHECK(grammar_->per_rule_fsms[init_rule_id_].has_value());
-  const auto& fsm = grammar_->per_rule_fsms[init_rule_id_].value();
-  const auto& edges = fsm.GetFsm().GetFsm().GetEdges(initial_state_.element_id);
+  auto edges = SplitJSONEdges(grammar_->complete_fsm.GetEdges(initial_state_.element_id)).ordinary;
 
   const auto& sorted_decoded_vocab = tokenizer_info_.GetSortedDecodedVocab();
   int32_t sorted_size = static_cast<int32_t>(sorted_decoded_vocab.size());
@@ -765,7 +778,7 @@ const std::vector<int32_t>& GrammarMatcherForTokenMaskCache::GetTokenEdgeAccepte
 
   for (const auto& edge : edges) {
     if (edge.IsToken()) {
-      auto info = fsm.GetFsm().GetFsm().GetTokenEdgeInfo(edge.GetAuxIndex());
+      auto info = grammar_->complete_fsm.GetTokenEdgeInfo(edge.GetAuxIndex());
       for (int32_t i = 0; i < info.Count(); ++i) {
         if (int32_t index = sorted_index(info.TokenIds()[i]); index >= 0) {
           tmp_token_edge_accepted_.push_back(index);
@@ -773,7 +786,7 @@ const std::vector<int32_t>& GrammarMatcherForTokenMaskCache::GetTokenEdgeAccepte
       }
     } else if (edge.IsExcludeToken()) {
       has_exclude_token = true;
-      auto info = fsm.GetFsm().GetFsm().GetExcludeTokenEdgeInfo(edge.GetAuxIndex());
+      auto info = grammar_->complete_fsm.GetExcludeTokenEdgeInfo(edge.GetAuxIndex());
       for (int32_t i = 0; i < info.Count(); ++i) {
         if (int32_t index = sorted_index(info.TokenIds()[i]); index >= 0) {
           tmp_token_edge_excluded_.push_back(index);
@@ -843,6 +856,9 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
     lookahead_hash = GrammarFSMHasher::HashSequence(grammar_, lookahead_id);
     const auto& original_to_new_id = grammar_->per_rule_fsm_new_state_ids[init_rule_id_];
     fsm_hash = grammar_->per_rule_fsm_hashes[init_rule_id_].value();
+    if (initial_state_.sub_element_id != 0) {
+      fsm_hash = HashCombine(fsm_hash.value(), 0x455343, initial_state_.sub_element_id);
+    }
     for (const auto& original_new_pair : original_to_new_id) {
       if (original_new_pair.first == initial_state_.element_id) {
         new_state_id = original_new_pair.second;
@@ -1031,6 +1047,7 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
 }
 
 const AdaptiveTokenMask& CompiledGrammar::Impl::GetAdaptiveTokenMask(const ParserState& state) {
+  if (state.sub_element_id != 0) return GetJSONEscapeTokenMask(state);
   if (!enable_dynamic_compilation) {
     auto iterator = adaptive_token_mask_cache.find(state);
     XGRAMMAR_CHECK(iterator != adaptive_token_mask_cache.end())
@@ -1043,6 +1060,27 @@ const AdaptiveTokenMask& CompiledGrammar::Impl::GetAdaptiveTokenMask(const Parse
     return iterator->second;
   }
   return GetAdaptiveTokenMaskOnCacheMiss(state, std::move(lock));
+}
+
+const AdaptiveTokenMask& CompiledGrammar::Impl::GetJSONEscapeTokenMask(const ParserState& state) {
+  std::lock_guard<std::mutex> lock(json_escape_mask_mutex);
+  auto found = json_escape_masks.find(state);
+  if (found != json_escape_masks.end()) return found->second;
+  std::optional<RuleLevelCache> cache;
+  if (rule_level_cache) cache = *rule_level_cache;
+  auto key = ParserState(
+      state.rule_id,
+      state.sequence_id,
+      state.element_id,
+      ParserState::kNoPrevInputPos,
+      -1,
+      state.sub_element_id
+  );
+  auto mask = GrammarMatcherForTokenMaskCache(
+                  grammar, key, tag_dispatch_rule_id_to_second_slicing_bitset, tokenizer_info, cache
+  )
+                  .GetAdaptiveTokenMask(state.rule_id == grammar->GetRootRuleId());
+  return json_escape_masks.emplace(key, std::move(mask)).first->second;
 }
 
 // LTO otherwise inlines the construction and wait paths into the lookup, making every warm
@@ -1246,7 +1284,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
   compiled_grammar_impl->grammar = GrammarOptimizer::Apply(grammar_unoptimized);
   compiled_grammar_impl->tokenizer_info = tokenizer_info_;
   compiled_grammar_impl->enable_dynamic_compilation = enable_dynamic_compilation_;
-  if (enable_dynamic_compilation_ && rule_level_cache_.has_value()) {
+  if (rule_level_cache_.has_value()) {
     compiled_grammar_impl->rule_level_cache =
         std::make_shared<RuleLevelCache>(rule_level_cache_.value());
   }

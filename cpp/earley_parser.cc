@@ -13,6 +13,7 @@
 
 #include "fsm.h"
 #include "grammar_impl.h"
+#include "json_literal_decoder.h"
 #include "support/encoding.h"
 #include "support/logging.h"
 #include "xgrammar/grammar.h"
@@ -260,6 +261,9 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
 std::pair</* scanable */ bool, /* completable */ bool> EarleyParser::Predict(
     const ParserState& state, bool debug_print
 ) {
+  // A mask compiler can start inside an escape. Its saved FSM position must
+  // neither expand other alternatives nor complete until the escape finishes.
+  if (state.rule_id != -1 && state.sub_element_id != 0) return {true, false};
   // Check if the rule has a corresponding FSM.
   if (state.rule_id != -1) {
     XGRAMMAR_DCHECK(grammar_->per_rule_fsms[state.rule_id].has_value());
@@ -1150,8 +1154,57 @@ void EarleyParser::AdvanceCharacterClassStar(
 
 void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
   XGRAMMAR_DCHECK(state.rule_id != -1 && grammar_->per_rule_fsms[state.rule_id].has_value());
-  const auto& current_fsm = grammar_->per_rule_fsms[state.rule_id].value();
-  for (const auto& edge : current_fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {
+  if (state.sub_element_id >= kJSONUnitPrefix) {
+    auto edges = SplitJSONEdges(grammar_->complete_fsm.GetEdges(state.element_id)).escapes;
+    AdvanceJSONUnit(
+        edges,
+        state.element_id,
+        state.sub_element_id,
+        ch,
+        [&](int target, int pending) {
+          auto next = state;
+          next.element_id = target;
+          next.sub_element_id = pending;
+          if (pending)
+            EnqueueWithoutProcessing(std::move(next));
+          else
+            Enqueue(std::move(next));
+        }
+    );
+    return;
+  }
+  if (state.sub_element_id != 0) {
+    int cp = state.sub_element_id >> 4;
+    int phase;
+    if (!AdvanceJSONEscape(cp, state.sub_element_id & 15, ch, &phase)) return;
+    auto next = state;
+    next.sub_element_id = phase == 0 ? 0 : (cp << 4) | phase;
+    if (phase == 0)
+      Enqueue(std::move(next));
+    else
+      EnqueueWithoutProcessing(std::move(next));
+    return;
+  }
+  auto edges = grammar_->complete_fsm.GetEdges(state.element_id);
+  if (ch == '\\') {
+    for (const auto& edge : SplitJSONEdges(edges).escapes) {
+      if (edge.min >= kJSONUnitEdgeBase) {
+        auto next = state;
+        next.sub_element_id = kJSONUnitPrefix;
+        EnqueueWithoutProcessing(std::move(next));
+        break;
+      }
+      for (int cp = edge.min - kJSONScalarEdgeBase; cp <= edge.max - kJSONScalarEdgeBase; ++cp) {
+        auto next = state;
+        next.element_id = edge.target;
+        next.sub_element_id = (cp << 4) | 1;
+        EnqueueWithoutProcessing(std::move(next));
+      }
+    }
+  }
+  // Ordinary bytes need no partition search. Stop at the first synthetic label.
+  for (const auto& edge : edges) {
+    if (edge.min >= kJSONScalarEdgeBase) break;
     if ((!edge.IsCharRange()) || ch < edge.min || ch > edge.max) {
       continue;
     }
@@ -1167,7 +1220,7 @@ void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
 }
 
 void EarleyParser::ScanAtomicToken(const ParserState& state, int32_t token_id) {
-  if (state.rule_id == -1) return;
+  if (state.rule_id == -1 || state.sub_element_id != 0) return;
   XGRAMMAR_DCHECK(grammar_->per_rule_fsms[state.rule_id].has_value());
   const auto& current_fsm = grammar_->per_rule_fsms[state.rule_id].value();
   for (const auto& edge : current_fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {

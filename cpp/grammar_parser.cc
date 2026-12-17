@@ -747,6 +747,8 @@ class EBNFParser {
   int32_t ParseTokenTagDispatch();
   int32_t ParseRegexMacro();
   int32_t ParseSubstringMacro();
+  int32_t ParseJSONEscapeRangeMacro();
+  int32_t ParseJSONStringLiteralMacro();
 
   // Helper functions
 
@@ -799,6 +801,9 @@ const std::unordered_map<std::string, std::function<int32_t(EBNFParser*)>>
         {"ExcludeToken", [](EBNFParser* parser) { return parser->ParseExcludeToken(); }},
         {"TokenTagDispatch", [](EBNFParser* parser) { return parser->ParseTokenTagDispatch(); }},
         {"Regex", [](EBNFParser* parser) { return parser->ParseRegexMacro(); }},
+        {"JSONEscapeRange", [](EBNFParser* parser) { return parser->ParseJSONEscapeRangeMacro(); }},
+        {"JSONStringLiteral",
+         [](EBNFParser* parser) { return parser->ParseJSONStringLiteralMacro(); }},
         {"Substring", [](EBNFParser* parser) { return parser->ParseSubstringMacro(); }},
 };
 
@@ -1329,6 +1334,32 @@ int32_t EBNFParser::ParseRegexMacro() {
     }
   }
   return builder_.AddRegex(pattern, json_string);
+}
+
+int32_t EBNFParser::ParseJSONEscapeRangeMacro() {
+  Consume();
+  auto start = current_token_;
+  auto args = ParseMacroArguments();
+  if (args.arguments.size() != 2 || !args.named_arguments.empty())
+    ReportParseError("JSONEscapeRange expects two UTF-16 unit bounds", start - current_token_);
+  auto lo = std::get_if<MacroIR::IntegerNode>(args.arguments[0].get());
+  auto hi = std::get_if<MacroIR::IntegerNode>(args.arguments[1].get());
+  if (!lo || !hi || lo->value < 0 || lo->value > hi->value || hi->value > 0xffff)
+    ReportParseError("Invalid JSON escape bounds", start - current_token_);
+  return builder_.AddJSONEscapeRange(lo->value, hi->value);
+}
+
+int32_t EBNFParser::ParseJSONStringLiteralMacro() {
+  Consume();
+  auto start = current_token_;
+  auto args = ParseMacroArguments();
+  auto delta = start - current_token_;
+  if (args.arguments.size() != 1 || !args.named_arguments.empty()) {
+    ReportParseError("JSONStringLiteral expects one string and no named arguments", delta);
+  }
+  auto value = std::get_if<MacroIR::StringNode>(args.arguments[0].get());
+  if (!value) ReportParseError("JSONStringLiteral argument must be a string", delta);
+  return builder_.AddJSONStringLiteral(value->value);
 }
 
 int32_t EBNFParser::ParseSubstringMacro() {

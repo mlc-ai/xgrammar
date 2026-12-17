@@ -108,6 +108,24 @@ std::string GrammarPrinter::PrintGrammarExpr(const GrammarExpr& grammar_expr) {
       return PrintTokenTagDispatch(grammar_expr);
     case GrammarExprType::kRegex:
       return PrintRegex(grammar_expr);
+    case GrammarExprType::kJSONEscapeRange:
+      return "JSONEscapeRange(" + std::to_string(grammar_expr[0]) + ", " +
+             std::to_string(grammar_expr[1]) + ")";
+    case GrammarExprType::kJSONStringLiteral: {
+      std::string quoted = "\"";
+      for (auto cp : grammar_expr) {
+        // EBNF \\x consumes any following hex digits. Use a fixed-width escape
+        // for non-printable Latin-1 so adjacent literal characters stay separate.
+        if (cp < 0x20 || (cp >= 0x7f && cp <= 0xff)) {
+          quoted += "\\u";
+          static constexpr char digits[] = "0123456789abcdef";
+          for (int shift = 12; shift >= 0; shift -= 4) quoted += digits[(cp >> shift) & 15];
+        } else {
+          quoted += EscapeString(cp);
+        }
+      }
+      return "JSONStringLiteral(" + quoted + "\")";
+    }
     case GrammarExprType::kSubstring:
       return PrintSubstring(grammar_expr);
     default:

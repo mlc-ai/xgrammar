@@ -155,6 +155,9 @@ class GrammarFunctor {
         return VisitTokenTagDispatch(grammar_expr);
       case GrammarExprType::kRegex:
         return VisitRegex(grammar_expr);
+      case GrammarExprType::kJSONEscapeRange:
+      case GrammarExprType::kJSONStringLiteral:
+        return VisitElement(grammar_expr);
       case GrammarExprType::kSubstring:
         return VisitSubstring(grammar_expr);
       default:
