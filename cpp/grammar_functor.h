@@ -429,6 +429,11 @@ class GrammarFSMBuilder {
 class CharLimitedRulesAnalyzer {
  public:
   static std::vector<bool> Apply(const Grammar& grammar);
+
+  /*! \brief For each rule, whether it is one of the roots, or is used in the body of one. */
+  static std::vector<bool> ReachableRules(
+      const Grammar& grammar, const std::vector<int32_t>& root_rule_ids
+  );
 };
 
 /*!

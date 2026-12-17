@@ -637,8 +637,20 @@ class GrammarMatcher::Impl : public EarleyParser {
       int32_t* bitmask_data_ptr, int index, bool skip_expired, bool debug_print
   );
 
+  /*! \brief Accept the tokens of a state of rule_id whose budget may run out within a token. */
   void FillBitmaskForCharBudgetBoundary(
+      int32_t rule_id, const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+  );
+
+  /*! \brief The general case: replay every token that is longer than the budget. */
+  void FillBitmaskForCharBudgetBoundaryByReplay(
       const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+  );
+
+  /*! \brief Replay the tokens (sorted vocabulary indices) from the latest states under their
+   * budgets, and accept those that match, either by their bytes or (optionally) by a token edge. */
+  void CheckTokensWithCharBudget(
+      const std::vector<int32_t>& tokens_to_check, bool check_token_edges
   );
 
   bool AdvanceWithCharacterBudget(uint8_t byte, bool debug_print = false);
@@ -1839,6 +1851,62 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
 }
 
 void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
+    int32_t rule_id, const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+) {
+  const auto* exit_tokens = compiled_grammar_->char_budget_boundary_info.GetExitTokens(rule_id);
+  if (exit_tokens == nullptr) {
+    FillBitmaskForCharBudgetBoundaryByReplay(adaptive_token_mask, remaining_chars);
+    return;
+  }
+
+  const auto& tokenizer_impl = *tokenizer_info_.ImplPtr();
+  const auto& token_char_counts = tokenizer_impl.GetTokenCharCounts();
+  const auto& vocab = tokenizer_info_.GetSortedDecodedVocab();
+  const auto& uncertain_indices = adaptive_token_mask.uncertain_indices;
+  const auto& rejected_indices = adaptive_token_mask.rejected_indices;
+
+  // Step 1. The tokens within the budget keep their mask entry. Decide them with bitsets.
+  if (adaptive_token_mask.store_type == StoreType::kAccepted) {
+    for (int32_t index : adaptive_token_mask.accepted_indices) {
+      if (token_char_counts[index] <= remaining_chars) {
+        tmp_accepted_bitset_.Set(vocab[index].first, true);
+      }
+    }
+  } else {
+    DynamicBitset within_budget = tokenizer_impl.GetTokensWithinChars(remaining_chars);
+    if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
+      within_budget &= adaptive_token_mask.accepted_bitset;
+    } else {
+      for (int32_t index : rejected_indices) within_budget.Reset(vocab[index].first);
+      for (int32_t index : uncertain_indices) within_budget.Reset(vocab[index].first);
+    }
+    tmp_accepted_bitset_ |= within_budget;
+  }
+
+  // Step 2. Replay the uncertain tokens within the budget, and the longer tokens that can leave the
+  // budgeted rule in time. All other longer tokens are rejected.
+  std::vector<int32_t> tokens_to_check;
+  for (int32_t index : uncertain_indices) {
+    if (token_char_counts[index] <= remaining_chars) tokens_to_check.push_back(index);
+  }
+  for (size_t i = 0; i < exit_tokens->indices.size(); ++i) {
+    const int32_t index = exit_tokens->indices[i];
+    if (token_char_counts[index] <= remaining_chars ||
+        exit_tokens->num_chars_before_exit[i] > remaining_chars) {
+      continue;
+    }
+    const bool rejected =
+        adaptive_token_mask.store_type == StoreType::kRejected &&
+        std::binary_search(rejected_indices.begin(), rejected_indices.end(), index);
+    if (!rejected) tokens_to_check.push_back(index);
+  }
+  std::sort(tokens_to_check.begin(), tokens_to_check.end());
+  // The analyzed rules have no token edges. A token edge after the budgeted rule belongs to another
+  // of the latest states, because the rule has already been completed wherever it can end.
+  CheckTokensWithCharBudget(tokens_to_check, /*check_token_edges=*/false);
+}
+
+void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundaryByReplay(
     const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
 ) {
   const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
@@ -1897,6 +1965,15 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   tokens_to_check.erase(
       std::unique(tokens_to_check.begin(), tokens_to_check.end()), tokens_to_check.end()
   );
+  CheckTokensWithCharBudget(tokens_to_check, grammar_->has_token_edges);
+}
+
+void GrammarMatcher::Impl::CheckTokensWithCharBudget(
+    const std::vector<int32_t>& tokens_to_check, bool check_token_edges
+) {
+  if (tokens_to_check.empty()) return;
+  const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
+  const auto& vocab = tokenizer_info_.GetSortedDecodedVocab();
 
   int32_t saved_temporary_input_start_row = temporary_input_start_row_;
   std::string saved_temporary_input_bytes = std::move(temporary_input_bytes_);
@@ -1948,7 +2025,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
     }
     if (accepted) {
       tmp_accepted_bitset_.Set(vocab[index].first, true);
-    } else {
+    } else if (check_token_edges) {
       byte_rejected_tokens.push_back(index);
     }
     previous_index = index;
@@ -2042,7 +2119,9 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
     if (state.char_budget_deadline >= 0) {
       int32_t remaining_chars = state.char_budget_deadline - GetCurrentCharIndex();
       if (remaining_chars <= tokenizer_info_.ImplPtr()->GetMaxTokenChars()) {
-        FillBitmaskForCharBudgetBoundary(adaptive_token_mask, std::max(remaining_chars, 0));
+        FillBitmaskForCharBudgetBoundary(
+            state.rule_id, adaptive_token_mask, std::max(remaining_chars, 0)
+        );
         continue;
       }
     }

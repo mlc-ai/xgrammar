@@ -592,6 +592,7 @@ std::optional<SerializationError> DeserializeJSONValue(
   // The repeat-interior fast path is derived from the grammar, so it is rebuilt here instead of
   // being part of the serialized form.
   PopulateRepeatInteriorBitsets(impl->grammar, tokenizer_info, &impl->adaptive_token_mask_cache);
+  impl->char_budget_boundary_info = CharBudgetBoundaryInfo::Build(impl->grammar, tokenizer_info);
   return std::nullopt;
 }
 
@@ -603,7 +604,8 @@ std::size_t MemorySize(const CompiledGrammar::Impl& impl) {
     lock.lock();
   }
   return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache) +
-         MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset);
+         MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset) +
+         MemorySize(impl.char_budget_boundary_info);
 }
 
 std::size_t CompiledGrammar::MemorySizeBytes() const { return MemorySize(*pimpl_); }

@@ -1,5 +1,6 @@
 """The max_chars and min_chars rule options."""
 
+import random
 from typing import List
 
 import pytest
@@ -84,6 +85,30 @@ def test_budget_ends_inside_a_split_character():
         assert _check_mask(matcher) == before
     assert matcher.accept_token(VOCAB.index("先".encode()[1:]))
     assert {VOCAB[i] for i in _check_mask(matcher)} == {b"<"}  # The budget is used up.
+
+
+@pytest.mark.parametrize(
+    "ebnf",
+    [
+        # The body can end after every character.
+        'root ::= (a "<")*\na[max_chars=3] ::= [^]*',
+        'root ::= (a ("<a" | "</s>" | ""))*\na[max_chars=5] ::= b\nb ::= [^<]*',
+        # The bodies that the mask cannot decide without replaying the tokens.
+        'root ::= a "<"\na[max_chars=5] ::= ("ab")*',
+        'root ::= a ("<" a)*\na[max_chars=4] ::= b "y" | b\nb[max_chars=2] ::= [a-z]*',
+    ],
+    ids=["free_text", "long_follow", "relaxed", "nested"],
+)
+def test_masks_near_a_budget(ebnf):
+    compiled = _compile_ebnf(ebnf)
+    rng = random.Random(0)
+    for _ in range(4):
+        matcher = xgr.GrammarMatcher(compiled)
+        for _ in range(12):
+            allowed = _check_mask(matcher) - {len(VOCAB) - 1}
+            if not allowed:
+                break
+            assert matcher.accept_token(rng.choice(sorted(allowed)))
 
 
 def test_min_chars_attribute():

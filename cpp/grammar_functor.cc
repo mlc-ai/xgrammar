@@ -4151,9 +4151,15 @@ std::vector<bool> CharLimitedRulesAnalyzer::Apply(const Grammar& grammar) {
     const auto& rule = grammar->GetRule(i);
     if (rule.max_chars >= 0 || rule.min_chars > 0) limiting_rules.push_back(i);
   }
+  return ReachableRules(grammar, limiting_rules);
+}
+
+std::vector<bool> CharLimitedRulesAnalyzer::ReachableRules(
+    const Grammar& grammar, const std::vector<int32_t>& root_rule_ids
+) {
   std::vector<bool> result(grammar->NumRules(), false);
   for (int32_t rule_id :
-       UsedRulesAnalyzer().Apply(grammar, limiting_rules, /*visit_lookahead=*/false)) {
+       UsedRulesAnalyzer().Apply(grammar, root_rule_ids, /*visit_lookahead=*/false)) {
     result[rule_id] = true;
   }
   return result;

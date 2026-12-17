@@ -370,6 +370,23 @@ void TokenizerInfo::Impl::BuildTokenCharData() {
     max_chars = std::max(max_chars, count);
   }
   max_token_chars_ = max_chars;
+
+  // Tokens of every occurring codepoint count, then their running union.
+  char_count_to_bitset_.assign(max_chars + 1, -1);
+  for (int32_t count : token_char_counts_) char_count_to_bitset_[count] = 0;
+  int32_t num_bitsets = 1;
+  char_count_to_bitset_[0] = 0;
+  for (int32_t count = 1; count <= max_chars; ++count) {
+    num_bitsets += char_count_to_bitset_[count] == 0;
+    char_count_to_bitset_[count] = num_bitsets - 1;
+  }
+  tokens_within_chars_.assign(num_bitsets, DynamicBitset(vocab_size_));
+  for (size_t index = 0; index < token_char_counts_.size(); ++index) {
+    tokens_within_chars_[char_count_to_bitset_[token_char_counts_[index]]].Set(
+        sorted_decoded_vocab_[index].first, true
+    );
+  }
+  for (int32_t i = 1; i < num_bitsets; ++i) tokens_within_chars_[i] |= tokens_within_chars_[i - 1];
 }
 
 const std::vector<int32_t>& TokenizerInfo::Impl::GetTokenCharCounts() const {
