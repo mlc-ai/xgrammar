@@ -4254,8 +4254,18 @@ int32_t XMLToolCallingConverter::GenerateString(
       return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
     }
     const bool bounded = spec.min_length != 0 || spec.max_length != -1;
-    if (json_format_ == JSONFormat::kGlmXML && bounded && !spec.format.has_value()) {
-      return GenerateGLMBoundedString(spec, rule_name);
+    // These formats put no whitespace around a raw string, so all of it counts.
+    const bool is_exact_value = json_format_ == JSONFormat::kGlmXML ||
+                                json_format_ == JSONFormat::kDeepSeekXML ||
+                                json_format_ == JSONFormat::kDeepSeekV41XML;
+    if (is_exact_value && bounded && !spec.format.has_value()) {
+      // The unbounded string excludes the closing tag, so a finished value leaves no parser state
+      // behind. Count its characters instead of unrolling the bounds into the grammar.
+      const int32_t bounded_rule =
+          builder_.AddRuleWithHint(rule_name + "_bounded_xml", RuleRef(kXMLString));
+      builder_.UpdateMaxChars(bounded_rule, spec.max_length);
+      builder_.UpdateMinChars(bounded_rule, spec.min_length);
+      return RuleRef(bounded_rule);
     }
     // Without exclusions, a length bound or an unrecognized format keeps the plain repetition.
     if (excludes_.empty() && (bounded || spec.format.has_value())) {
