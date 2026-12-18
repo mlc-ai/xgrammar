@@ -3252,6 +3252,31 @@ def test_true_schema():
     assert not _is_grammar_accept_string(ebnf_grammar, "anything")
 
 
+@pytest.mark.parametrize(
+    "style, parameter",
+    [
+        ("qwen_xml", "<parameter={name}>true</parameter>"),
+        ("glm_xml", "<arg_key>{name}</arg_key><arg_value>true</arg_value>"),
+        ("minimax_xml", '<parameter name="{name}">true</parameter>'),
+        (
+            "deepseek_xml",
+            '<｜DSML｜parameter name="{name}" string="false">true</｜DSML｜parameter>',
+        ),
+        (
+            "deepseek_v4_1_xml",
+            '<｜DSML｜ parameter name="{name}" string="false">true</｜DSML｜ parameter>',
+        ),
+    ],
+)
+@pytest.mark.parametrize("excludes", [[], ["unrelated"]])
+def test_xml_true_schema_accepts_dynamic_parameter_names(style, parameter, excludes):
+    grammar = Grammar.from_structural_tag(
+        StructuralTag(format=JSONSchemaFormat(json_schema=True, style=style, excludes=excludes))
+    )
+    for name in ("auto_renew", "auto-renew", "größe", "2fa_code"):
+        assert _is_grammar_accept_string(grammar, parameter.format(name=name)), name
+
+
 # ---------- MiniMax M3 fixed-name recursive XML ----------
 
 M3_NS = "]<]minimax[>["

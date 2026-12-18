@@ -197,6 +197,7 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   int EncodingContext() const { return std::min(nested_object_level_, 2); }
   // Track if we're at the root object level
   int nested_object_level_ = 0;
+  bool unconstrained_root_ = false;
   const XMLWrapper xml_wrapper_;
 };
 
