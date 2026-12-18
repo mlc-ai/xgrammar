@@ -15,6 +15,11 @@ else()
 endif()
 
 option(XGRAMMAR_BUILD_PYTHON_BINDINGS "Build Python bindings" ON)
+set(_XGRAMMAR_BUILD_DLM_DEFAULT OFF)
+if(DEFINED ENV{XGRAMMAR_BUILD_DLM})
+  set(_XGRAMMAR_BUILD_DLM_DEFAULT "$ENV{XGRAMMAR_BUILD_DLM}")
+endif()
+option(XGRAMMAR_BUILD_DLM "Build DLM native extensions (opt-in)" ${_XGRAMMAR_BUILD_DLM_DEFAULT})
 option(XGRAMMAR_BUILD_CXX_TESTS "Build C++ tests" OFF)
 option(XGRAMMAR_ENABLE_CPPTRACE
        "Enable C++ trace (Now only support Linux, and RelWithDebugInfo or Debug build)" OFF
@@ -41,6 +46,7 @@ endif()
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "Build Python bindings: ${XGRAMMAR_BUILD_PYTHON_BINDINGS}")
+message(STATUS "Build DLM native extensions: ${XGRAMMAR_BUILD_DLM}")
 message(STATUS "Build C++ tests: ${XGRAMMAR_BUILD_CXX_TESTS}")
 message(STATUS "CUDA architectures: ${XGRAMMAR_CUDA_ARCHITECTURES}")
 message(STATUS "Enable C++ trace: ${XGRAMMAR_ENABLE_CPPTRACE}")
@@ -113,6 +119,9 @@ endif()
 
 if(XGRAMMAR_BUILD_PYTHON_BINDINGS)
   add_subdirectory(${PROJECT_SOURCE_DIR}/cpp)
+  if(XGRAMMAR_BUILD_DLM)
+    add_subdirectory(python/xgrammar/dlm)
+  endif()
 endif()
 
 if(XGRAMMAR_BUILD_CXX_TESTS)
