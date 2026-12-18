@@ -93,7 +93,8 @@ class LogitsProcessor(transformers.LogitsProcessor):
             for i in range(self.batch_size):
                 if not self.matchers[i].is_terminated():
                     sampled_token = input_ids[i][-1].item()
-                    assert self.matchers[i].accept_token(sampled_token)
+                    accepted = self.matchers[i].accept_token(sampled_token)
+                    assert accepted
 
         for i in range(self.batch_size):
             if not self.matchers[i].is_terminated():
