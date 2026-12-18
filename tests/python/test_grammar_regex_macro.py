@@ -112,12 +112,12 @@ def test_regex_macro_accept_string(ebnf_str: str, input_str: str, accepted: bool
 
 
 ebnf_str__input_str__accepted__test_regex_macro_json_string = [
-    # json_string=true excludes '"', '\' and the control characters from every character
-    # match, so the regex cannot produce an unescaped quote inside a JSON string literal.
+    # JSON mode matches decoded characters through valid JSON spellings.
+    # Raw quotes and controls are rejected; a backslash-b is a valid escape.
     (r'root ::= Regex("\\S+", json_string=true)', "abc", True),
     (r'root ::= Regex("\\S+", json_string=true)', "a.b!c", True),
     (r'root ::= Regex("\\S+", json_string=true)', 'a"b', False),
-    (r'root ::= Regex("\\S+", json_string=true)', "a\\b", False),
+    (r'root ::= Regex("\\S+", json_string=true)', "a\\b", True),
     (r'root ::= Regex("\\S+", json_string=true)', "a b", False),
     (r'root ::= Regex(".+", json_string=true)', "ab", True),
     (r'root ::= Regex(".+", json_string=true)', "a\tb", False),
@@ -299,7 +299,8 @@ def test_regex_macro_case_insensitive_json_string():
     grammar = xgr.Grammar.from_ebnf(r'root ::= Regex("(?i).+", json_string=true)')
     assert _is_grammar_accept_string(grammar, "AbC")
     assert not _is_grammar_accept_string(grammar, 'a"b')
-    assert not _is_grammar_accept_string(grammar, "a\\b")
+    assert _is_grammar_accept_string(grammar, "a\\b")
+    assert not _is_grammar_accept_string(grammar, "a\\q")
 
     grammar = xgr.Grammar.from_ebnf(r'root ::= Regex("(?i)a[b-d]+", json_string=true)')
     assert _is_grammar_accept_string(grammar, "ABC")
@@ -442,7 +443,9 @@ def test_json_schema_pattern_uses_regex_macro():
     # An unescaped quote or backslash inside the string would be invalid JSON.
     assert not _is_grammar_accept_string(grammar, '"""')
     assert not _is_grammar_accept_string(grammar, '"a"b"')
-    assert not _is_grammar_accept_string(grammar, '"a\\b"')
+    assert json.loads('"a\\b"') == "a\b"
+    assert _is_grammar_accept_string(grammar, '"a\\b"')
+    assert not _is_grammar_accept_string(grammar, '"a\\q"')
     assert not _is_grammar_accept_string(grammar, '"a b"')
     assert not _is_grammar_accept_string(grammar, '""')
 
@@ -457,19 +460,21 @@ def test_json_schema_pattern_repetition():
     assert not _is_grammar_accept_string(grammar, '"a"')
 
 
-def test_json_schema_pattern_fallback_to_cfg():
-    # A pattern that requires a literal quote cannot be matched inside a JSON string body,
-    # so the conversion falls back to the CFG expansion of the regex.
+def test_json_schema_patterns_preserve_json_spellings():
+    # A decoded quote is represented by a valid escape, never by a raw quote.
     schema = json.dumps({"type": "string", "pattern": '^a"b$'})
     grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
-    assert "Regex(" not in str(grammar)
+    assert "Regex(" in str(grammar)
+    assert _is_grammar_accept_string(grammar, json.dumps('a"b'))
+    assert _is_grammar_accept_string(grammar, r'"a\u0022b"')
+    assert not _is_grammar_accept_string(grammar, '"a"b"')
 
-    # A pattern with non-printable-ASCII characters also falls back to the CFG expansion.
     schema = json.dumps({"type": "string", "pattern": "^[一-龥]+$"})
     grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
-    assert "Regex(" not in str(grammar)
-    assert _is_grammar_accept_string(grammar, '"你好"')
-    assert not _is_grammar_accept_string(grammar, '"ab"')
+    assert "Regex(" in str(grammar)
+    for ensure_ascii in (False, True):
+        assert _is_grammar_accept_string(grammar, json.dumps("你好", ensure_ascii=ensure_ascii))
+    assert not _is_grammar_accept_string(grammar, json.dumps("hello"))
 
 
 def test_json_schema_pattern_properties():

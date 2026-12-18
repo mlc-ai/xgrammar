@@ -1844,12 +1844,9 @@ void GrammarFSMBuilderImpl::BuildRegex(
     const std::string& regex, bool json_string, int start_state, std::vector<int32_t>* end_states
 ) {
   const std::string rule_hint = rule_name_ != nullptr ? *rule_name_ : "";
-  auto build_result =
-      json_string
-          ? RegexFSMBuilder::BuildWithForbiddenChars(
-                regex, GrammarFSMBuilder::JSONStringForbiddenChars(), grammar_builder_, rule_hint
-            )
-          : RegexFSMBuilder::Build(regex, grammar_builder_, rule_hint);
+  auto build_result = json_string
+                          ? RegexFSMBuilder::BuildJSONString(regex, grammar_builder_, rule_hint)
+                          : RegexFSMBuilder::Build(regex, grammar_builder_, rule_hint);
   if (build_result.IsErr()) {
     auto error = std::move(build_result).UnwrapErr();
     if (rule_name_ != nullptr) {
@@ -1978,10 +1975,8 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TagDispatch(
 }
 
 Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(const std::string& regex, bool json_string) {
-  auto build_result = json_string ? RegexFSMBuilder::BuildWithForbiddenChars(
-                                        regex, GrammarFSMBuilder::JSONStringForbiddenChars()
-                                    )
-                                  : RegexFSMBuilder::Build(regex);
+  auto build_result =
+      json_string ? RegexFSMBuilder::BuildJSONString(regex) : RegexFSMBuilder::Build(regex);
   if (build_result.IsErr()) {
     return build_result;
   }

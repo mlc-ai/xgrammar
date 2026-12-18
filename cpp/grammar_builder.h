@@ -88,8 +88,7 @@ class GrammarBuilder {
    * automaton by GrammarFSMBuilder.
    * \param regex_str The regex pattern string.
    * \param json_string Whether the regex matches the body of a JSON string literal. If true,
-   * the characters that must be escaped in a JSON string (the control characters, '"' and
-   * '\\') are excluded from every character match of the compiled automaton.
+   * decoded characters match their valid literal UTF-8 and JSON escape spellings.
    */
   int32_t AddRegex(const std::string& regex_str, bool json_string = false);
 
