@@ -3759,6 +3759,40 @@ int32_t JSONSchemaConverter::GenerateConst(const ConstSpec& spec, const std::str
   if (!IsAllowedJSONLiteral(spec.json_value)) {
     return Unsatisfiable();
   }
+  // Preserve fixed-format literals and scalar spellings. Only structured values
+  // in flexible-whitespace mode need to be expanded into formatting-aware rules.
+  if (!any_whitespace_ || spec.json_value.empty() ||
+      (spec.json_value.front() != '{' && spec.json_value.front() != '[')) {
+    return ByteString(spec.json_value);
+  }
+  picojson::value value;
+  XGRAMMAR_CHECK(ParseJSON(value, spec.json_value).empty());
+  if (value.is<picojson::object>()) {
+    ObjectSpec object;
+    object.allow_unevaluated_properties = false;
+    const auto& properties = value.get<picojson::object>();
+    for (const auto& key : properties.ordered_keys()) {
+      object.properties.push_back({key, SchemaSpec::Make(ConstSpec{properties.at(key).serialize()})}
+      );
+      object.required.insert(key);
+    }
+    // The unordered object rule allows repeated keys, which is not exact for const.
+    // Retain the literal's key order while using the configured JSON formatting.
+    bool saved_any_order = any_order_;
+    any_order_ = false;
+    int32_t result = JSONSchemaConverter::GenerateObject(object, rule_name);
+    any_order_ = saved_any_order;
+    return result;
+  }
+  if (value.is<picojson::array>()) {
+    ArraySpec array;
+    array.allow_additional_items = false;
+    for (const auto& item : value.get<picojson::array>()) {
+      array.prefix_items.push_back(SchemaSpec::Make(ConstSpec{item.serialize()}));
+    }
+    array.min_items = array.max_items = array.prefix_items.size();
+    return JSONSchemaConverter::GenerateArray(array, rule_name);
+  }
   return ByteString(spec.json_value);
 }
 
@@ -3769,7 +3803,7 @@ int32_t JSONSchemaConverter::GenerateEnum(const EnumSpec& spec, const std::strin
   values.reserve(spec.json_values.size());
   for (const auto& value : spec.json_values) {
     if (IsAllowedJSONLiteral(value)) {
-      values.push_back(ByteString(value));
+      values.push_back(JSONSchemaConverter::GenerateConst(ConstSpec{value}, rule_name));
     }
   }
   if (values.empty()) {
