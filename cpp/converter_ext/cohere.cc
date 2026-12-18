@@ -374,17 +374,38 @@ int32_t CohereXMLToolCallingConverter::GenerateString(
       spec.max_length == -1) {
     return RuleRef(kXMLString);
   }
+  const bool bounded = spec.min_length != 0 || spec.max_length != -1;
   if (spec.format.has_value()) {
     const std::string& format = *spec.format;
     auto regex_pattern = JSONFormatToRegexPattern(format, /*raw_string=*/true);
     if (regex_pattern.has_value()) {
+      if (bounded) {
+        return GenerateBoundedRegex(
+            regex_pattern.value(),
+            spec.min_length,
+            spec.max_length,
+            /*json_string=*/false,
+            /*is_format=*/true,
+            rule_name
+        );
+      }
       return RegexExpression(regex_pattern.value(), false, true);
     }
   }
   if (spec.pattern.has_value()) {
+    if (bounded) {
+      return GenerateBoundedRegex(
+          *spec.pattern,
+          spec.min_length,
+          spec.max_length,
+          /*json_string=*/false,
+          /*is_format=*/false,
+          rule_name
+      );
+    }
     return RegexExpression(*spec.pattern, false, /*force_cfg_expansion=*/true);
   }
-  if (spec.min_length != 0 || spec.max_length != -1) {
+  if (bounded) {
     return Repeat(
         rule_name + "_characters",
         builder_.AddCharacterClass({{0, 0x10ffff}}),

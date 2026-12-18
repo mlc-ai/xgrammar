@@ -449,6 +449,21 @@ class JSONSchemaConverter {
       const std::string& regex, bool json_string = false, bool force_cfg_expansion = false
   );
   /*!
+   * \brief Emit a regex or built-in format string constrained by [min_length, max_length] in
+   * decoded Unicode code points. When json_string is true, returns a complete quoted JSON string
+   * expression (or Unsatisfiable without quotes when the intersection is empty); otherwise returns
+   * the unquoted raw body expression. Falls back to the unconstrained pattern/format with a
+   * warning when the regex cannot be lowered within the automaton budget.
+   */
+  int32_t GenerateBoundedRegex(
+      const std::string& regex,
+      int min_length,
+      int max_length,
+      bool json_string,
+      bool is_format,
+      const std::string& rule_name
+  );
+  /*!
    * \brief Rules matching the regex (one of the converter's own ASCII string bodies) minus
    * every string containing one of excludes_, and minus excluded_keys as whole strings. With
    * close_json_string the closing quote is appended after the filtering, so it is never part of

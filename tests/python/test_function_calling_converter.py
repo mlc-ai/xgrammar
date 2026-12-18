@@ -4403,5 +4403,50 @@ def test_gemma_structural_tag_excludes():
     assert not _is_grammar_accept_string(grammar, '{s:<|"|>a<|"|>b<|"|>}')
 
 
+def test_xml_and_cohere_pattern_format_with_length_bounds(capfd):
+    schema = {
+        "type": "object",
+        "properties": {
+            "k": {"type": "string", "pattern": "^[a-z]+$", "minLength": 2, "maxLength": 3}
+        },
+        "required": ["k"],
+    }
+    qwen_ebnf = _json_schema_to_ebnf(schema, json_format="qwen_xml")
+    cohere_ebnf = _json_schema_to_ebnf(schema, json_format="cohere_xml")
+    captured = capfd.readouterr()
+    assert "minLength/maxLength" not in (captured.err + captured.out)
+
+    assert _is_grammar_accept_string(qwen_ebnf, "<parameter=k>ab</parameter>")
+    assert _is_grammar_accept_string(qwen_ebnf, "<parameter=k>abc</parameter>")
+    assert not _is_grammar_accept_string(qwen_ebnf, "<parameter=k>a</parameter>")
+    assert not _is_grammar_accept_string(qwen_ebnf, "<parameter=k>abcd</parameter>")
+
+    assert _is_grammar_accept_string(cohere_ebnf, '<cofl:value name="k" type="raw">ab</cofl:value>')
+    assert not _is_grammar_accept_string(
+        cohere_ebnf, '<cofl:value name="k" type="raw">abcd</cofl:value>'
+    )
+
+    prop_names_schema = {
+        "type": "object",
+        "propertyNames": {"pattern": "^a+$", "maxLength": 2},
+        "additionalProperties": {"type": "string"},
+    }
+    qwen_pn = _json_schema_to_ebnf(prop_names_schema, json_format="qwen_xml")
+    assert _is_grammar_accept_string(qwen_pn, "<parameter=aa>ok</parameter>")
+    assert not _is_grammar_accept_string(qwen_pn, "<parameter=aaa>ok</parameter>")
+
+
+def test_gemma_pattern_with_length_warns_because_delimiter_excluded(capfd):
+    schema = {
+        "type": "object",
+        "properties": {"s": {"type": "string", "pattern": "^[a-z]+$", "maxLength": 3}},
+        "required": ["s"],
+    }
+    ebnf = _json_schema_to_ebnf(schema, json_format="gemma")
+    warning = capfd.readouterr().err
+    assert "Ignoring the length constraints" in warning and "JSONSchemaFormat.excludes" in warning
+    assert _is_grammar_accept_string(ebnf, '{s:<|"|>abcd<|"|>}')
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
