@@ -96,17 +96,25 @@ class LogitsProcessor(transformers.LogitsProcessor):
                     accepted = self.matchers[i].accept_token(sampled_token)
                     assert accepted
 
-        for i in range(self.batch_size):
-            if not self.matchers[i].is_terminated():
-                self.matchers[i].fill_next_token_bitmask(self.token_bitmask, i)
+        active_indices = []
+        for i, matcher in enumerate(self.matchers):
+            if not matcher.is_terminated():
+                matcher.fill_next_token_bitmask(self.token_bitmask, i)
+                active_indices.append(i)
+
+        if not active_indices:
+            return scores
 
         # We only support masking logits on CUDA or CPU
-        device_type = scores.device.type
-        if device_type != "cuda":
+        original_device = scores.device
+        if original_device.type not in ("cpu", "cuda"):
             scores = scores.to("cpu")
-        xgr.apply_token_bitmask_inplace(scores, self.token_bitmask.to(scores.device))
-        if device_type != "cuda":
-            scores = scores.to(device_type)
+        indices = active_indices if len(active_indices) < self.batch_size else None
+        xgr.apply_token_bitmask_inplace(
+            scores, self.token_bitmask.to(scores.device), indices=indices
+        )
+        if scores.device != original_device:
+            scores = scores.to(original_device)
 
         # NOTE: Cannot reset here because __call__ is not invoked when stop token
         # is sampled. This is why each `generate()` call needs to instantiate an
