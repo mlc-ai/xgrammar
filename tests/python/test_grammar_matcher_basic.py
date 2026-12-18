@@ -987,6 +987,18 @@ def test_batch_rollback_empty():
     xgr.BatchGrammarMatcher.batch_rollback([], [])
 
 
+def test_rollback_negative_num_tokens():
+    """rollback and batch_rollback raise on a negative number of tokens."""
+    vocab = ["<s>", "a"]
+    tokenizer_info = xgr.TokenizerInfo(vocab)
+    grammar = xgr.Grammar.from_ebnf('root ::= "a"')
+    matcher = _get_matcher_from_grammar_and_tokenizer_info(grammar, tokenizer_info)
+    with pytest.raises(RuntimeError, match="non-negative"):
+        matcher.rollback(-1)
+    with pytest.raises(RuntimeError, match="non-negative"):
+        xgr.BatchGrammarMatcher.batch_rollback([matcher], [-1])
+
+
 def test_batch_fill_next_token_bitmask():
     grammars = ['root ::= "a"', "root ::= [0-9]+", 'root ::= "ab"', "root ::= [a-z0-9]+"]
     vocab = [
