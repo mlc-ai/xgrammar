@@ -4150,6 +4150,8 @@ def test_any_order_tracks_up_to_eight_required_keys():
 
 
 def test_any_order_counts_a_required_key_that_is_not_declared():
+    # Since #1162 an undeclared required key is a real required member in any-order mode
+    # too (validated by additionalProperties), so the old count-only relaxation is gone.
     schema = {
         "type": "object",
         "properties": {"a": {"type": "integer"}},
@@ -4158,7 +4160,8 @@ def test_any_order_counts_a_required_key_that_is_not_declared():
     }
     _accept_any_order(schema, '{"z": 1, "a": 2}', True)
     _accept_any_order(schema, '{"a": 2}', False)
-    _accept_any_order(schema, '{"q": 1, "a": 2}', True)  # two entries: z is not tracked
+    _accept_any_order(schema, '{"q": 1, "z": 3, "a": 2}', True)
+    _accept_any_order(schema, '{"q": 1, "a": 2}', False)  # z missing: not just a count
 
 
 @pytest.mark.parametrize("cache_enabled", [True, False])
@@ -4269,6 +4272,48 @@ def test_deeply_nested_json_rejected():
         xgr.Grammar.from_json_schema(schema(40))
         with pytest.raises(RuntimeError, match="Maximum recursion depth exceeded"):
             xgr.Grammar.from_json_schema(schema(60))
+
+
+@pytest.mark.parametrize(
+    "instance, expect",
+    [
+        ('{"a": "x", "b": 1}', True),
+        ('{"b": 1, "a": "x"}', True),
+        ('{"a": "x"}', False),
+        ("{}", False),
+    ],
+)
+def test_required_key_outside_properties_any_order(instance: str, expect: bool):
+    # Issue #1162: undeclared required keys must be required in any-order mode too,
+    # validated by the additionalProperties schema (companion to #1128's fixed-order fix).
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["b"],
+        "additionalProperties": True,
+    }
+    _accept_any_order(schema, instance, expect, any_whitespace=False, any_order=True)
+
+
+@pytest.mark.parametrize(
+    "instance, expect",
+    [('{"a": "x", "b": 1}', True), ('{"b": 1}', True), ('{"a": "x"}', False), ("{}", False)],
+)
+def test_required_key_outside_properties_any_order_non_strict(instance: str, expect: bool):
+    # Issue #1162, strict_mode=False with the default (open) additionalProperties.
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["b"]}
+    info = xgr.TokenizerInfo(
+        ['{"', "}", ":", ",", "a", "b", '"a"', '"b"', "1", '"x"', " "], vocab_size=11
+    )
+    compiler = xgr.GrammarCompiler(info, cache_enabled=False)
+    grammar = compiler.compile_json_schema(json.dumps(schema), strict_mode=False, any_order=True)
+    matcher = xgr.GrammarMatcher(grammar)
+    ok = True
+    try:
+        matcher.accept_string(instance)
+    except Exception:
+        ok = False
+    assert ok and matcher.is_completed() == expect
 
 
 if __name__ == "__main__":
