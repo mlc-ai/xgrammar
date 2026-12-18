@@ -76,7 +76,7 @@ git clone --recursive https://github.com/mlc-ai/xgrammar.git && cd xgrammar
 # Copy cmake config. You can update the config if needed.
 cp cmake/config.cmake .
 mkdir build && cd build
-cmake -G Ninja ..
+cmake -G Ninja -DXGRAMMAR_BUILD_PYTHON_BINDINGS=OFF ..
 ninja
 ```
 
