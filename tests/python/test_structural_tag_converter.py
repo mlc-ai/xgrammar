@@ -5104,5 +5104,48 @@ def test_tags_with_separator_unicode_prefix_roundtrip(cache_enabled, prefix, nam
         assert not invalid.accept_string(prefix + "wrongx!")
 
 
+@pytest.mark.parametrize(
+    "style, template",
+    [
+        ("json", '{{"labels":{value}}}'),
+        ("qwen_xml", "<parameter=labels>{value}</parameter>"),
+        ("minimax_xml", '<parameter name="labels">{value}</parameter>'),
+        ("glm_xml", "<arg_key>labels</arg_key><arg_value>{value}</arg_value>"),
+        (
+            "deepseek_xml",
+            '<｜DSML｜parameter name="labels" string="false">{value}</｜DSML｜parameter>',
+        ),
+        (
+            "deepseek_v4_1_xml",
+            '<｜DSML｜ parameter name="labels" string="false">{value}</｜DSML｜ parameter>',
+        ),
+        (
+            "kimi_k3_xml",
+            '<|open|>argument key="labels" type="array"<|sep|>{value}<|close|>argument<|sep|>',
+        ),
+        ("muse_xml", '<atem:parameter name="labels">{value}</atem:parameter>'),
+    ],
+)
+@pytest.mark.parametrize(
+    "items", [None, {}, {"type": "integer"}, False], ids=["bare", "any", "integer", "empty"]
+)
+def test_json_schema_style_array_argument(style: str, template: str, items):
+    array_schema = {"type": "array"}
+    if items is not None:
+        array_schema["items"] = items
+    schema = {"type": "object", "properties": {"labels": array_schema}, "required": ["labels"]}
+    grammar = xgr.Grammar.from_structural_tag(
+        StructuralTag(format=JSONSchemaFormat(json_schema=schema, style=style))
+    )
+    for value, expected in [
+        ("[]", True),
+        ("[1,2]", items is not False),
+        ('["a",1,true,null,{"key":[2]}]', items is None or items == {}),
+    ]:
+        assert _is_grammar_accept_string(grammar, template.format(value=value)) is expected
+    for value in ['"a"', "{}", "[1,]"]:
+        assert not _is_grammar_accept_string(grammar, template.format(value=value))
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
