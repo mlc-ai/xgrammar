@@ -889,6 +889,28 @@ def test_reference():
     check_schema_with_instance(schema, instance, any_whitespace=False)
 
 
+def test_ref_does_not_narrow_inline_schema_with_same_cache_key():
+    # issue #1160: a $ref to {"type": "array"} must not overwrite the basic-array
+    # cache entry, which would narrow every later inline {"type": "array"} property.
+    schema = {
+        "type": "object",
+        "properties": {
+            "fromRef": {"$ref": "#/$defs/list"},
+            "inline": {"type": "array"},
+        },
+        "required": ["fromRef", "inline"],
+        "$defs": {"list": {"type": "array"}},
+    }
+    check_schema_grammar_builds(schema)
+    grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=True, strict_mode=True)
+    # the inline array keeps the permissive basic rule
+    assert _is_grammar_accept_string(grammar, '{"fromRef":[],"inline":[1]}')
+    assert _is_grammar_accept_string(grammar, '{"fromRef":[],"inline":[1,2,3]}')
+    assert _is_grammar_accept_string(grammar, '{"fromRef":[],"inline":[]}')
+    # the referenced schema keeps its strict-mode interpretation (no items declared)
+    assert not _is_grammar_accept_string(grammar, '{"fromRef":[1],"inline":[]}')
+
+
 def test_reference_schema():
     # Test simple reference with $defs
     schema = {
