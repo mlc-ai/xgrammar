@@ -620,6 +620,55 @@ class BatchGrammarMatcher(XGRObject):
         matcher_handles = [matcher._handle for matcher in matchers]
         self._handle.batch_fill_next_token_bitmask(matcher_handles, bitmask, indices, debug_print)
 
+    def batch_traverse_draft_tree(
+        self,
+        matchers: List["GrammarMatcher"],
+        retrieve_next_token: ArrayLike,
+        retrieve_next_sibling: ArrayLike,
+        draft_tokens: ArrayLike,
+        token_bitmask: ArrayLike,
+        indices: Optional[List[int]] = None,
+        time_threshold: float = -1.0,
+        temperatures: Optional[ArrayLike] = None,
+    ) -> bool:
+        """Traverse draft token trees for multiple matchers in parallel.
+
+        Parameters
+        ----------
+        matchers : List[GrammarMatcher]
+            The list of matchers to traverse.
+        retrieve_next_token : ArrayLike
+            2D int64 CPU tensor with shape (batch_slots, num_draft_tokens).
+        retrieve_next_sibling : ArrayLike
+            2D int64 CPU tensor with shape (batch_slots, num_draft_tokens).
+        draft_tokens : ArrayLike
+            2D int64 CPU tensor with shape (batch_slots, num_draft_tokens).
+        token_bitmask : ArrayLike
+            2D int32 CPU tensor with shape (batch_slots * num_draft_tokens, bitmask_size).
+        indices : Optional[List[int]], default: None
+            Optional request slot indices mapping matchers[i] to row indices[i].
+        time_threshold : float, default: -1.0
+            Maximum allowed time in seconds per matcher traversal (<= 0 disables).
+        temperatures : Optional[ArrayLike], default: None
+            Optional 2D float32 CPU tensor with shape (batch_slots, num_draft_tokens).
+
+        Returns
+        -------
+        completed : bool
+            True if all traversals completed without timing out, False otherwise.
+        """
+        matcher_handles = [matcher._handle for matcher in matchers]
+        return self._handle.batch_traverse_draft_tree(
+            matcher_handles,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            draft_tokens,
+            token_bitmask,
+            indices,
+            time_threshold,
+            temperatures,
+        )
+
     @staticmethod
     def batch_fill_temperature(
         matchers: List["GrammarMatcher"],
