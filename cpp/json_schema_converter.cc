@@ -2817,8 +2817,10 @@ int32_t JSONSchemaConverter::GenerateInteger(
     );
   }
   int32_t optional_minus = Choice({Empty(), ByteString("-")});
+  // RFC 8259 allows -0; JSON Schema compares values, so both spellings of
+  // zero are valid (see issue #1113).
   return Choice(
-      {ByteString("0"),
+      {Sequence({optional_minus, ByteString("0")}),
        Sequence(
            {optional_minus,
             builder_.AddCharacterClass({{'1', '9'}}),
@@ -2856,8 +2858,10 @@ int32_t JSONSchemaConverter::GenerateIntegerMultipleOfDFA(
         Sequence({ByteString(std::to_string(digit)), RuleRef(states[digit % multiple_of])})
     );
   }
+  // -0 is a valid spelling of zero (RFC 8259); see issue #1113.
   return Choice(
-      {ByteString("0"), Sequence({Choice({Empty(), ByteString("-")}), Choice(non_zero_starts)})}
+      {ByteString("0"), ByteString("-0"),
+       Sequence({Choice({Empty(), ByteString("-")}), Choice(non_zero_starts)})}
   );
 }
 
@@ -4757,7 +4761,7 @@ std::string NumberGenerator::IntegerRangeRegex(
         // Negatives in [start, -1] are the magnitudes [1, |start|], negated.
         parts.push_back("-" + SubRangeRegexStr("1", AbsDigits(start.value())));
       }
-      parts.push_back("0");
+      parts.push_back("-?0");
       parts.push_back("[1-9]\\d*");
     } else {
       // x >= start with start > 0: same-length values >= start, plus every
@@ -4771,7 +4775,7 @@ std::string NumberGenerator::IntegerRangeRegex(
   if (!start && end) {
     if (end.value() >= 0) {
       parts.push_back("-[1-9]\\d*");
-      parts.push_back("0");
+      parts.push_back("-?0");
       if (end.value() > 0) {
         parts.push_back(SubRangeRegexStr("1", std::to_string(end.value())));
       }
@@ -4801,7 +4805,9 @@ std::string NumberGenerator::IntegerRangeRegex(
     }
 
     if (range_start <= 0 && range_end >= 0) {
-      parts.push_back("0");
+      // RFC 8259 allows -0; JSON Schema compares values, so both spellings of
+      // zero are in range (see issue #1113).
+      parts.push_back("-?0");
     }
 
     if (range_end > 0) {
