@@ -1400,6 +1400,11 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
       return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "required must be an array");
     }
     for (const auto& req : schema.at("required").get<picojson::array>()) {
+      if (!req.is<std::string>()) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kInvalidSchema, "required must be an array of strings"
+        );
+      }
       spec.required.insert(req.get<std::string>());
     }
   }

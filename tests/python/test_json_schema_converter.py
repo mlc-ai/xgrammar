@@ -2286,6 +2286,31 @@ def test_object_error_handle():
     )
 
 
+@pytest.mark.parametrize("required", [[], ["name"], ["name", "age"]])
+def test_object_required_accepts_string_list(required: List[str]):
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+        "required": required,
+    }
+
+    check_schema_with_instance(schema, {"name": "Ada", "age": 36})
+    check_schema_with_instance(schema, {}, is_accepted=not required)
+
+
+@pytest.mark.parametrize("invalid_name", [1, 1.5, True, None, [], {}])
+@pytest.mark.parametrize("invalid_first", [True, False])
+def test_object_required_rejects_non_string_name(invalid_name: Any, invalid_first: bool):
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": [invalid_name, "name"] if invalid_first else ["name", invalid_name],
+    }
+
+    with pytest.raises(RuntimeError, match="required must be an array of strings"):
+        xgr.Grammar.from_json_schema(schema)
+
+
 def test_closed_object_required_not_in_properties():
     """Regression test for #1029: a closed object whose required key is not a declared
     property is unsatisfiable. Do not raise when the object is only closed by strict_mode
