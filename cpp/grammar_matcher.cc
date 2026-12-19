@@ -2386,6 +2386,7 @@ std::vector<int32_t> GrammarMatcher::Impl::FindJumpForwardTokens() const {
 }
 
 void GrammarMatcher::Impl::Rollback(int num_tokens) {
+  XGRAMMAR_CHECK(num_tokens >= 0) << "num_tokens must be non-negative, got " << num_tokens;
   XGRAMMAR_CHECK(num_tokens <= static_cast<int>(token_length_history.size()))
       << "Intended to rollback " << num_tokens << " tokens, but only the last "
       << token_length_history.size() << " steps of history are saved";

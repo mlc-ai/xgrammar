@@ -455,8 +455,8 @@ class GrammarMatcher(XGRObject):
         Parameters
         ----------
         num_tokens : int, default: 1
-            The number of tokens to rollback. It cannot exceed the current number of steps, nor can
-            it exceed the specified maximum number of rollback tokens.
+            The number of tokens to rollback. It must be non-negative and cannot exceed the
+            current number of steps.
         """
         self._handle.rollback(num_tokens)
 
