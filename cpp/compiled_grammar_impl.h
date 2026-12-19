@@ -8,6 +8,7 @@
 
 #include <xgrammar/grammar.h>
 
+#include <bitset>
 #include <condition_variable>
 #include <exception>
 #if XGRAMMAR_BUILD_CXX_TESTS
@@ -68,6 +69,12 @@ struct AdaptiveTokenMask {
 
   std::vector<int32_t> uncertain_indices;
 
+  // Only in the rule-level cache. Byte-path masks defer every token extending a boundary,
+  // including tokens that may still match locally. Before publishing a per-grammar mask,
+  // either classify them for root/lookahead or move them to the runtime replay list.
+  // This field and uncertain_indices are mutually exclusive and only the latter is serialized.
+  std::vector<int32_t> deferred_indices;
+
   /*!
    * \brief Fast path for the body state of a counted repetition of a single character class.
    *
@@ -114,13 +121,21 @@ struct AdaptiveTokenMask {
       const std::vector<int32_t>& uncertain_indices
   );
 
+  /*! \brief Build from sorted, disjoint accepted and uncertain indices without enumerating
+   * rejected tokens unless they are the preferred representation. */
+  static AdaptiveTokenMask FromDirectMask(
+      const TokenizerInfo& tokenizer_info,
+      const std::vector<int32_t>& accepted_indices,
+      const std::vector<int32_t>& uncertain_indices
+  );
+
   std::string Print(const TokenizerInfo& tokenizer_info) const;
 
   friend std::size_t MemorySize(const AdaptiveTokenMask& mask) {
-    return MemorySize(mask.uncertain_indices) + MemorySize(mask.accepted_indices) +
-           MemorySize(mask.rejected_indices) + MemorySize(mask.accepted_bitset) +
-           MemorySize(mask.repeat_interior_char_counts) + MemorySize(mask.repeat_interior_bitsets) +
-           MemorySize(mask.repeat_exit_tokens);
+    return MemorySize(mask.uncertain_indices) + MemorySize(mask.deferred_indices) +
+           MemorySize(mask.accepted_indices) + MemorySize(mask.rejected_indices) +
+           MemorySize(mask.accepted_bitset) + MemorySize(mask.repeat_interior_char_counts) +
+           MemorySize(mask.repeat_interior_bitsets) + MemorySize(mask.repeat_exit_tokens);
   }
 };
 
@@ -187,6 +202,17 @@ class CompiledGrammar::Impl {
 
   /*! \brief Reusable cache shared by grammars created from the same compiler. */
   std::shared_ptr<RuleLevelCache> rule_level_cache;
+
+  // Derived on first use and never serialized. The map shares the mask cache mutex.
+  // Entries are never erased, so callers can initialize different rules outside the lock.
+  struct ASCIIFSMMetadata {
+    static constexpr int32_t kMaxStates = 256;
+    std::once_flag initialized;
+    int32_t first_state{0};
+    std::bitset<kMaxStates> eligible;
+  };
+  std::unordered_map<int32_t, ASCIIFSMMetadata> ascii_fsm_metadata;
+  bool IsASCIIFSMEligible(int32_t rule_id, int32_t state);
 
   /*! \brief Tag dispatch data needed to generate token masks on demand. */
   std::unordered_map<int32_t, DynamicBitset> tag_dispatch_rule_id_to_second_slicing_bitset;

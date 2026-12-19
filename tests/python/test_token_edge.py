@@ -1810,6 +1810,18 @@ def test_atomic_byte_merge_preserves_capture_origins():
     assert matcher.accept_token(3)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_displaced_stop_token_edge(dynamic):
+    info = xgr.TokenizerInfo(["abc", "xyz", "<stop>"], stop_token_ids=[0, 1])
+    compiler = xgr.GrammarCompiler(info, enable_dynamic_compilation=dynamic)
+    for grammar in ["root ::= Token(0)", "root ::= ExcludeToken(1, 2)"]:
+        compiled = compiler.compile_grammar(grammar)
+        matcher = xgr.GrammarMatcher(compiled, override_stop_tokens=[2])
+        mask = xgr.allocate_token_bitmask(1, info.vocab_size)
+        assert _get_accepted(matcher, mask, info.vocab_size) == {0}
+        assert matcher.accept_token(0)
+
+
 def test_atomic_empty_stop_token_terminal():
     # Empty ordinary tokens are special and rejected; an explicit stop terminal is supported.
     ti = xgr.TokenizerInfo([""], stop_token_ids=[0])
