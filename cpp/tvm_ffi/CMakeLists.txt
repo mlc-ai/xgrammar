@@ -24,11 +24,13 @@ endif()
 
 # Core logic used by bindings (no tvm_ffi dependency)
 add_library(python_methods STATIC python_methods.cc)
+target_compile_options(python_methods PRIVATE ${XGRAMMAR_MSVC_WARNING_FLAGS})
 target_include_directories(python_methods PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(python_methods PUBLIC xgrammar)
 
 # TVM-FFI shared library: C++ bindings entry point
 add_library(xgrammar_bindings SHARED tvm_ffi.cc)
+target_compile_options(xgrammar_bindings PRIVATE ${XGRAMMAR_MSVC_WARNING_FLAGS})
 tvm_ffi_configure_target(xgrammar_bindings STUB_DIR "${PROJECT_SOURCE_DIR}/python" STUB_INIT ON)
 install(TARGETS xgrammar_bindings DESTINATION .)
 tvm_ffi_install(xgrammar_bindings DESTINATION .)
