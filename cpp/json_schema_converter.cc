@@ -342,26 +342,51 @@ bool ValueMatchesType(const picojson::value& value, const std::string& type) {
   return false;
 }
 
-Result<std::unordered_set<std::string>, SchemaError> ParseLiteralTypes(
-    const picojson::object& schema
-) {
+struct LiteralConstraints {
   std::unordered_set<std::string> types;
-  if (schema.count("type") && !NormalizeTypeSet(schema.at("type"), &types)) {
+  int64_t min_length = 0;
+  int64_t max_length = std::numeric_limits<int64_t>::max();
+
+  bool Matches(const picojson::value& value) const {
+    if (!types.empty() && std::none_of(types.begin(), types.end(), [&](const auto& type) {
+          return ValueMatchesType(value, type);
+        })) {
+      return false;
+    }
+    if (!value.is<std::string>() ||
+        (min_length == 0 && max_length == std::numeric_limits<int64_t>::max())) {
+      return true;
+    }
+    // Each UTF-8 code point in the decoded literal has exactly one non-continuation byte.
+    const auto& text = value.get<std::string>();
+    const auto length = std::count_if(text.begin(), text.end(), [](unsigned char byte) {
+      return (byte & 0xc0) != 0x80;
+    });
+    return min_length <= length && length <= max_length;
+  }
+};
+
+Result<LiteralConstraints, SchemaError> ParseLiteralConstraints(const picojson::object& schema) {
+  LiteralConstraints constraints;
+  if (schema.count("type") && !NormalizeTypeSet(schema.at("type"), &constraints.types)) {
     return ResultErr<SchemaError>(
         SchemaErrorType::kInvalidSchema,
         "type must be a supported JSON type or a nonempty array of supported JSON types"
     );
   }
-  return ResultOk(std::move(types));
-}
-
-bool ValueMatchesLiteralTypes(
-    const picojson::value& value, const std::unordered_set<std::string>& types
-) {
-  // An empty set here means no explicit type constraint was provided.
-  return types.empty() || std::any_of(types.begin(), types.end(), [&](const auto& type) {
-           return ValueMatchesType(value, type);
-         });
+  for (const auto& [keyword, target] :
+       {std::pair{"minLength", &constraints.min_length},
+        std::pair{"maxLength", &constraints.max_length}}) {
+    if (!schema.count(keyword)) continue;
+    const auto& bound = schema.at(keyword);
+    if (!bound.is<int64_t>() || bound.get<int64_t>() < 0) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kInvalidSchema, std::string(keyword) + " must be a non-negative integer"
+      );
+    }
+    *target = bound.get<int64_t>();
+  }
+  return ResultOk(std::move(constraints));
 }
 
 bool IsRangeWidthOverCap(int64_t start, int64_t end, int64_t cap) {
@@ -1555,12 +1580,13 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
 }
 
 Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& schema) {
-  auto types_result = ParseLiteralTypes(schema);
-  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
-  const auto types = std::move(types_result).Unwrap();
-  if (!ValueMatchesLiteralTypes(schema.at("const"), types)) {
+  auto constraints_result = ParseLiteralConstraints(schema);
+  if (constraints_result.IsErr()) return ResultErr(std::move(constraints_result).UnwrapErr());
+  const auto constraints = std::move(constraints_result).Unwrap();
+  if (!constraints.Matches(schema.at("const"))) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
+        SchemaErrorType::kUnsatisfiableSchema,
+        "const value does not satisfy type or length constraints"
     );
   }
   ConstSpec spec;
@@ -1577,17 +1603,17 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   if (enum_array.empty()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "enum array must not be empty");
   }
-  auto types_result = ParseLiteralTypes(schema);
-  if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
-  const auto types = std::move(types_result).Unwrap();
+  auto constraints_result = ParseLiteralConstraints(schema);
+  if (constraints_result.IsErr()) return ResultErr(std::move(constraints_result).UnwrapErr());
+  const auto constraints = std::move(constraints_result).Unwrap();
   for (const auto& value : enum_array) {
-    if (ValueMatchesLiteralTypes(value, types)) {
+    if (constraints.Matches(value)) {
       spec.json_values.push_back(value.serialize());
     }
   }
   if (spec.json_values.empty()) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type and length constraints"
     );
   }
   return ResultOk(std::move(spec));

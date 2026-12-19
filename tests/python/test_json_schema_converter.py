@@ -348,6 +348,44 @@ def test_literal_sibling_type_unsatisfiable(schema, strict_mode):
         xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
 
 
+@pytest.mark.parametrize("strict_mode", [False, True])
+def test_enum_sibling_length(strict_mode):
+    schema = {
+        "enum": ["", "a", "猫", "🤖", "ab", "e\u0301", 42, None],
+        "minLength": 1,
+        "maxLength": 1,
+    }
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+    for text in ['"a"', '"猫"', '"🤖"', "42", "null"]:
+        assert _is_grammar_accept_string(grammar, text)
+    for text in ['""', '"ab"', '"e\u0301"']:
+        assert not _is_grammar_accept_string(grammar, text)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"const": "猫", "minLength": 2},
+        {"const": "ab", "maxLength": 1},
+        {"type": "string", "enum": [1, "ab"], "maxLength": 1},
+    ],
+)
+def test_literal_sibling_length_unsatisfiable(schema):
+    with pytest.raises(RuntimeError, match="satisf"):
+        xgr.Grammar.from_json_schema(schema)
+
+
+@pytest.mark.parametrize("key, bad_length", [("minLength", -1), ("maxLength", "1")])
+def test_literal_sibling_length_invalid(key, bad_length):
+    with pytest.raises(RuntimeError, match=key):
+        xgr.Grammar.from_json_schema({"const": "a", key: bad_length})
+
+
+def test_literal_length_only_filters_strings():
+    schema = {"enum": ["a", "ab", False], "minLength": 2, "maxLength": 1}
+    check_schema_with_instance(schema, "false")
+
+
 @pytest.mark.parametrize("keyword", ["const", "enum"])
 @pytest.mark.parametrize("invalid_type", [42, None, [], ["integer", 42], "unknown"])
 def test_literal_sibling_type_invalid(keyword, invalid_type):
