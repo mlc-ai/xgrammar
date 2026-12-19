@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -1585,11 +1586,111 @@ Result<bool> RegexFSMBuilder::MatchesEmpty(const std::string& regex) {
   return ResultOk(RegexIR::IsNullableSequence(ir.states));
 }
 
+namespace {
+
+/*!
+ * \brief Adds, next to a character transition from `from` to `to`, the JSON escape sequences of
+ * the characters in `chars`, so that the transition matches a character of the decoded string
+ * whatever way it is spelled in the JSON string literal: the short escape (\" \\ \/ \b \f \n \r
+ * \t) when one exists, and \u00XX (hex digits in either case) for the characters below 0x80.
+ * Only ASCII characters are expected in `chars`.
+ */
+class JSONEscapePaths {
+ public:
+  explicit JSONEscapePaths(FSM* fsm) : fsm_(fsm) {}
+
+  void Add(int from, int to, const std::bitset<128>& chars) {
+    if (chars.none()) {
+      return;
+    }
+    int escape = GetOrAddState(&escape_states_, {from, to}, from, '\\');
+    for (int c = 0; c < 128; ++c) {
+      if (!chars[c]) {
+        continue;
+      }
+      if (int short_escape = ShortEscape(c); short_escape != -1) {
+        fsm_->AddEdge(escape, to, short_escape, short_escape);
+      }
+      // \u00XX: one shared "u00" prefix per transition, then the two hex digits of c.
+      int u = GetOrAddState(&u_states_, {from, to}, escape, 'u');
+      int u0 = GetOrAddState(&u0_states_, {from, to}, u, '0');
+      int u00 = GetOrAddState(&u00_states_, {from, to}, u0, '0');
+      int high = GetOrAddHexState(&high_states_, {from, to, c >> 4}, u00, c >> 4);
+      AddHexEdge(high, to, c & 0xF);
+    }
+  }
+
+ private:
+  static int ShortEscape(int c) {
+    switch (c) {
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      case '/':
+        return '/';
+      case '\b':
+        return 'b';
+      case '\f':
+        return 'f';
+      case '\n':
+        return 'n';
+      case '\r':
+        return 'r';
+      case '\t':
+        return 't';
+      default:
+        return -1;
+    }
+  }
+
+  void AddHexEdge(int from, int to, int digit) {
+    if (digit < 10) {
+      fsm_->AddEdge(from, to, '0' + digit, '0' + digit);
+    } else {
+      fsm_->AddEdge(from, to, 'a' + digit - 10, 'a' + digit - 10);
+      fsm_->AddEdge(from, to, 'A' + digit - 10, 'A' + digit - 10);
+    }
+  }
+
+  int GetOrAddState(
+      std::map<std::vector<int>, int>* states, const std::vector<int>& key, int from, int byte
+  ) {
+    auto [it, inserted] = states->emplace(key, -1);
+    if (inserted) {
+      it->second = fsm_->AddState();
+      fsm_->AddEdge(from, it->second, byte, byte);
+    }
+    return it->second;
+  }
+
+  int GetOrAddHexState(
+      std::map<std::vector<int>, int>* states, const std::vector<int>& key, int from, int digit
+  ) {
+    auto [it, inserted] = states->emplace(key, -1);
+    if (inserted) {
+      it->second = fsm_->AddState();
+      AddHexEdge(from, it->second, digit);
+    }
+    return it->second;
+  }
+
+  FSM* fsm_;
+  std::map<std::vector<int>, int> escape_states_;
+  std::map<std::vector<int>, int> u_states_;
+  std::map<std::vector<int>, int> u0_states_;
+  std::map<std::vector<int>, int> u00_states_;
+  std::map<std::vector<int>, int> high_states_;
+};
+
+}  // namespace
+
 Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
     const std::string& regex,
     const std::bitset<256>& forbidden_chars,
     GrammarBuilder* builder,
-    const std::string& rule_hint
+    const std::string& rule_hint,
+    bool add_json_escapes
 ) {
   auto build_result = Build(regex, builder, rule_hint, true);
   if (build_result.IsErr() || forbidden_chars.none()) {
@@ -1598,6 +1699,7 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
   auto fsm_wse = std::move(build_result).Unwrap();
   const auto& fsm = fsm_wse.GetFsm();
   FSM new_fsm(fsm_wse.NumStates());
+  JSONEscapePaths escape_paths(&new_fsm);
   for (int state = 0; state < fsm_wse.NumStates(); ++state) {
     for (const auto& edge : fsm.GetEdges(state)) {
       if (!edge.IsCharRange()) {
@@ -1606,6 +1708,7 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
       }
       // Split the character range into the maximal sub-ranges of allowed characters.
       int range_start = -1;
+      std::bitset<128> escaped_chars;
       for (int c = edge.min; c <= edge.max + 1; ++c) {
         if (c <= edge.max && !forbidden_chars[c]) {
           if (range_start == -1) {
@@ -1615,7 +1718,13 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
           new_fsm.AddEdge(state, edge.target, range_start, c - 1);
           range_start = -1;
         }
+        // A forbidden character can still be part of the string in its escaped form; '/' may be
+        // written either way.
+        if (add_json_escapes && c <= edge.max && c < 128 && (forbidden_chars[c] || c == '/')) {
+          escaped_chars.set(c);
+        }
       }
+      escape_paths.Add(state, edge.target, escaped_chars);
     }
   }
   new_fsm.SetEdgeAuxData(std::vector<int32_t>(fsm.GetEdgeAuxData()));
