@@ -237,8 +237,8 @@ def get_model_structural_tag(
     token_markers : bool
         Whether to match the control markers (``<tool_call>``, ``</think>``, ...) as their
         dedicated tokens instead of as strings, for output parsers that recognise the markers by
-        token ID. Supported for ``"glm_4_7"``, ``"inkling_2"``, ``"muse"``, ``"qwen_3"``,
-        ``"qwen_3_5"`` and ``"qwen_3_coder"``. Default: ``False``.
+        token ID. Supported for ``"glm_4_7"``, ``"hydra_1_flash"``, ``"inkling_2"``, ``"muse"``,
+        ``"qwen_3"``, ``"qwen_3_5"`` and ``"qwen_3_coder"``. Default: ``False``.
 
     Notes
     -----
@@ -2655,6 +2655,43 @@ def get_glm_4_7_structural_tag(
         reasoning_exclude_tokens=REASONING_EXCLUDES,
     )
     return _assemble_structural_tag(prefix_tag, suffix_tag)
+
+
+@register_model_structural_tag("hydra_1_flash", marker_tokens=_GLM_4_7_MARKER_TOKENS)
+def get_hydra_1_flash_structural_tag(
+    tools: Optional[List[FunctionToolParam]] = None,
+    builtin_tools: Optional[List[BuiltinToolParam]] = None,
+    tool_choice: Literal["auto", "required", "forced"] = "auto",
+    reasoning: Literal["enabled", "disabled", "auto"] = "enabled",
+    any_order: bool = False,
+    exclude_special_tokens: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
+    parallel_tool_calls: bool = True,
+    **kwargs: Any,
+) -> StructuralTag:
+    """Get the Perplexity Hydra-1-Flash structural tag for ``"hydra_1_flash"``.
+
+    Hydra uses GLM-4.7 tool calls and always prefills ``<think>`` in its generation
+    prompt. With ``reasoning="enabled"`` the model continues that block. With
+    ``reasoning="disabled"`` the grammar closes it immediately. Use ``reasoning="auto"``
+    only with a prompt that omits the opening tag.
+
+    Reference: https://huggingface.co/perplexity-ai/hydra-1-flash/blob/main/chat_template.jinja
+    """
+    tag = get_glm_4_7_structural_tag(
+        tools=tools,
+        builtin_tools=builtin_tools,
+        tool_choice=tool_choice,
+        reasoning=reasoning,
+        any_order=any_order,
+        exclude_special_tokens=exclude_special_tokens,
+        max_whitespace_cnt=max_whitespace_cnt,
+        parallel_tool_calls=parallel_tool_calls,
+        **kwargs,
+    )
+    if reasoning == "disabled":
+        return _assemble_structural_tag(ConstStringFormat(value="</think>"), tag.format)
+    return tag
 
 
 @register_model_structural_tag("gemma_4")
