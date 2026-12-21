@@ -4,20 +4,19 @@ The APIs in this module are used for testing and debugging and are prone to
 change. Don't use them in production."""
 
 import time
-from typing import Any, Dict, List, Literal, Optional, Tuple, Type, Union
+from typing import List, Literal, Optional, Tuple, Union
 
 import torch
-from pydantic import BaseModel
 
 from .base import _core
 from .compiler import CompiledGrammar, GrammarCompiler
-from .grammar import Grammar, _convert_schema_to_str
+from .grammar import Grammar, SchemaType, _convert_schema_to_str
 from .matcher import GrammarMatcher, bitmask_dtype
 from .tokenizer_info import TokenizerInfo
 
 
 def _json_schema_to_ebnf(
-    schema: Union[str, Type[BaseModel], Dict[str, Any]],
+    schema: SchemaType,
     *,
     any_whitespace: bool = True,
     indent: Optional[int] = None,
@@ -43,8 +42,8 @@ def _json_schema_to_ebnf(
 
     Parameters
     ----------
-    schema : Union[str, Type[BaseModel], Dict[str, Any]]
-        The schema string or Pydantic model or JSON schema dict.
+    schema : Union[str, Type[BaseModel], Dict[str, Any], bool]
+        The schema string, Pydantic model, boolean JSON schema, or JSON schema dict.
 
     indent : Optional[int], default: None
         The number of spaces for indentation. If None, the output will be in one line.

@@ -1,12 +1,11 @@
 """Compiling grammar for efficient token mask generation."""
 
-from typing import Any, Dict, List, Optional, Tuple, Type, Union, overload
-
-from pydantic import BaseModel
+from typing import Any, Dict, List, Optional, Tuple, Union, overload
 
 from .base import XGRObject, _core
 from .grammar import (
     Grammar,
+    SchemaType,
     StructuralTagItem,
     _convert_named_grammars_to_lists,
     _convert_schema_to_str,
@@ -156,7 +155,7 @@ class GrammarCompiler(XGRObject):
 
     def compile_json_schema(
         self,
-        schema: Union[str, Type[BaseModel], Dict[str, Any]],
+        schema: SchemaType,
         *,
         any_whitespace: bool = True,
         indent: Optional[int] = None,
@@ -170,8 +169,8 @@ class GrammarCompiler(XGRObject):
 
         Parameters
         ----------
-        schema : Union[str, Type[BaseModel], Dict[str, Any]]
-            The schema string or Pydantic model or JSON schema dict.
+        schema : Union[str, Type[BaseModel], Dict[str, Any], bool]
+            The schema string, Pydantic model, boolean JSON schema, or JSON schema dict.
 
         any_whitespace : bool, default: True
             Whether to use any whitespace. If True, the generated grammar will ignore the
