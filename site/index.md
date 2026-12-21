@@ -17,8 +17,8 @@ and is co-designed with the LLM inference engine and enables zero-overhead struc
 ## Get Started
 
 Please visit our [documentation](https://xgrammar.mlc.ai/docs/) to get started with XGrammar.
-- [Installation](https://xgrammar.mlc.ai/docs/start/installation)
-- [Quick start](https://xgrammar.mlc.ai/docs/start/quick_start)
+- [Installation](https://xgrammar.mlc.ai/docs/latest/start/installation.html)
+- [Quick start](https://xgrammar.mlc.ai/docs/latest/start/quick_start.html)
 
 ## Links
 - [XGrammar Github](https://github.com/mlc-ai/xgrammar)
