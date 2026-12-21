@@ -1,7 +1,7 @@
 """This module provides classes representing grammars."""
 
 import json
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Type, Union, overload
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple, Type, Union, overload
 
 from pydantic import BaseModel
 from typing_extensions import deprecated
@@ -73,20 +73,39 @@ def _convert_instance_to_str(instance: Union[str, Dict[str, Any], StructuralTag]
         raise ValueError("Invalid instance type")
 
 
-def _convert_schema_to_str(schema: Union[str, Type[BaseModel], Dict[str, Any]]) -> str:
+class _LegacySchemaModel(Protocol):
+    @classmethod
+    def schema_json(cls) -> str: ...
+
+
+SchemaType = Union[str, Type[BaseModel], Type[_LegacySchemaModel], Dict[str, Any], bool]
+
+
+def _is_pydantic_model_class(schema: Any) -> bool:
+    if not isinstance(schema, type):
+        return False
+    if issubclass(schema, BaseModel):
+        return True
+    return any(
+        base.__name__ == "BaseModel" and base.__module__.split(".", 1)[0] == "pydantic"
+        for base in schema.__mro__
+    )
+
+
+def _convert_schema_to_str(schema: SchemaType) -> str:
     """Convert a schema to a string representation. It returns the schema in string format because
     it's faster to send to C++.
 
     This function handles different schema input types and converts them to a JSON string:
     - Pydantic models are converted using their schema methods
     - String inputs are returned as-is (assumed to be valid JSON)
-    - Dictionary inputs are converted to JSON strings
+    - Dictionary and boolean inputs are converted to JSON strings
 
     Parameters
     ----------
-    schema : Union[str, Type[BaseModel], Dict[str, Any]]
+    schema : Union[str, Type[BaseModel], Dict[str, Any], bool]
         The schema to convert, which can be a Pydantic model class,
-        a JSON schema string, or a dictionary representing a JSON schema.
+        a JSON schema string, a boolean JSON schema, or a dictionary representing a JSON schema.
 
     Returns
     -------
@@ -100,19 +119,23 @@ def _convert_schema_to_str(schema: Union[str, Type[BaseModel], Dict[str, Any]]) 
     TypeError
         When the dictionary is not serializable.
     """
-    if isinstance(schema, type) and issubclass(schema, BaseModel):
-        if hasattr(schema, "model_json_schema"):
-            return json.dumps(schema.model_json_schema())
-        if hasattr(schema, "schema_json"):
-            return json.dumps(schema.schema_json())
-        else:
-            raise ValueError("The schema should have a model_json_schema or json_schema method.")
+    if _is_pydantic_model_class(schema):
+        model_json_schema = getattr(schema, "model_json_schema", None)
+        if callable(model_json_schema):
+            return json.dumps(model_json_schema())
+        schema_json = getattr(schema, "schema_json", None)
+        if callable(schema_json):
+            serialized = schema_json()
+            return serialized if isinstance(serialized, str) else json.dumps(serialized)
+        raise ValueError("The schema should have a model_json_schema or schema_json method.")
     elif isinstance(schema, str):
         return schema
-    elif isinstance(schema, dict):
+    elif isinstance(schema, (dict, bool)):
         return json.dumps(schema)
     else:
-        raise ValueError("The schema should be a string or a Pydantic model.")
+        raise ValueError(
+            "The schema should be a string, a Pydantic model, a boolean, or a JSON schema dict."
+        )
 
 
 def _get_structural_tag_str_from_args(args: List[Any], kwargs: Dict[str, Any]) -> str:
@@ -199,7 +222,7 @@ class Grammar(XGRObject):
 
     @staticmethod
     def from_json_schema(
-        schema: Union[str, Type[BaseModel], Dict[str, Any]],
+        schema: SchemaType,
         *,
         any_whitespace: bool = True,
         indent: Optional[int] = None,
@@ -220,8 +243,8 @@ class Grammar(XGRObject):
 
         Parameters
         ----------
-        schema : Union[str, Type[BaseModel], Dict[str, Any]]
-            The schema string or Pydantic model or JSON schema dict.
+        schema : Union[str, Type[BaseModel], Dict[str, Any], bool]
+            The schema string, Pydantic model, boolean JSON schema, or JSON schema dict.
 
         any_whitespace : bool, default: True
             Whether to use any whitespace. If True, the generated grammar will ignore the
