@@ -713,9 +713,13 @@ class SchemaParser {
   Result<EnumSpec, SchemaError> ParseEnum(const picojson::object& schema);
   Result<RefSpec, SchemaError> ParseRef(const picojson::object& schema);
   Result<AnyOfSpec, SchemaError> ParseAnyOf(
-      const picojson::object& schema, const std::string& keyword
+      const picojson::object& schema,
+      const std::string& keyword,
+      picojson::array* kept_arms_out = nullptr
   );
-  Result<OneOfSpec, SchemaError> ParseOneOf(const picojson::object& schema);
+  Result<OneOfSpec, SchemaError> ParseOneOf(
+      const picojson::object& schema, AnyOfSpec* fallback_spec = nullptr
+  );
   Result<AllOfSpec, SchemaError> ParseAllOf(const picojson::object& schema);
   Result<TypeArraySpec, SchemaError> ParseTypeArray(
       const picojson::object& schema, const std::string& rule_name_hint
@@ -876,15 +880,14 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     if (anyof_result.IsErr()) return ResultErr(std::move(anyof_result).UnwrapErr());
     result = SchemaSpec::Make(std::move(anyof_result).Unwrap(), cache_key, rule_name_hint);
   } else if (schema_obj.count("oneOf")) {
-    auto oneof_result = ParseOneOf(schema_obj);
+    AnyOfSpec fallback_anyof;
+    auto oneof_result = ParseOneOf(schema_obj, &fallback_anyof);
     if (oneof_result.IsErr()) {
       if (oneof_result.ErrRef().Type() != SchemaErrorType::kUnsupportedSchema) {
         return ResultErr(std::move(oneof_result).UnwrapErr());
       }
       XGRAMMAR_LOG(WARNING) << oneof_result.ErrRef().what();
-      auto anyof_result = ParseAnyOf(schema_obj, "oneOf");
-      if (anyof_result.IsErr()) return ResultErr(std::move(anyof_result).UnwrapErr());
-      result = SchemaSpec::Make(std::move(anyof_result).Unwrap(), cache_key, rule_name_hint);
+      result = SchemaSpec::Make(std::move(fallback_anyof), cache_key, rule_name_hint);
     } else {
       result = SchemaSpec::Make(std::move(oneof_result).Unwrap(), cache_key, rule_name_hint);
     }
@@ -1753,25 +1756,40 @@ static picojson::value QwenChoiceField(const picojson::value& schema) {
 }
 
 Result<AnyOfSpec, SchemaError> SchemaParser::ParseAnyOf(
-    const picojson::object& schema, const std::string& keyword
+    const picojson::object& schema, const std::string& keyword, picojson::array* kept_arms_out
 ) {
   AnyOfSpec spec;
   if (!schema.at(keyword).is<picojson::array>()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, keyword + " must be an array");
   }
+  picojson::array kept_arms;
+  std::optional<SchemaError> last_unsatisfiable_error;
   int idx = 0;
   for (const auto& option : schema.at(keyword).get<picojson::array>()) {
     auto option_result = Parse(option, "case_" + std::to_string(idx));
-    if (option_result.IsErr()) return ResultErr(std::move(option_result).UnwrapErr());
-    spec.options.push_back(std::move(option_result).Unwrap());
     ++idx;
+    if (option_result.IsErr()) {
+      if (option_result.ErrRef().Type() == SchemaErrorType::kUnsatisfiableSchema) {
+        last_unsatisfiable_error = std::move(option_result).UnwrapErr();
+        continue;
+      }
+      return ResultErr(std::move(option_result).UnwrapErr());
+    }
+    kept_arms.push_back(option);
+    spec.options.push_back(std::move(option_result).Unwrap());
+  }
+  if (spec.options.empty() && last_unsatisfiable_error.has_value()) {
+    return ResultErr(std::move(*last_unsatisfiable_error));
+  }
+  if (kept_arms_out != nullptr) {
+    *kept_arms_out = kept_arms;
   }
   if (config_.json_format != JSONFormat::kQwenXML || !schema.count("type") ||
       schema.at("type") != picojson::value("object") || !schema.count("properties") ||
       !schema.at("properties").is<picojson::object>())
     return ResultOk(std::move(spec));
 
-  const auto& arms = schema.at(keyword).get<picojson::array>();
+  const auto& arms = kept_arms;
   const auto& fields = schema.at("properties").get<picojson::object>();
   std::vector<size_t> partial;
   for (size_t i = 0; i < arms.size(); ++i) {
@@ -1811,16 +1829,25 @@ Result<AnyOfSpec, SchemaError> SchemaParser::ParseAnyOf(
   return ResultOk(std::move(spec));
 }
 
-Result<OneOfSpec, SchemaError> SchemaParser::ParseOneOf(const picojson::object& schema) {
+Result<OneOfSpec, SchemaError> SchemaParser::ParseOneOf(
+    const picojson::object& schema, AnyOfSpec* fallback_spec
+) {
   if (!schema.at("oneOf").is<picojson::array>()) {
     return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "oneOf must be an array");
   }
   const auto& options = schema.at("oneOf").get<picojson::array>();
-  if (options.empty() || !TryProvePairwiseDisjointOneOf(options)) {
+  if (options.empty()) {
     return ResultErr<SchemaError>(SchemaErrorType::kUnsupportedSchema, kUnsupportedOneOfMessage);
   }
-  auto parsed = ParseAnyOf(schema, "oneOf");
+  picojson::array satisfiable_options;
+  auto parsed = ParseAnyOf(schema, "oneOf", &satisfiable_options);
   if (parsed.IsErr()) return ResultErr(std::move(parsed).UnwrapErr());
+  if (satisfiable_options.size() > 1 && !TryProvePairwiseDisjointOneOf(satisfiable_options)) {
+    if (fallback_spec != nullptr) {
+      *fallback_spec = std::move(parsed).Unwrap();
+    }
+    return ResultErr<SchemaError>(SchemaErrorType::kUnsupportedSchema, kUnsupportedOneOfMessage);
+  }
   return ResultOk(OneOfSpec{std::move(parsed).Unwrap().options});
 }
 
@@ -1852,6 +1879,7 @@ Result<TypeArraySpec, SchemaError> SchemaParser::ParseTypeArray(
     spec.type_schemas.push_back(std::move(any_result).Unwrap());
     return ResultOk(std::move(spec));
   }
+  std::optional<SchemaError> last_unsatisfiable_error;
   for (const auto& type : type_array) {
     if (!type.is<std::string>()) {
       return ResultErr<SchemaError>(
@@ -1861,8 +1889,17 @@ Result<TypeArraySpec, SchemaError> SchemaParser::ParseTypeArray(
     schema_copy["type"] = type;
     auto type_result =
         Parse(picojson::value(schema_copy), rule_name_hint + "_" + type.get<std::string>());
-    if (type_result.IsErr()) return ResultErr(std::move(type_result).UnwrapErr());
+    if (type_result.IsErr()) {
+      if (type_result.ErrRef().Type() == SchemaErrorType::kUnsatisfiableSchema) {
+        last_unsatisfiable_error = std::move(type_result).UnwrapErr();
+        continue;
+      }
+      return ResultErr(std::move(type_result).UnwrapErr());
+    }
     spec.type_schemas.push_back(std::move(type_result).Unwrap());
+  }
+  if (spec.type_schemas.empty() && last_unsatisfiable_error.has_value()) {
+    return ResultErr(std::move(*last_unsatisfiable_error));
   }
   return ResultOk(std::move(spec));
 }
