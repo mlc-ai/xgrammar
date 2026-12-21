@@ -4271,5 +4271,149 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        ({"anyOf": [True, False]}, ['"foo"', "42", "null"], []),
+        ({"oneOf": [True, False, False]}, ['"foo"', "42", "null"], []),
+        (
+            {"anyOf": [{"type": "integer", "minimum": 10, "maximum": 5}, {"type": "string"}]},
+            ['"ok"'],
+            ["7"],
+        ),
+        (
+            {
+                "oneOf": [
+                    {"type": "integer", "minimum": 10, "maximum": 5},
+                    {"type": "string"},
+                    {"type": "boolean"},
+                ]
+            },
+            ['"ok"', "true"],
+            ["7"],
+        ),
+        (
+            {
+                "oneOf": [
+                    {"type": "string", "const": "a"},
+                    {"type": "integer", "minimum": 10, "maximum": 5},
+                ]
+            },
+            ['"a"'],
+            ['"b"', "7"],
+        ),
+        ({"anyOf": [{"type": "string", "enum": [1, 2]}, {"type": "integer"}]}, ["42"], ['"x"']),
+        ({"anyOf": [{"allOf": [False]}, {"type": "boolean"}]}, ["true", "false"], ["1"]),
+        ({"type": ["string", "integer"], "minimum": 10, "maximum": 5}, ['"hello"'], ["7"]),
+        ({"type": ["string", "integer"], "minLength": 5, "maxLength": 2}, ["42"], ['"abc"']),
+        ({"type": ["array", "null"], "minItems": 3, "maxItems": 1}, ["null"], ["[1, 2]"]),
+        (
+            {
+                "type": ["object", "null"],
+                "properties": {"a": {"type": "integer"}},
+                "required": ["b"],
+                "additionalProperties": False,
+            },
+            ["null"],
+            ["{}", '{"a": 1}'],
+        ),
+    ],
+)
+def test_skip_unsatisfiable_union_branches(schema, accepted, rejected, strict_mode):
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+    for text in accepted:
+        assert _is_grammar_accept_string(grammar, text)
+    for text in rejected:
+        assert not _is_grammar_accept_string(grammar, text)
+
+
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"anyOf": [False, False]},
+        {"oneOf": [False, {"type": "integer", "minimum": 10, "maximum": 5}]},
+        {"type": ["integer", "number"], "minimum": 10, "maximum": 5},
+    ],
+)
+def test_all_unsatisfiable_union_branches_rejected(schema, strict_mode):
+    with pytest.raises(RuntimeError):
+        xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"anyOf": [True, 123]},
+        {"oneOf": [True, 123]},
+        {"type": ["string", 123]},
+        {"type": ["string", "integer"], "minLength": "bad"},
+    ],
+)
+def test_invalid_union_branch_still_rejected(schema):
+    with pytest.raises(RuntimeError):
+        xgr.Grammar.from_json_schema(schema)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"oneOf": [True, False, False]},
+        {
+            "oneOf": [
+                {"type": "integer", "minimum": 10, "maximum": 5},
+                {"type": "string"},
+                {"type": "boolean"},
+            ]
+        },
+        {
+            "oneOf": [
+                {"type": "string", "const": "a"},
+                {"type": "integer", "minimum": 10, "maximum": 5},
+            ]
+        },
+    ],
+)
+def test_oneof_skip_unsatisfiable_branch_no_fallback_warning(capfd, schema):
+    output = _compile_and_capture(capfd, schema)
+    assert "falling back to anyOf" not in output
+
+
+def test_qwen_xml_anyof_skips_false_branch():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+        "anyOf": [
+            False,
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+            {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]},
+        ],
+    }
+    grammar = _json_schema_to_ebnf(json.dumps(schema), json_format="qwen_xml")
+    assert '"<parameter=a"' in grammar and '"<parameter=b"' in grammar
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"oneOf": [{"type": "integer", "multipleOf": 2048}, False]},
+        {"oneOf": [{"type": "integer", "multipleOf": 2048}, {"type": "number"}]},
+    ],
+)
+def test_oneof_parses_branches_once_no_duplicate_warning(capfd, schema):
+    output = _compile_and_capture(capfd, schema)
+    assert output.count("ignoring multipleOf") == 1
+
+
+def test_nested_oneof_with_unsatisfiable_branches_linear():
+    schema = {"type": "string"}
+    for _ in range(20):
+        schema = {"oneOf": [schema, {"type": "integer", "minimum": 10, "maximum": 5}]}
+    grammar = xgr.Grammar.from_json_schema(schema)
+    assert _is_grammar_accept_string(grammar, '"ok"')
+    assert not _is_grammar_accept_string(grammar, "7")
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
