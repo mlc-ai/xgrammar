@@ -19,6 +19,24 @@
 
 namespace xgrammar {
 
+namespace {
+
+/*!
+ * \brief The codepoints a UTF-8 sequence can still encode, given the bits read so far, the bytes
+ * left and the shortest length the sequence can have. Overlong spellings are excluded; an empty
+ * range has first > second.
+ */
+std::pair<int32_t, int32_t> UTF8CodepointRange(
+    int32_t partial, int32_t bytes_left, int32_t min_length
+) {
+  static constexpr int32_t kMinCodepoint[] = {0, 0, 0x80, 0x800, 0x10000};
+  const int32_t low = partial << (6 * bytes_left);
+  const int32_t high = low | ((1 << (6 * bytes_left)) - 1);
+  return {std::max(low, kMinCodepoint[std::min(min_length, 4)]), high};
+}
+
+}  // namespace
+
 using GrammarExprType = Grammar::Impl::GrammarExprType;
 
 using GrammarExpr = Grammar::Impl::GrammarExpr;
@@ -936,10 +954,11 @@ void EarleyParser::AdvanceCharacterClass(
           }
         }
       } else {
-        // Check if partial codepoint could still potentially match any range
+        // Check if partial codepoint could still potentially match any range. A byte followed the
+        // first, so the sequence is at least remaining_bytes + 2 long.
         int32_t remaining_bytes = new_state.sub_element_id;
-        int32_t min_codepoint = new_state.partial_codepoint << (6 * remaining_bytes);
-        int32_t max_codepoint = min_codepoint | ((1 << (6 * remaining_bytes)) - 1);
+        auto [min_codepoint, max_codepoint] =
+            UTF8CodepointRange(new_state.partial_codepoint, remaining_bytes, remaining_bytes + 2);
 
         bool could_match = false;
         for (int i = 1; i < sub_sequence.size(); i += 2) {
@@ -951,9 +970,10 @@ void EarleyParser::AdvanceCharacterClass(
           }
         }
 
-        // For negative classes: always continue (will verify on final byte)
-        // For positive classes: only continue if some range could match
-        bool should_continue = is_negative ? true : could_match;
+        // An overlong spelling never continues. Otherwise negative classes always continue
+        // (verified on the final byte) and positive classes continue only if some range could
+        // match.
+        bool should_continue = min_codepoint <= max_codepoint && (is_negative || could_match);
         if (should_continue) {
           tmp_states_to_be_added_.push_back(new_state);
         }
@@ -972,8 +992,7 @@ void EarleyParser::AdvanceCharacterClass(
     XGRAMMAR_DCHECK(num_bytes > 1);
 
     // Compute possible codepoint range for this first byte
-    int32_t min_codepoint = partial << (6 * (num_bytes - 1));
-    int32_t max_codepoint = min_codepoint | ((1 << (6 * (num_bytes - 1))) - 1);
+    auto [min_codepoint, max_codepoint] = UTF8CodepointRange(partial, num_bytes - 1, num_bytes);
 
     // Check if any stored range could potentially match
     bool could_match = false;
@@ -987,9 +1006,9 @@ void EarleyParser::AdvanceCharacterClass(
       }
     }
 
-    // For negative classes: accept if no range could match (will verify on final byte)
-    // For positive classes: accept if some range could match (will verify on final byte)
-    bool should_continue = is_negative ? true : could_match;
+    // An overlong spelling never continues. Otherwise negative classes always continue and positive
+    // classes continue only if some range could match; the final byte verifies both.
+    bool should_continue = min_codepoint <= max_codepoint && (is_negative || could_match);
 
     if (should_continue) {
       auto new_state = state;
@@ -1069,10 +1088,11 @@ void EarleyParser::AdvanceCharacterClassStar(
           }
         }
       } else {
-        // Check if partial codepoint could still potentially match any range
+        // Check if partial codepoint could still potentially match any range. A byte followed the
+        // first, so the sequence is at least remaining_bytes + 2 long.
         int32_t remaining_bytes = new_state.sub_element_id;
-        int32_t min_codepoint = new_state.partial_codepoint << (6 * remaining_bytes);
-        int32_t max_codepoint = min_codepoint | ((1 << (6 * remaining_bytes)) - 1);
+        auto [min_codepoint, max_codepoint] =
+            UTF8CodepointRange(new_state.partial_codepoint, remaining_bytes, remaining_bytes + 2);
 
         bool could_match = false;
         for (int i = 1; i < sub_sequence.size(); i += 2) {
@@ -1084,9 +1104,10 @@ void EarleyParser::AdvanceCharacterClassStar(
           }
         }
 
-        // For negative classes: always continue (will verify on final byte)
-        // For positive classes: only continue if some range could match
-        bool should_continue = is_negative ? true : could_match;
+        // An overlong spelling never continues. Otherwise negative classes always continue
+        // (verified on the final byte) and positive classes continue only if some range could
+        // match.
+        bool should_continue = min_codepoint <= max_codepoint && (is_negative || could_match);
         if (should_continue) {
           tmp_states_to_be_added_.push_back(new_state);
         }
@@ -1105,8 +1126,7 @@ void EarleyParser::AdvanceCharacterClassStar(
     XGRAMMAR_DCHECK(num_bytes > 1);
 
     // Compute possible codepoint range for this first byte
-    int32_t min_codepoint = partial << (6 * (num_bytes - 1));
-    int32_t max_codepoint = min_codepoint | ((1 << (6 * (num_bytes - 1))) - 1);
+    auto [min_codepoint, max_codepoint] = UTF8CodepointRange(partial, num_bytes - 1, num_bytes);
 
     // Check if any stored range could potentially match
     bool could_match = false;
@@ -1120,9 +1140,9 @@ void EarleyParser::AdvanceCharacterClassStar(
       }
     }
 
-    // For negative classes: accept if no range could match (will verify on final byte)
-    // For positive classes: accept if some range could match (will verify on final byte)
-    bool should_continue = is_negative ? true : could_match;
+    // An overlong spelling never continues. Otherwise negative classes always continue and positive
+    // classes continue only if some range could match; the final byte verifies both.
+    bool should_continue = min_codepoint <= max_codepoint && (is_negative || could_match);
 
     if (should_continue) {
       auto new_state = state;

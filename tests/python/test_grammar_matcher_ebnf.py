@@ -782,6 +782,56 @@ def test_positive_utf8_character_class_with_quantifier():
     assert not _is_grammar_accept_string(grammar, "hello!")  # with special char
 
 
+_OVERLONG_LEAD_TOKENS = [
+    b"a\xc0",
+    b"a\xc1",
+    b"a\xc1\xa1",
+    b"a\xe0\x80",
+    b"a\xe0\x9f",
+    b"a\xf0\x80",
+    b"a\xf0\x8f",
+    b"a\xf0\x80\x80",
+]
+
+
+_VALID_LEAD_TOKENS = [b"a\xc3", b"a\xe0", b"a\xe0\xa0", b"a\xf0", b"a\xf0\x90"]
+
+
+@pytest.mark.parametrize(
+    "grammar_ebnf, valid_tokens",
+    [
+        ('root ::= "<" r [ \\n]* ">"\nr ::= "a"', []),
+        ('root ::= "<" r [ \\n]* ">"\nr ::= "a" (= [ \\n]* ">")', []),
+        ('root ::= "<" r [ \\n] ">"\nr ::= "a" (= [ \\n] ">")', []),
+        ('root ::= "<" r [^"]* ">"\nr ::= "a"', _VALID_LEAD_TOKENS),
+        ('root ::= "<" r [^"] ">"\nr ::= "a" (= [^"] ">")', _VALID_LEAD_TOKENS),
+        ('root ::= "<" r [\\u0080-\\U0010ffff]* ">"\nr ::= "a"', _VALID_LEAD_TOKENS),
+    ],
+)
+def test_overlong_utf8_lead_never_matches_a_character_class(
+    grammar_ebnf: str, valid_tokens: List[bytes]
+):
+    """A UTF-8 prefix that can only spell a codepoint in overlong form (C0, C1, E0 80..9F, F0 80..8F)
+    never matches a character class, positive or negated: the token mask and accept_token both
+    reject a token that ends in one. Valid prefixes are still accepted where the class allows them.
+    """
+    probes = _OVERLONG_LEAD_TOKENS + _VALID_LEAD_TOKENS
+    vocab = [bytes([b]) for b in range(256)] + probes
+    tokenizer_info = xgr.TokenizerInfo(vocab, xgr.VocabType.RAW)
+    compiler = xgr.GrammarCompiler(tokenizer_info, max_threads=1, cache_enabled=False)
+    matcher = xgr.GrammarMatcher(compiler.compile_grammar(grammar_ebnf))
+    assert matcher.accept_token(ord("<"))
+    bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+    matcher.fill_next_token_bitmask(bitmask)
+    rejected = set(_get_masked_tokens_from_bitmask(bitmask, tokenizer_info.vocab_size))
+    for token_id in range(256, len(vocab)):
+        accepted = matcher.accept_token(token_id)
+        if accepted:
+            matcher.rollback(1)
+        assert (token_id not in rejected) == accepted, vocab[token_id]
+        assert accepted == (vocab[token_id] in valid_tokens), vocab[token_id]
+
+
 def _assert_repeat_ref_active(grammar):
     """Compile the grammar and assert that RepeatRef edges exist in the FSM."""
     tokenizer_info = xgr.TokenizerInfo([])
