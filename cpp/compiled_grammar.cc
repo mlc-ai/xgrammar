@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -110,17 +111,56 @@ struct RepetitionFollowBytes {
   ByteSet under_all;
   ByteSet under_any;
   int32_t max_upper = 0;
+  // A whole-rule Unicode repeat can exit before a byte that is also valid content.
+  std::string delimiter = {};
+  ByteSet padding = {};
+
+  bool MayCrossDelimiter(const std::string& token) const {
+    if (delimiter.empty() || token.empty()) return false;
+    // A suffix matching padding* literal either ends within padding or contains
+    // the start of the literal. An internal space in "a word" alone cannot exit.
+    if (padding[static_cast<uint8_t>(token.back())]) return true;
+    for (auto i = token.find(delimiter.front()); i != std::string::npos;
+         i = token.find(delimiter.front(), i + 1)) {
+      const auto n = std::min(token.size() - i, delimiter.size());
+      if (token.compare(i, n, delimiter, 0, n) == 0) return true;
+    }
+    return false;
+  }
 };
+
+// Only use an exact caller suffix beginning with an optional ASCII class star and
+// a nonempty literal. A shared body with any other caller stays on general replay.
+bool SetRepeatDelimiter(const Grammar& grammar, int rule_id, RepetitionFollowBytes* follow) {
+  using Type = Grammar::Impl::GrammarExprType;
+  const auto& rule = grammar->GetRule(rule_id);
+  if (!rule.is_exact_lookahead || rule.lookahead_assertion_id < 0) return false;
+  const auto seq = grammar->GetGrammarExpr(rule.lookahead_assertion_id);
+  if (seq.type != Type::kSequence || seq.size() == 0) return false;
+  auto literal = grammar->GetGrammarExpr(seq[0]);
+  if (literal.type == Type::kCharacterClassStar) {
+    if (literal[0] || seq.size() < 2) return false;
+    for (int i = 1; i + 1 < literal.size(); i += 2) {
+      if (literal[i + 1] >= 128) return false;
+      for (int b = literal[i]; b <= literal[i + 1]; ++b) follow->padding.set(b);
+    }
+    literal = grammar->GetGrammarExpr(seq[1]);
+  }
+  if (literal.type != Type::kByteString || literal.size() == 0) return false;
+  follow->delimiter.assign(literal.begin(), literal.end());
+  return true;
+}
 
 /*!
  * \brief The rules whose start state gets the counted-repetition fast path.
  *
  * A rule qualifies when it matches one codepoint of a character class (IsPlainCharacterClassRule)
- * and every reference to it is a repeat edge that is followed, in the referring rule, only by
+ * and every reference to it is a repeat edge. In the disjoint case it is followed only by
  * character edges whose bytes no codepoint of the class starts with. Then a token that starts
  * inside the class stays in the repetition up to its first byte outside the class and cannot leave
  * it earlier, so its legality depends only on the repetition bounds and the repetitions done in
- * the parent: see PopulateRepeatInteriorBitsets.
+ * the parent: see PopulateRepeatInteriorBitsets. For a standalone Unicode repetition with
+ * a known delimiter, leave possible crossings in the original mask for parser replay.
  *
  * \return For each rule, the bytes that can follow its repetitions, or nullopt when the rule does
  * not qualify.
@@ -171,11 +211,22 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
         if (!first_bytes[body_rule_id].has_value()) {
           continue;
         }
+        auto& follow = follow_bytes[body_rule_id];
+        const bool shared = referenced[body_rule_id];
         referenced[body_rule_id] = true;
         if (rule_fsm->GetFsm().IsEndState(edge.target)) {
-          disqualified[body_rule_id] = true;
+          const auto body = UnwrapSingleElement(
+              grammar, grammar->GetGrammarExpr(grammar->GetRule(body_rule_id).body_expr_id)
+          );
+          if (shared || body.size() != 3 || body[0] != 0 || body[1] != 0 || body[2] != 0x10FFFF ||
+              rule_fsm->GetFsm().GetFsm().GetEdges(edge.target).size() != 0 ||
+              !SetRepeatDelimiter(grammar, rule_id, &follow)) {
+            disqualified[body_rule_id] = true;
+          }
+          follow.max_upper = info.Upper();
           continue;
         }
+        if (!follow.delimiter.empty()) disqualified[body_rule_id] = true;
         ByteSet bytes;
         for (const auto& follow_edge : rule_fsm->GetFsm().GetFsm().GetEdges(edge.target)) {
           if (!follow_edge.IsCharRange() || follow_edge.max > 0xFF) {
@@ -240,6 +291,8 @@ RepetitionTokenClass ClassifyRepetitionToken(
     const RepetitionFollowBytes& follow_bytes,
     const std::string& token
 ) {
+  // Check before counting: a token longer than max_upper may exit partway through.
+  if (follow_bytes.MayCrossDelimiter(token)) return {RepetitionTokenClass::kUndecided};
   int32_t num_repetitions = 0;
   int state = fsm.GetStart();
   for (size_t i = 0; i < token.size(); ++i) {
