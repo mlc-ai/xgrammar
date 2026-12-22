@@ -52,5 +52,54 @@ TEST(JSONTest, JSONSchemaCarriageReturnWhitespaceModes) {
   EXPECT_FALSE(MatchesEntireString(capped, "{\r\n\r\"value\": 3}"));
 }
 
+TEST(JSONTest, NumberBoundsAcceptScientificNotation) {
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+
+  constexpr const char* kOpenIntervalSchema = R"({
+    "type": "object",
+    "properties": {"x": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}},
+    "required": ["x"],
+    "additionalProperties": false
+  })";
+  auto open_interval = compiler.CompileJSONSchema(
+      kOpenIntervalSchema, /*any_whitespace=*/true, std::nullopt, std::nullopt, /*strict_mode=*/true
+  );
+  EXPECT_TRUE(MatchesEntireString(open_interval, R"({"x": 1e-3})"));
+  EXPECT_TRUE(MatchesEntireString(open_interval, R"({"x": 2.5E-2})"));
+  EXPECT_TRUE(MatchesEntireString(open_interval, R"({"x": 5e0})"));
+  EXPECT_TRUE(MatchesEntireString(open_interval, R"({"x": 0.5e1})"));
+  EXPECT_TRUE(MatchesEntireString(open_interval, R"({"x": 1e-12})"));
+  EXPECT_FALSE(MatchesEntireString(open_interval, R"({"x": 0})"));
+  EXPECT_FALSE(MatchesEntireString(open_interval, R"({"x": 0e-3})"));
+  EXPECT_FALSE(MatchesEntireString(open_interval, R"({"x": 1e1})"));
+  EXPECT_FALSE(MatchesEntireString(open_interval, R"({"x": 10000e-3})"));
+  EXPECT_FALSE(MatchesEntireString(open_interval, R"({"x": 2e1})"));
+  EXPECT_FALSE(MatchesEntireString(open_interval, R"({"x": -1e-3})"));
+
+  constexpr const char* kClosedNegativeSchema = R"({
+    "type": "number",
+    "minimum": -10,
+    "maximum": -0.5
+  })";
+  auto closed_neg = compiler.CompileJSONSchema(kClosedNegativeSchema);
+  EXPECT_TRUE(MatchesEntireString(closed_neg, "-5e-1"));
+  EXPECT_TRUE(MatchesEntireString(closed_neg, "-1E1"));
+  EXPECT_TRUE(MatchesEntireString(closed_neg, "-2.5e0"));
+  EXPECT_FALSE(MatchesEntireString(closed_neg, "-1e-3"));
+  EXPECT_FALSE(MatchesEntireString(closed_neg, "-1.5e1"));
+  EXPECT_FALSE(MatchesEntireString(closed_neg, "0e0"));
+
+  constexpr const char* kLowerOpenEndedSchema = R"({
+    "type": "number",
+    "minimum": 5e18
+  })";
+  auto lower_large = compiler.CompileJSONSchema(kLowerOpenEndedSchema);
+  EXPECT_TRUE(MatchesEntireString(lower_large, "5e18"));
+  EXPECT_TRUE(MatchesEntireString(lower_large, "6e18"));
+  EXPECT_TRUE(MatchesEntireString(lower_large, "1e20"));
+  EXPECT_FALSE(MatchesEntireString(lower_large, "4e18"));
+  EXPECT_FALSE(MatchesEntireString(lower_large, "1e-3"));
+}
+
 }  // namespace
 }  // namespace xgrammar

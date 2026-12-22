@@ -3403,6 +3403,18 @@ number_range_instances = [
     ({"type": "number", "minimum": 5e18}, "1000000000000000000", False),
     ({"type": "number", "minimum": 5e18}, "6000000000000000000", True),
     ({"type": "number", "maximum": 1e19}, "5000000000000000000", True),
+    # RFC 8259 scientific notation in bounded and one-sided ranges
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "1e-3", True),
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "2.5E-2", True),
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "0.5e1", True),
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "1e-12", True),
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "1e1", False),
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "10000e-3", False),
+    ({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10}, "-1e-3", False),
+    ({"type": "number", "minimum": -10, "maximum": -0.5}, "-5e-1", True),
+    ({"type": "number", "minimum": -10, "maximum": -0.5}, "-1e-3", False),
+    ({"type": "number", "minimum": 5e18}, "6e18", True),
+    ({"type": "number", "minimum": 5e18}, "4e18", False),
 ]
 
 

@@ -13,9 +13,11 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -4591,6 +4593,22 @@ class NumberGenerator {
       bool strict_high,
       int precision
   );
+  static double ScaleBoundByPow10(double value, int exp_delta);
+  static std::vector<std::string> PlainFloatRangeParts(
+      std::optional<double> start,
+      std::optional<double> end,
+      int precision,
+      bool exclusive_start,
+      bool exclusive_end,
+      bool include_zero
+  );
+  static std::vector<std::string> ScientificFloatRangeParts(
+      std::optional<double> start,
+      std::optional<double> end,
+      int precision,
+      bool exclusive_start,
+      bool exclusive_end
+  );
 };
 
 // Helpers for integer range regex generation. They operate purely on
@@ -5211,24 +5229,53 @@ std::vector<std::string> NumberGenerator::PositiveRangeParts(
   return parts;
 }
 
-std::string NumberGenerator::FloatRangeRegex(
+double NumberGenerator::ScaleBoundByPow10(double value, int exp_delta) {
+  if (value == 0.0 || exp_delta == 0 || !std::isfinite(value)) {
+    return value;
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.15g", value);
+  std::string raw(buf);
+  bool negative = false;
+  size_t idx = 0;
+  if (raw[idx] == '-') {
+    negative = true;
+    idx++;
+  } else if (raw[idx] == '+') {
+    idx++;
+  }
+  int orig_exp = 0;
+  size_t exp_pos = raw.find_first_of("eE", idx);
+  std::string mantissa = (exp_pos == std::string::npos) ? raw.substr(idx) : raw.substr(idx, exp_pos - idx);
+  if (exp_pos != std::string::npos) {
+    orig_exp = std::stoi(raw.substr(exp_pos + 1));
+  }
+  std::string digits;
+  int frac_digits = 0;
+  size_t dot_pos = mantissa.find('.');
+  if (dot_pos == std::string::npos) {
+    digits = mantissa;
+  } else {
+    digits = mantissa.substr(0, dot_pos) + mantissa.substr(dot_pos + 1);
+    frac_digits = static_cast<int>(mantissa.size() - dot_pos - 1);
+  }
+  int64_t total_exp = static_cast<int64_t>(orig_exp) - frac_digits + exp_delta;
+  std::string expr = (negative ? "-" : "") + digits + "e" + std::to_string(total_exp);
+  std::istringstream iss(expr);
+  iss.imbue(std::locale::classic());
+  double result = 0.0;
+  iss >> result;
+  return result;
+}
+
+std::vector<std::string> NumberGenerator::PlainFloatRangeParts(
     std::optional<double> start,
     std::optional<double> end,
     int precision,
     bool exclusive_start,
-    bool exclusive_end
+    bool exclusive_end,
+    bool include_zero
 ) {
-  if (start && end) {
-    if (start.value() > end.value() ||
-        (start.value() == end.value() && (exclusive_start || exclusive_end))) {
-      return "^()$";
-    }
-  }
-
-  if (!start && !end) {
-    return "^-?\\d+(\\.\\d{1," + std::to_string(precision) + "})?$";
-  }
-
   std::vector<std::string> parts;
 
   // Negative values: x is in [start, end] iff -x is in [-end, -start], so the
@@ -5254,16 +5301,18 @@ std::string NumberGenerator::FloatRangeRegex(
     }
   }
 
-  bool zero_allowed =
-      (!start.has_value() || start.value() < 0 || (start.value() == 0 && !exclusive_start)) &&
-      (!end.has_value() || end.value() > 0 || (end.value() == 0 && !exclusive_end));
-  if (zero_allowed) {
-    parts.push_back("0(\\." + SomeZeros(precision) + ")?");
-    // Negative zero written with an all-zero fraction ("-0.0".."-0.000000") also
-    // denotes 0. PositiveRangeParts never emits magnitude 0, so add these forms
-    // explicitly when the range covers the negative side.
-    if (negatives_in_range) {
-      parts.push_back("-0(\\." + SomeZeros(precision) + ")");
+  if (include_zero) {
+    bool zero_allowed =
+        (!start.has_value() || start.value() < 0 || (start.value() == 0 && !exclusive_start)) &&
+        (!end.has_value() || end.value() > 0 || (end.value() == 0 && !exclusive_end));
+    if (zero_allowed) {
+      parts.push_back("0(\\." + SomeZeros(precision) + ")?");
+      // Negative zero written with an all-zero fraction ("-0.0".."-0.000000") also
+      // denotes 0. PositiveRangeParts never emits magnitude 0, so add these forms
+      // explicitly when the range covers the negative side.
+      if (negatives_in_range) {
+        parts.push_back("-0(\\." + SomeZeros(precision) + ")");
+      }
     }
   }
 
@@ -5287,13 +5336,217 @@ std::string NumberGenerator::FloatRangeRegex(
     }
   }
 
+  return parts;
+}
+
+std::vector<std::string> NumberGenerator::ScientificFloatRangeParts(
+    std::optional<double> start,
+    std::optional<double> end,
+    int precision,
+    bool exclusive_start,
+    bool exclusive_end
+) {
+  std::vector<std::string> parts;
+  auto join_alts = [](const std::vector<std::string>& alts) {
+    std::ostringstream os;
+    os << "(";
+    for (size_t i = 0; i < alts.size(); ++i) {
+      if (i > 0) os << "|";
+      os << alts[i];
+    }
+    os << ")";
+    return os.str();
+  };
+
+  bool negatives_in_range = !start.has_value() || start.value() < 0;
+  bool zero_allowed =
+      (!start.has_value() || start.value() < 0 || (start.value() == 0 && !exclusive_start)) &&
+      (!end.has_value() || end.value() > 0 || (end.value() == 0 && !exclusive_end));
+  if (zero_allowed) {
+    parts.push_back("0(\\." + SomeZeros(precision) + ")?[eE][+-]?[1-9]\\d*");
+    if (negatives_in_range) {
+      parts.push_back("-0(\\." + SomeZeros(precision) + ")[eE][+-]?[1-9]\\d*");
+    }
+  }
+
+  // Asymptotic exponent tails for open-ended or zero-adjacent sides.
+  std::optional<int64_t> pos_small_max_k;
+  if ((!start.has_value() || start.value() <= 0.0) && (!end.has_value() || end.value() > 0.0)) {
+    if (!end.has_value()) {
+      parts.push_back("([1-9]\\d*(\\.\\d+)?|0\\.0*[1-9]\\d*)[eE]-0*[1-9]\\d*");
+      pos_small_max_k = -1;
+    } else {
+      int64_t k_max = std::min<int64_t>(
+          -1, static_cast<int64_t>(std::floor(std::log10(*end))) - 7
+      );
+      if (k_max >= -300) {
+        std::string exp_mag = StripAnchors(IntegerRangeRegex(-k_max, std::nullopt));
+        parts.push_back(
+            "([1-9]\\d{0,5}(\\.\\d+)?|0\\.0*[1-9]\\d*)[eE]-0*" + exp_mag
+        );
+        pos_small_max_k = k_max;
+      }
+    }
+  }
+  std::optional<int64_t> pos_large_min_k;
+  if (!end.has_value()) {
+    int64_t k_min = (!start.has_value() || *start <= 0.0)
+                        ? 1
+                        : std::max<int64_t>(
+                              1, static_cast<int64_t>(std::floor(std::log10(*start))) + 1
+                          );
+    std::string exp_mag = StripAnchors(IntegerRangeRegex(k_min, std::nullopt));
+    parts.push_back("[1-9]\\d*(\\.\\d+)?[eE]\\+?0*" + exp_mag);
+    pos_large_min_k = k_min;
+  }
+
+  std::optional<int64_t> neg_small_max_k;
+  if (negatives_in_range && (!end.has_value() || end.value() >= 0.0)) {
+    if (!start.has_value()) {
+      parts.push_back("-([1-9]\\d*(\\.\\d+)?|0\\.0*[1-9]\\d*)[eE]-0*[1-9]\\d*");
+      neg_small_max_k = -1;
+    } else {
+      int64_t k_max = std::min<int64_t>(
+          -1, static_cast<int64_t>(std::floor(std::log10(-*start))) - 7
+      );
+      if (k_max >= -300) {
+        std::string exp_mag = StripAnchors(IntegerRangeRegex(-k_max, std::nullopt));
+        parts.push_back(
+            "-([1-9]\\d{0,5}(\\.\\d+)?|0\\.0*[1-9]\\d*)[eE]-0*" + exp_mag
+        );
+        neg_small_max_k = k_max;
+      }
+    }
+  }
+  std::optional<int64_t> neg_large_min_k;
+  if (!start.has_value()) {
+    int64_t k_min = (!end.has_value() || *end >= 0.0)
+                        ? 1
+                        : std::max<int64_t>(
+                              1, static_cast<int64_t>(std::floor(std::log10(-*end))) + 1
+                          );
+    std::string exp_mag = StripAnchors(IntegerRangeRegex(k_min, std::nullopt));
+    parts.push_back("-[1-9]\\d*(\\.\\d+)?[eE]\\+?0*" + exp_mag);
+    neg_large_min_k = k_min;
+  }
+
+  // Explicit scaled exponents around 0 and around each bound's magnitude.
+  std::vector<int> exp_candidates;
+  auto add_window = [&](int center, int radius) {
+    for (int k = center - radius; k <= center + radius; ++k) {
+      if (k != 0 && k >= -300 && k <= 300) {
+        exp_candidates.push_back(k);
+      }
+    }
+  };
+  add_window(0, 5);
+  if (start.has_value() && *start != 0.0 && std::isfinite(*start)) {
+    add_window(static_cast<int>(std::floor(std::log10(std::abs(*start)))), 3);
+  }
+  if (end.has_value() && *end != 0.0 && std::isfinite(*end)) {
+    add_window(static_cast<int>(std::floor(std::log10(std::abs(*end)))), 3);
+  }
+  std::sort(exp_candidates.begin(), exp_candidates.end());
+  exp_candidates.erase(
+      std::unique(exp_candidates.begin(), exp_candidates.end()), exp_candidates.end()
+  );
+
+  for (int k : exp_candidates) {
+    std::optional<double> scaled_start;
+    if (start.has_value()) {
+      scaled_start = ScaleBoundByPow10(*start, -k);
+      if (!std::isfinite(*scaled_start) || std::abs(*scaled_start) > 1e12) {
+        continue;
+      }
+    }
+    std::optional<double> scaled_end;
+    if (end.has_value()) {
+      scaled_end = ScaleBoundByPow10(*end, -k);
+      if (!std::isfinite(*scaled_end) || std::abs(*scaled_end) > 1e12) {
+        continue;
+      }
+    }
+    // Skip positive/negative side individually if already covered by an asymptotic tail.
+    bool allow_pos = !end.has_value() || *end > 0.0;
+    if (allow_pos && ((pos_small_max_k && k <= *pos_small_max_k) ||
+                      (pos_large_min_k && k >= *pos_large_min_k))) {
+      allow_pos = false;
+    }
+    bool allow_neg = negatives_in_range;
+    if (allow_neg && ((neg_small_max_k && k <= *neg_small_max_k) ||
+                      (neg_large_min_k && k >= *neg_large_min_k))) {
+      allow_neg = false;
+    }
+    if (!allow_pos && !allow_neg) {
+      continue;
+    }
+
+    std::optional<double> eff_start = scaled_start;
+    bool eff_excl_start = exclusive_start;
+    if (!allow_neg && (!eff_start.has_value() || *eff_start < 0.0)) {
+      eff_start = 0.0;
+      eff_excl_start = true;
+    }
+    std::optional<double> eff_end = scaled_end;
+    bool eff_excl_end = exclusive_end;
+    if (!allow_pos && (!eff_end.has_value() || *eff_end > 0.0)) {
+      eff_end = 0.0;
+      eff_excl_end = true;
+    }
+
+    auto scaled_parts = PlainFloatRangeParts(
+        eff_start, eff_end, precision, eff_excl_start, eff_excl_end, /*include_zero=*/false
+    );
+    if (scaled_parts.empty()) {
+      continue;
+    }
+    std::string exp_pat = (k > 0) ? ("\\+?0*" + std::to_string(k)) : ("-0*" + std::to_string(-k));
+    parts.push_back(join_alts(scaled_parts) + "[eE]" + exp_pat);
+  }
+
+  return parts;
+}
+
+std::string NumberGenerator::FloatRangeRegex(
+    std::optional<double> start,
+    std::optional<double> end,
+    int precision,
+    bool exclusive_start,
+    bool exclusive_end
+) {
+  if (start && end) {
+    if (start.value() > end.value() ||
+        (start.value() == end.value() && (exclusive_start || exclusive_end))) {
+      return "^()$";
+    }
+  }
+
+  if (!start && !end) {
+    return "^-?\\d+(\\.\\d{1," + std::to_string(precision) + "})?([eE][+-]?\\d+)?$";
+  }
+
+  std::vector<std::string> base_parts = PlainFloatRangeParts(
+      start, end, precision, exclusive_start, exclusive_end, /*include_zero=*/true
+  );
+  std::vector<std::string> sci_parts =
+      ScientificFloatRangeParts(start, end, precision, exclusive_start, exclusive_end);
+
   std::ostringstream result;
   result << "^(";
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i > 0) {
-      result << "|";
+  bool has_branch = false;
+  if (!base_parts.empty()) {
+    result << "(";
+    for (size_t i = 0; i < base_parts.size(); ++i) {
+      if (i > 0) result << "|";
+      result << base_parts[i];
     }
-    result << parts[i];
+    result << ")([eE][+-]?0+)?";
+    has_branch = true;
+  }
+  for (const auto& sp : sci_parts) {
+    if (has_branch) result << "|";
+    result << sp;
+    has_branch = true;
   }
   result << ")$";
 
