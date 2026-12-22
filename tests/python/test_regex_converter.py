@@ -353,6 +353,10 @@ def test_group_modifiers():
     assert grammar_str == expected_grammar
     assert _is_grammar_accept_string(grammar_str, "abc")
 
+    # Test named capturing group in the Python spelling
+    grammar_str = _regex_to_ebnf("(?P<name>abc)")
+    assert grammar_str == expected_grammar
+
     # Test unsupported group modifiers
     unsupported_regexes = [
         "(?=abc)",  # Positive lookahead
@@ -360,11 +364,23 @@ def test_group_modifiers():
         "(?<=abc)",  # Positive lookbehind
         "(?<!abc)",  # Negative lookbehind
         "(?i)abc",  # Case-insensitive flag
+        "(?P=name)",  # Python named backreference
+        "(?P<name",  # Unterminated group name
+        "(?P",  # Unterminated group modifier
     ]
 
     for regex in unsupported_regexes:
         with pytest.raises(RuntimeError):
             _regex_to_ebnf(regex)
+
+
+@pytest.mark.parametrize(
+    "instance, accepted",
+    [("2026-12", True), ("2026-1", False), ("P<year>2026-12", False), ("<year>2026-12", False)],
+)
+def test_python_named_groups(instance: str, accepted: bool):
+    grammar = xgr.Grammar.from_regex(r"(?P<year>\d{4})-(?P<month>\d{2})")
+    assert _is_grammar_accept_string(grammar, instance) == accepted
 
 
 def test_unmatched_parentheses():

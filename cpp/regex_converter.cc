@@ -282,6 +282,10 @@ void RegexConverter::HandleGroupModifier() {
   if (current_ == end_) {
     RaiseError("Group modifier is not finished.");
   }
+  if (*current_ == 'P' && current_ + 1 != end_ && current_[1] == '<') {
+    // Python spelling of a named capturing group: (?P<name>...) is the same as (?<name>...).
+    ++current_;
+  }
   if (*current_ == ':') {
     // Non-capturing group.
     ++current_;
