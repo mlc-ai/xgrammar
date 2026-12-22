@@ -348,6 +348,41 @@ def test_literal_sibling_type_unsatisfiable(schema, strict_mode):
         xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
 
 
+@pytest.mark.parametrize("strict_mode", [False, True])
+def test_sibling_constraints_beside_enum_const_ref(strict_mode):
+    enum_schema = {"type": "integer", "enum": [1, 2, 30], "maximum": 10}
+    enum_grammar = xgr.Grammar.from_json_schema(json.dumps(enum_schema), strict_mode=strict_mode)
+    assert _is_grammar_accept_string(enum_grammar, "1")
+    assert _is_grammar_accept_string(enum_grammar, "2")
+    assert not _is_grammar_accept_string(enum_grammar, "30")
+
+    with pytest.raises(RuntimeError):
+        xgr.Grammar.from_json_schema(
+            json.dumps({"type": "string", "const": "ABC", "pattern": "^[a-z]+$"}),
+            strict_mode=strict_mode,
+        )
+
+    ref_str_schema = {"$defs": {"s": {"type": "string"}}, "$ref": "#/$defs/s", "maxLength": 2}
+    ref_str_grammar = xgr.Grammar.from_json_schema(
+        json.dumps(ref_str_schema), strict_mode=strict_mode
+    )
+    assert _is_grammar_accept_string(ref_str_grammar, '"ab"')
+    assert not _is_grammar_accept_string(ref_str_grammar, '"abcd"')
+
+    ref_obj_schema = {
+        "$defs": {"o": {"type": "object"}},
+        "$ref": "#/$defs/o",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+    ref_obj_grammar = xgr.Grammar.from_json_schema(
+        json.dumps(ref_obj_schema), strict_mode=strict_mode
+    )
+    assert _is_grammar_accept_string(ref_obj_grammar, '{"a": 1}')
+    assert not _is_grammar_accept_string(ref_obj_grammar, "{}")
+
+
 @pytest.mark.parametrize("keyword", ["const", "enum"])
 @pytest.mark.parametrize("invalid_type", [42, None, [], ["integer", 42], "unknown"])
 def test_literal_sibling_type_invalid(keyword, invalid_type):

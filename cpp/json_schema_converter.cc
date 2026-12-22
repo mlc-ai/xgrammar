@@ -712,6 +712,18 @@ class SchemaParser {
   Result<ConstSpec, SchemaError> ParseConst(const picojson::object& schema);
   Result<EnumSpec, SchemaError> ParseEnum(const picojson::object& schema);
   Result<RefSpec, SchemaError> ParseRef(const picojson::object& schema);
+  Result<picojson::value, SchemaError> ResolveRefValue(const std::string& uri) const;
+  Result<picojson::value, SchemaError> ResolveRefWithSiblings(
+      const picojson::object& schema_obj, std::unordered_set<std::string>* visited_uris
+  ) const;
+  Result<bool, SchemaError> ValueSatisfiesSchema(
+      const picojson::value& val,
+      const picojson::value& schema,
+      std::unordered_set<std::string>* visited_refs
+  ) const;
+  static bool HasSiblingConstraintKeywords(
+      const picojson::object& schema, const std::string& exclude_key
+  );
   Result<AnyOfSpec, SchemaError> ParseAnyOf(
       const picojson::object& schema, const std::string& keyword
   );
@@ -859,6 +871,17 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
   SchemaSpecPtr result;
 
   if (schema_obj.count("$ref")) {
+    if (HasSiblingConstraintKeywords(schema_obj, "$ref")) {
+      std::unordered_set<std::string> visited_uris;
+      auto merged_result = ResolveRefWithSiblings(schema_obj, &visited_uris);
+      if (merged_result.IsErr()) return ResultErr(std::move(merged_result).UnwrapErr());
+      auto merged_value = std::move(merged_result).Unwrap();
+      auto parsed_result = Parse(merged_value, rule_name_hint, default_type);
+      if (parsed_result.IsErr()) return ResultErr(std::move(parsed_result).UnwrapErr());
+      result = std::move(parsed_result).Unwrap();
+      schema_cache_[cache_key] = result;
+      return ResultOk(result);
+    }
     auto ref_result = ParseRef(schema_obj);
     if (ref_result.IsErr()) return ResultErr(std::move(ref_result).UnwrapErr());
     auto ref_spec = std::move(ref_result).Unwrap();
@@ -1554,17 +1577,543 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
   return ResultOk(std::move(spec));
 }
 
+static bool IsSchemaAnnotationOrMetaKey(const std::string& key) {
+  static const std::unordered_set<std::string> kNonConstraintKeys = {
+      "title",
+      "default",
+      "description",
+      "examples",
+      "deprecated",
+      "readOnly",
+      "writeOnly",
+      "$comment",
+      "$schema",
+      "$id",
+      "$anchor",
+      "$dynamicAnchor",
+      "$vocabulary",
+      "$defs",
+      "definitions",
+  };
+  return kNonConstraintKeys.count(key) > 0;
+}
+
+bool SchemaParser::HasSiblingConstraintKeywords(
+    const picojson::object& schema, const std::string& exclude_key
+) {
+  for (const auto& [key, _] : schema) {
+    if (key != exclude_key && !IsSchemaAnnotationOrMetaKey(key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static size_t CountUTF8Codepoints(const std::string& s) {
+  size_t count = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0) != 0x80) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+static std::optional<double> JsonNumberToDouble(const picojson::value& v) {
+  if (v.is<int64_t>()) {
+    return static_cast<double>(v.get<int64_t>());
+  }
+  if (v.is<double>()) {
+    return v.get<double>();
+  }
+  return std::nullopt;
+}
+
+static picojson::object BuildSiblingObjectWithout(
+    const picojson::object& schema, const std::string& excluded_key
+) {
+  picojson::object copy;
+  for (const auto& key : schema.ordered_keys()) {
+    if (key != excluded_key) {
+      copy[key] = schema.at(key);
+    }
+  }
+  return copy;
+}
+
+static Result<picojson::value, SchemaError> MergeSchemaValues(
+    const picojson::value& base_val, const picojson::value& overlay_val
+);
+
+static Result<picojson::value, SchemaError> IntersectTypeValues(
+    const picojson::value& a, const picojson::value& b
+) {
+  auto collect_types = [](const picojson::value& v, std::vector<std::string>* out) -> bool {
+    if (v.is<std::string>()) {
+      out->push_back(v.get<std::string>());
+      return true;
+    }
+    if (v.is<picojson::array>()) {
+      for (const auto& el : v.get<picojson::array>()) {
+        if (!el.is<std::string>()) return false;
+        out->push_back(el.get<std::string>());
+      }
+      return true;
+    }
+    return false;
+  };
+  std::vector<std::string> ta, tb;
+  if (!collect_types(a, &ta) || !collect_types(b, &tb)) {
+    return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "type must be string or array");
+  }
+  auto type_matches = [](const std::string& t, const std::vector<std::string>& set) {
+    for (const auto& s : set) {
+      if (s == t || (t == "integer" && s == "number")) return true;
+    }
+    return false;
+  };
+  std::vector<std::string> intersection;
+  for (const auto& t : ta) {
+    if (type_matches(t, tb) &&
+        std::find(intersection.begin(), intersection.end(), t) == intersection.end()) {
+      intersection.push_back(t);
+    }
+  }
+  for (const auto& t : tb) {
+    if (type_matches(t, ta) &&
+        std::find(intersection.begin(), intersection.end(), t) == intersection.end()) {
+      intersection.push_back(t);
+    }
+  }
+  if (intersection.empty()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "Incompatible types across $ref and sibling schema"
+    );
+  }
+  if (intersection.size() == 1) {
+    return ResultOk(picojson::value(intersection[0]));
+  }
+  picojson::array arr;
+  for (const auto& t : intersection) arr.emplace_back(t);
+  return ResultOk(picojson::value(std::move(arr)));
+}
+
+static Result<picojson::value, SchemaError> MergeSchemaValues(
+    const picojson::value& base_val, const picojson::value& overlay_val
+) {
+  if (base_val.is<bool>()) {
+    if (!base_val.get<bool>()) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "Schema 'false' cannot accept any value"
+      );
+    }
+    return ResultOk(overlay_val);
+  }
+  if (overlay_val.is<bool>()) {
+    if (!overlay_val.get<bool>()) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema, "Schema 'false' cannot accept any value"
+      );
+    }
+    return ResultOk(base_val);
+  }
+  if (!base_val.is<picojson::object>() || !overlay_val.is<picojson::object>()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kInvalidSchema, "Schema should be an object or bool"
+    );
+  }
+
+  const auto& base = base_val.get<picojson::object>();
+  const auto& overlay = overlay_val.get<picojson::object>();
+  picojson::object merged;
+  for (const auto& key : base.ordered_keys()) {
+    merged[key] = base.at(key);
+  }
+
+  for (const auto& key : overlay.ordered_keys()) {
+    const auto& ov = overlay.at(key);
+    if (!merged.count(key)) {
+      merged[key] = ov;
+      continue;
+    }
+    const auto& bv = merged.at(key);
+    if (IsSchemaAnnotationOrMetaKey(key)) {
+      continue;
+    }
+    if (key == "type") {
+      auto t_res = IntersectTypeValues(bv, ov);
+      if (t_res.IsErr()) return ResultErr(std::move(t_res).UnwrapErr());
+      merged[key] = std::move(t_res).Unwrap();
+    } else if (key == "minimum" || key == "exclusiveMinimum") {
+      auto bn = JsonNumberToDouble(bv);
+      auto on = JsonNumberToDouble(ov);
+      if (bn && on && *on > *bn) merged[key] = ov;
+    } else if (key == "maximum" || key == "exclusiveMaximum") {
+      auto bn = JsonNumberToDouble(bv);
+      auto on = JsonNumberToDouble(ov);
+      if (bn && on && *on < *bn) merged[key] = ov;
+    } else if (key == "minLength" || key == "minItems" || key == "minProperties") {
+      if (bv.is<int64_t>() && ov.is<int64_t>() && ov.get<int64_t>() > bv.get<int64_t>()) {
+        merged[key] = ov;
+      }
+    } else if (key == "maxLength" || key == "maxItems" || key == "maxProperties") {
+      if (bv.is<int64_t>() && ov.is<int64_t>() && ov.get<int64_t>() < bv.get<int64_t>()) {
+        merged[key] = ov;
+      }
+    } else if (key == "uniqueItems") {
+      if (bv.is<bool>() && ov.is<bool>()) {
+        merged[key] = picojson::value(bv.get<bool>() || ov.get<bool>());
+      }
+    } else if (key == "required") {
+      if (bv.is<picojson::array>() && ov.is<picojson::array>()) {
+        picojson::array combined = bv.get<picojson::array>();
+        std::unordered_set<std::string> seen;
+        for (const auto& el : combined) {
+          if (el.is<std::string>()) seen.insert(el.get<std::string>());
+        }
+        for (const auto& el : ov.get<picojson::array>()) {
+          if (el.is<std::string>() && !seen.count(el.get<std::string>())) {
+            seen.insert(el.get<std::string>());
+            combined.push_back(el);
+          }
+        }
+        merged[key] = picojson::value(std::move(combined));
+      }
+    } else if (key == "properties" || key == "patternProperties") {
+      if (bv.is<picojson::object>() && ov.is<picojson::object>()) {
+        picojson::object props = bv.get<picojson::object>();
+        const auto& oprops = ov.get<picojson::object>();
+        for (const auto& pname : oprops.ordered_keys()) {
+          if (!props.count(pname)) {
+            props[pname] = oprops.at(pname);
+          } else {
+            auto pm = MergeSchemaValues(props.at(pname), oprops.at(pname));
+            if (pm.IsErr()) return ResultErr(std::move(pm).UnwrapErr());
+            props[pname] = std::move(pm).Unwrap();
+          }
+        }
+        merged[key] = picojson::value(std::move(props));
+      }
+    } else if (key == "additionalProperties" || key == "unevaluatedProperties" || key == "items") {
+      if (bv.is<bool>() && !bv.get<bool>()) {
+        merged[key] = bv;
+      } else if (ov.is<bool>() && !ov.get<bool>()) {
+        merged[key] = ov;
+      } else {
+        auto sm = MergeSchemaValues(bv, ov);
+        if (sm.IsErr()) return ResultErr(std::move(sm).UnwrapErr());
+        merged[key] = std::move(sm).Unwrap();
+      }
+    } else if (key == "allOf") {
+      if (bv.is<picojson::array>() && ov.is<picojson::array>()) {
+        picojson::array combined = bv.get<picojson::array>();
+        for (const auto& el : ov.get<picojson::array>()) combined.push_back(el);
+        merged[key] = picojson::value(std::move(combined));
+      }
+    } else if (key == "enum") {
+      if (bv.is<picojson::array>() && ov.is<picojson::array>()) {
+        picojson::array inter;
+        for (const auto& ev : ov.get<picojson::array>()) {
+          std::string s = ev.serialize();
+          for (const auto& bitem : bv.get<picojson::array>()) {
+            if (bitem.serialize() == s) {
+              inter.push_back(ev);
+              break;
+            }
+          }
+        }
+        if (inter.empty()) {
+          return ResultErr<SchemaError>(
+              SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies combined constraints"
+          );
+        }
+        merged[key] = picojson::value(std::move(inter));
+      }
+    } else if (key == "const") {
+      if (bv.serialize() != ov.serialize()) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsatisfiableSchema, "Conflicting const values"
+        );
+      }
+    } else {
+      merged[key] = ov;
+    }
+  }
+  return ResultOk(picojson::value(std::move(merged)));
+}
+
+Result<bool, SchemaError> SchemaParser::ValueSatisfiesSchema(
+    const picojson::value& val,
+    const picojson::value& schema,
+    std::unordered_set<std::string>* visited_refs
+) const {
+  if (schema.is<bool>()) {
+    return ResultOk(schema.get<bool>());
+  }
+  if (!schema.is<picojson::object>()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kInvalidSchema, "Schema should be an object or bool"
+    );
+  }
+  const auto& obj = schema.get<picojson::object>();
+
+  if (obj.count("$ref")) {
+    if (!obj.at("$ref").is<std::string>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "$ref must be a string");
+    }
+    const std::string& uri = obj.at("$ref").get<std::string>();
+    if (visited_refs->insert(uri).second) {
+      auto target_res = ResolveRefValue(uri);
+      if (target_res.IsErr()) return ResultErr(std::move(target_res).UnwrapErr());
+      auto ok = ValueSatisfiesSchema(val, std::move(target_res).Unwrap(), visited_refs);
+      visited_refs->erase(uri);
+      if (ok.IsErr() || !std::move(ok).Unwrap()) return ok;
+    }
+  }
+
+  if (obj.count("type")) {
+    auto types_res = ParseLiteralTypes(obj);
+    if (types_res.IsErr()) return ResultErr(std::move(types_res).UnwrapErr());
+    if (!ValueMatchesLiteralTypes(val, std::move(types_res).Unwrap())) {
+      return ResultOk(false);
+    }
+  }
+
+  if (obj.count("const")) {
+    if (val.serialize() != obj.at("const").serialize()) {
+      return ResultOk(false);
+    }
+  }
+
+  if (obj.count("enum")) {
+    if (!obj.at("enum").is<picojson::array>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "enum must be an array");
+    }
+    std::string target = val.serialize();
+    bool found = false;
+    for (const auto& candidate : obj.at("enum").get<picojson::array>()) {
+      if (candidate.serialize() == target) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return ResultOk(false);
+  }
+
+  if (obj.count("allOf")) {
+    if (!obj.at("allOf").is<picojson::array>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "allOf must be an array");
+    }
+    for (const auto& sub : obj.at("allOf").get<picojson::array>()) {
+      auto ok = ValueSatisfiesSchema(val, sub, visited_refs);
+      if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+      if (!std::move(ok).Unwrap()) return ResultOk(false);
+    }
+  }
+
+  if (obj.count("anyOf")) {
+    if (!obj.at("anyOf").is<picojson::array>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "anyOf must be an array");
+    }
+    bool any_ok = false;
+    for (const auto& sub : obj.at("anyOf").get<picojson::array>()) {
+      auto ok = ValueSatisfiesSchema(val, sub, visited_refs);
+      if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+      if (std::move(ok).Unwrap()) {
+        any_ok = true;
+        break;
+      }
+    }
+    if (!any_ok) return ResultOk(false);
+  }
+
+  if (obj.count("oneOf")) {
+    if (!obj.at("oneOf").is<picojson::array>()) {
+      return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "oneOf must be an array");
+    }
+    int matched = 0;
+    for (const auto& sub : obj.at("oneOf").get<picojson::array>()) {
+      auto ok = ValueSatisfiesSchema(val, sub, visited_refs);
+      if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+      if (std::move(ok).Unwrap()) ++matched;
+    }
+    if (matched != 1) return ResultOk(false);
+  }
+
+  if (obj.count("not")) {
+    auto ok = ValueSatisfiesSchema(val, obj.at("not"), visited_refs);
+    if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+    if (std::move(ok).Unwrap()) return ResultOk(false);
+  }
+
+  if (auto num = JsonNumberToDouble(val)) {
+    if (obj.count("minimum")) {
+      auto b = JsonNumberToDouble(obj.at("minimum"));
+      if (b && *num < *b) return ResultOk(false);
+    }
+    if (obj.count("exclusiveMinimum")) {
+      auto b = JsonNumberToDouble(obj.at("exclusiveMinimum"));
+      if (b && *num <= *b) return ResultOk(false);
+    }
+    if (obj.count("maximum")) {
+      auto b = JsonNumberToDouble(obj.at("maximum"));
+      if (b && *num > *b) return ResultOk(false);
+    }
+    if (obj.count("exclusiveMaximum")) {
+      auto b = JsonNumberToDouble(obj.at("exclusiveMaximum"));
+      if (b && *num >= *b) return ResultOk(false);
+    }
+    if (obj.count("multipleOf")) {
+      auto m = JsonNumberToDouble(obj.at("multipleOf"));
+      if (m && *m > 0.0) {
+        if (val.is<int64_t>() && obj.at("multipleOf").is<int64_t>() &&
+            obj.at("multipleOf").get<int64_t>() > 0) {
+          if (val.get<int64_t>() % obj.at("multipleOf").get<int64_t>() != 0) {
+            return ResultOk(false);
+          }
+        } else {
+          double rem = std::remainder(*num, *m);
+          if (std::abs(rem) > 1e-9 * std::max(1.0, std::abs(*num))) {
+            return ResultOk(false);
+          }
+        }
+      }
+    }
+  } else if (val.is<std::string>()) {
+    const std::string& s = val.get<std::string>();
+    size_t len = CountUTF8Codepoints(s);
+    if (obj.count("minLength") && obj.at("minLength").is<int64_t>()) {
+      if (static_cast<int64_t>(len) < obj.at("minLength").get<int64_t>()) {
+        return ResultOk(false);
+      }
+    }
+    if (obj.count("maxLength") && obj.at("maxLength").is<int64_t>()) {
+      if (static_cast<int64_t>(len) > obj.at("maxLength").get<int64_t>()) {
+        return ResultOk(false);
+      }
+    }
+    if (obj.count("pattern") && obj.at("pattern").is<std::string>()) {
+      auto fsm_res = GrammarFSMBuilder::Regex(obj.at("pattern").get<std::string>(), false);
+      if (fsm_res.IsOk() && !std::move(fsm_res).Unwrap().AcceptString(s)) {
+        return ResultOk(false);
+      }
+    }
+    if (obj.count("format") && obj.at("format").is<std::string>()) {
+      struct FormatPatternAccess : JSONSchemaConverter {
+        using JSONSchemaConverter::JSONFormatToRegexPattern;
+      };
+      auto fmt_regex =
+          FormatPatternAccess::JSONFormatToRegexPattern(obj.at("format").get<std::string>(), true);
+      if (fmt_regex.has_value()) {
+        auto fsm_res = GrammarFSMBuilder::Regex(*fmt_regex, false);
+        if (fsm_res.IsOk() && !std::move(fsm_res).Unwrap().AcceptString(s)) {
+          return ResultOk(false);
+        }
+      }
+    }
+  } else if (val.is<picojson::array>()) {
+    const auto& arr = val.get<picojson::array>();
+    if (obj.count("minItems") && obj.at("minItems").is<int64_t>()) {
+      if (static_cast<int64_t>(arr.size()) < obj.at("minItems").get<int64_t>()) {
+        return ResultOk(false);
+      }
+    }
+    if (obj.count("maxItems") && obj.at("maxItems").is<int64_t>()) {
+      if (static_cast<int64_t>(arr.size()) > obj.at("maxItems").get<int64_t>()) {
+        return ResultOk(false);
+      }
+    }
+    size_t prefix_count = 0;
+    if (obj.count("prefixItems") && obj.at("prefixItems").is<picojson::array>()) {
+      const auto& pitems = obj.at("prefixItems").get<picojson::array>();
+      prefix_count = pitems.size();
+      for (size_t i = 0; i < arr.size() && i < pitems.size(); ++i) {
+        auto ok = ValueSatisfiesSchema(arr[i], pitems[i], visited_refs);
+        if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+        if (!std::move(ok).Unwrap()) return ResultOk(false);
+      }
+    }
+    if (obj.count("items")) {
+      const auto& items_val = obj.at("items");
+      if (items_val.is<picojson::array>()) {
+        const auto& tuple_items = items_val.get<picojson::array>();
+        prefix_count = tuple_items.size();
+        for (size_t i = 0; i < arr.size() && i < tuple_items.size(); ++i) {
+          auto ok = ValueSatisfiesSchema(arr[i], tuple_items[i], visited_refs);
+          if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+          if (!std::move(ok).Unwrap()) return ResultOk(false);
+        }
+      } else {
+        for (size_t i = prefix_count; i < arr.size(); ++i) {
+          auto ok = ValueSatisfiesSchema(arr[i], items_val, visited_refs);
+          if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+          if (!std::move(ok).Unwrap()) return ResultOk(false);
+        }
+      }
+    }
+  } else if (val.is<picojson::object>()) {
+    const auto& vobj = val.get<picojson::object>();
+    if (obj.count("minProperties") && obj.at("minProperties").is<int64_t>()) {
+      if (static_cast<int64_t>(vobj.size()) < obj.at("minProperties").get<int64_t>()) {
+        return ResultOk(false);
+      }
+    }
+    if (obj.count("maxProperties") && obj.at("maxProperties").is<int64_t>()) {
+      if (static_cast<int64_t>(vobj.size()) > obj.at("maxProperties").get<int64_t>()) {
+        return ResultOk(false);
+      }
+    }
+    if (obj.count("required") && obj.at("required").is<picojson::array>()) {
+      for (const auto& req : obj.at("required").get<picojson::array>()) {
+        if (req.is<std::string>() && !vobj.count(req.get<std::string>())) {
+          return ResultOk(false);
+        }
+      }
+    }
+    const picojson::object* props =
+        (obj.count("properties") && obj.at("properties").is<picojson::object>())
+            ? &obj.at("properties").get<picojson::object>()
+            : nullptr;
+    for (const auto& [k, v] : vobj) {
+      if (props && props->count(k)) {
+        auto ok = ValueSatisfiesSchema(v, props->at(k), visited_refs);
+        if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+        if (!std::move(ok).Unwrap()) return ResultOk(false);
+      } else if (obj.count("additionalProperties")) {
+        auto ok = ValueSatisfiesSchema(v, obj.at("additionalProperties"), visited_refs);
+        if (ok.IsErr()) return ResultErr(std::move(ok).UnwrapErr());
+        if (!std::move(ok).Unwrap()) return ResultOk(false);
+      }
+    }
+  }
+
+  return ResultOk(true);
+}
+
 Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& schema) {
   auto types_result = ParseLiteralTypes(schema);
   if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
   const auto types = std::move(types_result).Unwrap();
-  if (!ValueMatchesLiteralTypes(schema.at("const"), types)) {
+  const auto& val = schema.at("const");
+  if (!ValueMatchesLiteralTypes(val, types)) {
     return ResultErr<SchemaError>(
         SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
     );
   }
+  if (HasSiblingConstraintKeywords(schema, "const")) {
+    picojson::value sibling(BuildSiblingObjectWithout(schema, "const"));
+    std::unordered_set<std::string> visited_refs;
+    auto sat = ValueSatisfiesSchema(val, sibling, &visited_refs);
+    if (sat.IsErr()) return ResultErr(std::move(sat).UnwrapErr());
+    if (!std::move(sat).Unwrap()) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsatisfiableSchema,
+          "const value does not satisfy sibling schema constraints"
+      );
+    }
+  }
   ConstSpec spec;
-  spec.json_value = schema.at("const").serialize();
+  spec.json_value = val.serialize();
   return ResultOk(std::move(spec));
 }
 
@@ -1580,14 +2129,29 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   auto types_result = ParseLiteralTypes(schema);
   if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
   const auto types = std::move(types_result).Unwrap();
+  const bool check_siblings = HasSiblingConstraintKeywords(schema, "enum");
+  picojson::value sibling =
+      check_siblings ? picojson::value(BuildSiblingObjectWithout(schema, "enum"))
+                     : picojson::value();
+  size_t type_matches = 0;
   for (const auto& value : enum_array) {
-    if (ValueMatchesLiteralTypes(value, types)) {
-      spec.json_values.push_back(value.serialize());
+    if (!ValueMatchesLiteralTypes(value, types)) {
+      continue;
     }
+    ++type_matches;
+    if (check_siblings) {
+      std::unordered_set<std::string> visited_refs;
+      auto sat = ValueSatisfiesSchema(value, sibling, &visited_refs);
+      if (sat.IsErr()) return ResultErr(std::move(sat).UnwrapErr());
+      if (!std::move(sat).Unwrap()) continue;
+    }
+    spec.json_values.push_back(value.serialize());
   }
   if (spec.json_values.empty()) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+        SchemaErrorType::kUnsatisfiableSchema,
+        type_matches == 0 ? "No enum value satisfies type"
+                          : "No enum value satisfies sibling schema constraints"
     );
   }
   return ResultOk(std::move(spec));
@@ -1626,6 +2190,78 @@ static std::string UnescapeJSONPointerToken(std::string token) {
     }
   }
   return token;
+}
+
+Result<picojson::value, SchemaError> SchemaParser::ResolveRefValue(const std::string& uri) const {
+  if (uri == "#") {
+    return ResultOk(root_schema_);
+  }
+  if (uri.size() < 2 || uri[0] != '#' || uri[1] != '/') {
+    return ResultOk(picojson::value(true));
+  }
+  std::vector<std::string> parts;
+  std::string pointer = PercentDecode(uri.substr(2));
+  for (size_t start = 0;;) {
+    size_t end = pointer.find('/', start);
+    std::string part =
+        pointer.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    parts.push_back(UnescapeJSONPointerToken(part));
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+
+  auto current = std::cref(root_schema_);
+  for (const auto& p : parts) {
+    if (current.get().is<picojson::object>()) {
+      if (!current.get().contains(p)) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kInvalidSchema, "Cannot find field '" + p + "' in " + uri
+        );
+      }
+      current = current.get().get(p);
+    } else if (current.get().is<picojson::array>()) {
+      const auto& array = current.get().get<picojson::array>();
+      size_t index = 0;
+      const auto [end_ptr, error] = std::from_chars(p.data(), p.data() + p.size(), index);
+      if (p.empty() || (p.size() > 1 && p[0] == '0') || error != std::errc{} ||
+          end_ptr != p.data() + p.size() || index >= array.size()) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kInvalidSchema, "Cannot find array index '" + p + "' in " + uri
+        );
+      }
+      current = std::cref(array[index]);
+    } else {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kInvalidSchema, "Cannot find field '" + p + "' in " + uri
+      );
+    }
+  }
+  return ResultOk(current.get());
+}
+
+Result<picojson::value, SchemaError> SchemaParser::ResolveRefWithSiblings(
+    const picojson::object& schema_obj, std::unordered_set<std::string>* visited_uris
+) const {
+  if (!schema_obj.at("$ref").is<std::string>()) {
+    return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "$ref must be a string");
+  }
+  const std::string& uri = schema_obj.at("$ref").get<std::string>();
+  picojson::object overlay = BuildSiblingObjectWithout(schema_obj, "$ref");
+  if (!visited_uris->insert(uri).second) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kInvalidSchema, "Circular $ref with sibling constraints: " + uri
+    );
+  }
+  auto target_res = ResolveRefValue(uri);
+  if (target_res.IsErr()) return ResultErr(std::move(target_res).UnwrapErr());
+  picojson::value target_val = std::move(target_res).Unwrap();
+  if (target_val.is<picojson::object>() && target_val.get<picojson::object>().count("$ref")) {
+    auto nested_res = ResolveRefWithSiblings(target_val.get<picojson::object>(), visited_uris);
+    if (nested_res.IsErr()) return ResultErr(std::move(nested_res).UnwrapErr());
+    target_val = std::move(nested_res).Unwrap();
+  }
+  visited_uris->erase(uri);
+  return MergeSchemaValues(target_val, picojson::value(std::move(overlay)));
 }
 
 Result<SchemaSpecPtr, SchemaError> SchemaParser::ResolveRef(
