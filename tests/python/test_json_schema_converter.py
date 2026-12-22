@@ -356,6 +356,76 @@ def test_literal_sibling_type_invalid(keyword, invalid_type):
         xgr.Grammar.from_json_schema(schema)
 
 
+@pytest.mark.parametrize("strict_mode", [False, True])
+@pytest.mark.parametrize(
+    "schema,accepted,rejected",
+    [
+        ({"type": "integer", "enum": [1, 2, 30], "maximum": 10}, ["1", "2"], ["30"]),
+        (
+            {"enum": [-2, -1.5, -1, 0, 0.5], "minimum": -1.5, "exclusiveMaximum": 0},
+            ["-1.5", "-1"],
+            ["-2", "0", "0.5"],
+        ),
+        (
+            {
+                "type": ["integer", "null"],
+                "enum": [1, 1.5, 2, 3, None],
+                "exclusiveMinimum": 1,
+                "maximum": 2,
+            },
+            ["2", "null"],
+            ["1", "1.5", "3"],
+        ),
+        (
+            {"enum": [1, True, "x", None], "minimum": 2, "maximum": 0},
+            ["true", '"x"', "null"],
+            ["1"],
+        ),
+        # Converting the integers to double would merge these two distinct values.
+        (
+            {"enum": [2**53, 2**53 + 1], "exclusiveMinimum": float(2**53)},
+            [str(2**53 + 1)],
+            [str(2**53)],
+        ),
+    ],
+)
+def test_enum_sibling_numeric_bounds(schema, accepted, rejected, strict_mode):
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=strict_mode)
+    for text in accepted:
+        assert _is_grammar_accept_string(grammar, text)
+    for text in rejected:
+        assert not _is_grammar_accept_string(grammar, text)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"const": 2.5, "exclusiveMinimum": 2.5},
+        {"const": 0, "exclusiveMaximum": 0},
+        {"type": "integer", "enum": [1, 2.5], "minimum": 1.5},
+        {"enum": [2**53 + 1], "maximum": 2**53},
+    ],
+)
+def test_literal_sibling_numeric_bounds_unsatisfiable(schema):
+    with pytest.raises(RuntimeError, match="numeric bounds"):
+        xgr.Grammar.from_json_schema(schema)
+
+
+def test_const_sibling_numeric_bounds():
+    check_schema_with_instance({"const": 2, "minimum": 2, "maximum": 2}, "2")
+    check_schema_with_instance({"const": 2**63 - 1, "exclusiveMaximum": 1e20}, str(2**63 - 1))
+    check_schema_with_instance({"const": -(2**63), "exclusiveMinimum": -1e20}, str(-(2**63)))
+    check_schema_with_instance({"const": False, "minimum": 1}, "false")
+
+
+@pytest.mark.parametrize("keyword", ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"])
+def test_literal_sibling_numeric_bounds_invalid(keyword):
+    with pytest.raises(RuntimeError, match=keyword):
+        xgr.Grammar.from_json_schema({"const": 1, keyword: "bad"})
+    with pytest.raises(RuntimeError, match=keyword):
+        xgr.Grammar.from_json_schema({"enum": ["x"], keyword: True})
+
+
 @pytest.mark.parametrize(
     "keyword, literal_key, use_ref",
     [

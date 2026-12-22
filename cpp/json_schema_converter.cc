@@ -364,6 +364,59 @@ bool ValueMatchesLiteralTypes(
          });
 }
 
+// picojson's get<double>() converts an integer in place, which can round a literal before
+// serialization. Keep integers exact even when the other operand is a floating-point bound.
+bool NumericLess(const picojson::value& lhs, const picojson::value& rhs) {
+  const bool lhs_int = lhs.is<int64_t>();
+  if (lhs_int == rhs.is<int64_t>()) {
+    return lhs_int ? lhs.get<int64_t>() < rhs.get<int64_t>()
+                   : lhs.get<double>() < rhs.get<double>();
+  }
+  const int64_t i = (lhs_int ? lhs : rhs).get<int64_t>();
+  const double d = (lhs_int ? rhs : lhs).get<double>();
+  // Check the int64 range before converting. Within it, i < d iff i < ceil(d), and
+  // d < i iff floor(d) < i.
+  if (d >= 0x1p63) return lhs_int;
+  if (d < -0x1p63) return !lhs_int;
+  return lhs_int ? i < static_cast<int64_t>(std::ceil(d)) : static_cast<int64_t>(std::floor(d)) < i;
+}
+
+struct LiteralNumericBounds {
+  const picojson::value* minimum = nullptr;
+  const picojson::value* maximum = nullptr;
+  const picojson::value* exclusive_minimum = nullptr;
+  const picojson::value* exclusive_maximum = nullptr;
+
+  bool Matches(const picojson::value& value) const {
+    // Even contradictory bounds leave non-numeric members of a mixed enum untouched.
+    if (!IsNumericValue(value)) return true;
+    return (!minimum || !NumericLess(value, *minimum)) &&
+           (!maximum || !NumericLess(*maximum, value)) &&
+           (!exclusive_minimum || NumericLess(*exclusive_minimum, value)) &&
+           (!exclusive_maximum || NumericLess(value, *exclusive_maximum));
+  }
+};
+
+Result<LiteralNumericBounds, SchemaError> ParseLiteralBounds(const picojson::object& schema) {
+  LiteralNumericBounds bounds;
+  for (const auto& [keyword, target] : {
+           std::pair{"minimum", &bounds.minimum},
+           std::pair{"maximum", &bounds.maximum},
+           std::pair{"exclusiveMinimum", &bounds.exclusive_minimum},
+           std::pair{"exclusiveMaximum", &bounds.exclusive_maximum},
+       }) {
+    auto it = schema.find(keyword);
+    if (it == schema.end()) continue;
+    if (!IsNumericValue(it->second)) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kInvalidSchema, std::string(keyword) + " must be a number"
+      );
+    }
+    *target = &it->second;
+  }
+  return ResultOk(bounds);
+}
+
 bool IsRangeWidthOverCap(int64_t start, int64_t end, int64_t cap) {
   uint64_t cap_u = static_cast<uint64_t>(cap);
   if (start <= 0 && end >= 0) {
@@ -1558,13 +1611,21 @@ Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& 
   auto types_result = ParseLiteralTypes(schema);
   if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
   const auto types = std::move(types_result).Unwrap();
-  if (!ValueMatchesLiteralTypes(schema.at("const"), types)) {
+  auto bounds = ParseLiteralBounds(schema);
+  if (bounds.IsErr()) return ResultErr(std::move(bounds).UnwrapErr());
+  const auto& value = schema.at("const");
+  if (!ValueMatchesLiteralTypes(value, types)) {
     return ResultErr<SchemaError>(
         SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy type"
     );
   }
+  if (!bounds.ValueRef().Matches(value)) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "const value does not satisfy numeric bounds"
+    );
+  }
   ConstSpec spec;
-  spec.json_value = schema.at("const").serialize();
+  spec.json_value = value.serialize();
   return ResultOk(std::move(spec));
 }
 
@@ -1580,14 +1641,21 @@ Result<EnumSpec, SchemaError> SchemaParser::ParseEnum(const picojson::object& sc
   auto types_result = ParseLiteralTypes(schema);
   if (types_result.IsErr()) return ResultErr(std::move(types_result).UnwrapErr());
   const auto types = std::move(types_result).Unwrap();
+  auto bounds = ParseLiteralBounds(schema);
+  if (bounds.IsErr()) return ResultErr(std::move(bounds).UnwrapErr());
+  bool matched_type = false;
   for (const auto& value : enum_array) {
-    if (ValueMatchesLiteralTypes(value, types)) {
+    if (!ValueMatchesLiteralTypes(value, types)) continue;
+    matched_type = true;
+    if (bounds.ValueRef().Matches(value)) {
       spec.json_values.push_back(value.serialize());
     }
   }
   if (spec.json_values.empty()) {
     return ResultErr<SchemaError>(
-        SchemaErrorType::kUnsatisfiableSchema, "No enum value satisfies type"
+        SchemaErrorType::kUnsatisfiableSchema,
+        matched_type ? "No enum value satisfies type and numeric bounds"
+                     : "No enum value satisfies type"
     );
   }
   return ResultOk(std::move(spec));
