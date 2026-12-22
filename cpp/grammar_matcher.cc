@@ -841,10 +841,14 @@ bool GrammarMatcher::Impl::CanAcceptStopTokenAsTerminal(int32_t token_id) {
   }
   const auto& token = decoded_vocab[token_id];
   int num_advanced = 0;
+  // The stop token's text is not part of the output, so a character class such as [^\n] must not
+  // count it as content. Only a grammar that spells the token out can consume it.
+  scan_literal_bytes_only_ = true;
   while (num_advanced < static_cast<int>(token.size()) &&
          Advance(static_cast<uint8_t>(token[num_advanced]))) {
     ++num_advanced;
   }
+  scan_literal_bytes_only_ = false;
   if (!atomic_success && !has_char_budget_rules_ && num_advanced < static_cast<int>(token.size())) {
     int32_t mid_token_row = FindMidTokenExcludeEdgeRow(num_advanced, token_id);
     if (mid_token_row > 0) {

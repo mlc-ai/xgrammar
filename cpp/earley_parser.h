@@ -404,6 +404,10 @@ class EarleyParser {
    * the matcher for accepts that follow an enforcing mask computation. */
   bool skip_expired_states_ = false;
 
+  /*! \brief Whether only bytes spelled out in the grammar are scanned, not character classes.
+   * Enabled by the matcher when it tries a stop token as grammar content. */
+  bool scan_literal_bytes_only_ = false;
+
   /*! \brief Whether any rule of the grammar has a token budget. */
   bool has_budget_rules_ = false;
 
