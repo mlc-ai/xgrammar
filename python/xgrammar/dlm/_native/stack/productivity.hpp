@@ -17,18 +17,15 @@ struct Productivity {
   std::string reason = "not prepared";
   std::vector<ReturnSummary> pc;
   std::vector<uint8_t> phase;
-  double cold_ms = 0;
   uint64_t work = 0;
 };
 Productivity derive_productivity(const Program& p, const Vocabulary& v) {
-  auto begin = xgrammar::dlm::ObservationTime();
   Productivity out;
   const U n = p.nodes.size();
   auto finish = [&](const char* reason) {
     if (out.valid && !p.specs.empty())
       out.env_completion = std::make_shared<const CompletionCertificates>(p);
     out.reason = reason;
-    out.cold_ms = ms(begin);
     return std::move(out);
   };
   // Every suffix must have one net depth change. Alternatives may have

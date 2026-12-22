@@ -39,6 +39,10 @@ class BlockCommit:
 
 
 class BlockDecoder:
+    """One model-independent, transactional grammar cursor."""
+
+    in_thought = False
+
     def __init__(self, grammar, cursor, *, stop_at_eos=False):
         self.grammar, self.cursor = grammar, cursor
         self.stop_at_eos = stop_at_eos
@@ -55,18 +59,14 @@ class BlockDecoder:
         final = require_complete or future == 0
         if final or future > horizon:
             return self._prepare(horizon, final)
-        # The Kimi section is accepting before the host's physical stop consumes one slot.
-        suffix = future - int(self.grammar.output_format == "kimi_tool_call")
+        # An already-accepting tool section still needs space for the host's physical stop.
+        suffix = future - int(self.grammar.answer_start is not None)
         return self._prepare(horizon, False, suffix)
 
     def _prepare(self, horizon, require_complete, future=None):
         if self.closed or self.complete or self.prepared is not None:
             raise RuntimeError("decoder is closed, complete, or already has an open block")
-        self.prepared = (
-            self.cursor.prepare_cpu(horizon, final=require_complete)
-            if future is None
-            else self.cursor.prepare_cpu(horizon, final=require_complete, future=future)
-        )
+        self.prepared = self.cursor.prepare_cpu(horizon, final=require_complete, future=future)
         self.final = require_complete
         return self
 
@@ -171,6 +171,61 @@ class BlockDecoder:
             return True
         return prepared.window.admits_proposal(tokens, [local[t] for t in reserved if t in local])
 
+    @staticmethod
+    def _proposal(scores, proposal):
+        if proposal.shape != scores.shape[:1] or proposal.device != scores.device:
+            raise ValueError("proposal must match the score horizon and device")
+        if proposal.dtype not in (torch.int32, torch.int64):
+            raise TypeError("proposal must contain int32 or int64 token IDs")
+        return proposal.long()
+
+    def seal(self, scores, proposal, reserved=(), *, mask_token_id=None, log_softmax_on_miss=False):
+        """Return (resolved tensor, physical tape, commit ticket) without advancing state.
+
+        With a mask ID, unmasked positions are fixed. Without a mask ID, a
+        complete invalid draft can be replaced by the highest scoring legal tape.
+        Indexed tool calls need one physical stop in the final window.
+        """
+        if self.prepared is None:
+            raise RuntimeError("prepare a block before sealing")
+        self._check_scores(scores)
+        proposal = self._proposal(scores, proposal)
+        tape = proposal.tolist()
+        fixed = None
+        if (
+            self.final
+            and self.grammar.answer_start is not None
+            and self.grammar.stop_token_ids[0] not in tape
+        ):
+            proposal = proposal.clone()
+            proposal[-1] = self.grammar.stop_token_ids[0]
+            fixed = torch.zeros_like(proposal, dtype=torch.bool)
+            fixed[-1] = True
+        elif mask_token_id is not None and mask_token_id in tape:
+            fixed = proposal != mask_token_id
+        else:
+            try:
+                if any(t in reserved for t in tape):
+                    raise ValueError("a reserved token cannot be committed")
+                return proposal, tape, self.preview_commit(tape)
+            except ValueError:
+                if mask_token_id is not None:
+                    raise
+        if log_softmax_on_miss:
+            scores = scores.log_softmax(dim=-1)
+        tokens = self.maximize(
+            scores, reserved, fixed_tokens=proposal if fixed is not None else None, fixed_mask=fixed
+        )
+        tape = tokens.tolist()
+        return tokens, tape, self.preview_commit(tape)
+
+    def replay(self, token_ids):
+        """Restore one already-emitted block after preemption, without planning it again."""
+        if self.closed or self.complete or self.prepared is not None:
+            raise RuntimeError("cannot replay into a closed, complete or active decoder")
+        self.cursor._check_window(len(token_ids), False)
+        return self._commit_state(*self._replay_tokens(token_ids, len(token_ids), False))
+
     def _replay(self, tape):
         if self.prepared is None:
             raise RuntimeError("prepare a block before committing")
@@ -190,11 +245,9 @@ class BlockDecoder:
         else:
             state = self.cursor.preview(tokens)
             ended = any(t in stops for t in tokens)
-        if final and not ended and self.grammar.output_format == "kimi_tool_call":
+        if final and not ended and self.grammar.answer_start is not None:
             pad = self.cursor.local_ids[self.grammar.stop_token_ids[0]]
-            ended = bool(
-                self.cursor.session.token_target(self.grammar._stack.vocabulary, state, pad)
-            )
+            ended = bool(self.cursor.replay(state, (pad,)))
         if final and not ended:
             raise ValueError("a final block requires an admitted stop token")
         return state, ended

@@ -15,35 +15,18 @@ struct TokenGroups {
   std::vector<TokenSet> values;
   std::unordered_multimap<uint64_t, U> hashes;
   U intern(std::vector<U> tokens) {
-    // Token IDs have a bounded integer domain. Large selectors do not need
-    // comparison sorting (often repeated for the same string membership).
-    // Keep the generic sparse-ID path for small or non-vocabulary inputs.
-    U maximum = tokens.size() >= 4096 ? *std::max_element(tokens.begin(), tokens.end()) : NONE;
-    if (maximum < 1000000) {
-      std::vector<uint64_t> bits(size_t(maximum) / 64 + 1, 0);
-      for (U token : tokens) bits[token / 64] |= uint64_t(1) << (token % 64);
-      size_t count = 0;
-      for (size_t word = 0; word < bits.size(); ++word) {
-        auto remaining = bits[word];
-        while (remaining) {
-          const U bit = fa_decode::choice_frontier::LeastBit(remaining);
-          tokens[count++] = U(word * 64) + bit;
-          remaining &= remaining - 1;
-        }
-      }
-      tokens.resize(count);
-    } else {
-      std::sort(tokens.begin(), tokens.end());
-      tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
-    }
+    sort_token_ids(tokens);
     return intern_sorted(std::move(tokens));
   }
   U intern_sorted(std::vector<U> tokens) {
     return intern_shared(std::make_shared<const std::vector<U>>(std::move(tokens)));
   }
   U intern_shared(TokenSet tokens) {
-    uint64_t key =
-        hash_bytes(reinterpret_cast<const uint8_t*>(tokens->data()), tokens->size() * sizeof(U));
+    const uint64_t key = token_set_key(*tokens);
+    return intern_shared_key(std::move(tokens), key);
+  }
+  // The key only narrows the lookup. Compare exact token IDs before reuse.
+  U intern_shared_key(TokenSet tokens, uint64_t key) {
     auto range = hashes.equal_range(key);
     for (auto i = range.first; i != range.second; ++i)
       if (values[i->second] == tokens || *values[i->second] == *tokens) return i->second;
@@ -129,9 +112,7 @@ struct TokenProgram {
   U source_group_count = 0, pad_group = 0, empty_piece_group = 0;
   std::vector<U> atom_groups;
   std::vector<std::vector<U>> selector_atoms;
-  double partition_cold_ms = 0;
-  double cold_ms = 0;
-  uint64_t trie_visits = 0, symbol_work = 0;
+  uint64_t trie_visits = 0;
   static uint64_t key(U pc, U node) { return (uint64_t(pc) << 32) | node; }
   U find(U pc, U node) const {
     auto it = lookup.find(key(pc, node));
@@ -140,7 +121,7 @@ struct TokenProgram {
   }
 };
 #include "selector_partition.hpp"
-Symbols symbol_close(const Program& p, Symbols seeds, uint64_t& work) {
+Symbols symbol_close(const Program& p, Symbols seeds) {
   if (seeds.empty()) return {};  // Avoid allocating a deque for an empty closure.
   std::deque<Symbol> q(seeds.begin(), seeds.end());
   std::set<Symbol> seen, out;
@@ -149,7 +130,6 @@ Symbols symbol_close(const Program& p, Symbols seeds, uint64_t& work) {
     q.pop_front();
     if (!seen.insert(t).second) continue;
     require(seen.size() < 100000, "symbolic epsilon-closure cap");
-    ++work;
     require(t.push.size() <= 1024 && t.ops.size() <= 4096, "symbolic instruction cap");
     if (t.pc == -1) {
       if (t.push.empty()) {
@@ -177,7 +157,7 @@ Symbols symbol_close(const Program& p, Symbols seeds, uint64_t& work) {
     for (const auto& [x, op] : n.choices) {
       auto a = t;
       a.pc = x;
-      if (op.kind != 4) a.ops.push_back(op);
+      if (op.kind != Op::Semantic) a.ops.push_back(op);
       q.push_back(std::move(a));
     }
     if (n.accept) {
@@ -189,7 +169,7 @@ Symbols symbol_close(const Program& p, Symbols seeds, uint64_t& work) {
   }
   return {out.begin(), out.end()};
 }
-Symbols symbol_byte(const Program& p, const Symbols& input, uint8_t byte, uint64_t& work) {
+Symbols symbol_byte(const Program& p, const Symbols& input, uint8_t byte) {
   Symbols ready, needs_close;
   for (const auto& t : input) {
     if (t.pc < 0) continue;
@@ -209,7 +189,7 @@ Symbols symbol_byte(const Program& p, const Symbols& input, uint8_t byte, uint64
         ready.push_back(std::move(a));
     }
   }
-  auto closed = symbol_close(p, std::move(needs_close), work);
+  auto closed = symbol_close(p, std::move(needs_close));
   ready.insert(ready.end(), closed.begin(), closed.end());
   std::sort(ready.begin(), ready.end());
   ready.erase(std::unique(ready.begin(), ready.end()), ready.end());
@@ -247,7 +227,6 @@ struct SymbolByteMemo {
 std::shared_ptr<const TokenProgram> compile_tokens(
     std::shared_ptr<const Program> p, std::shared_ptr<const Vocabulary> v
 ) {
-  auto begin = xgrammar::dlm::ObservationTime();
   auto out = std::make_shared<TokenProgram>();
   out->program = p;
   out->vocab = v;
@@ -302,8 +281,7 @@ std::shared_ptr<const TokenProgram> compile_tokens(
     U found = symbolic_bytes.get(state, byte);
     if (found != NONE) return found;
     require(symbolic_bytes.entries < 8000000, "cold symbolic-byte cache cap");
-    U result =
-        intern_symbols(symbol_byte(*p, symbolic_states[state].ready, byte, out->symbol_work));
+    U result = intern_symbols(symbol_byte(*p, symbolic_states[state].ready, byte));
     symbolic_bytes.put(state, byte, result);
     return result;
   };
@@ -317,6 +295,7 @@ std::shared_ptr<const TokenProgram> compile_tokens(
   };
   // Initial closure depends on PC, not the residual trie root. Cache its
   // interned symbolic state once for this cold compilation.
+  LexicalContext lexical;
   std::vector<U> initial_states(p->nodes.size(), NONE);
   // At most 4 bytes per trie node (the vocabulary caps nodes at 4M).
   // This cold-only table also records which RETURN cross-product was seeded.
@@ -326,15 +305,35 @@ std::shared_ptr<const TokenProgram> compile_tokens(
     if (!p->nodes[pc].bytes.empty()) request(pc, 0);
   for (U r : out->returns) request(r, 0);
   request(p->root, 0);
+  // Initial rows are unique per PC and independent. Preserve the serial
+  // order of symbol IDs, trie traversal and return-row insertion. Process a
+  // bounded slice at a time, leaving dynamically discovered rows lazy.
+  constexpr U kSlice = 256;
+  const U roots = out->rows.size();
+  std::vector<Symbols> initial;
   for (U row_id = 0; row_id < out->rows.size(); ++row_id) {
     U pc = out->rows[row_id].pc, root = out->rows[row_id].node;
     struct Job {
       U node, state;
     };
     std::vector<Job> todo;
-    if (initial_states[pc] == NONE)
-      initial_states[pc] =
-          intern_symbols(symbol_close(*p, {Symbol{I(pc), 0, 0, {}, {}}}, out->symbol_work));
+    if (row_id < roots && roots >= kSlice) {
+      const U offset = row_id % kSlice;
+      if (offset == 0) {
+        const U count = std::min(kSlice, roots - row_id);
+        initial.resize(count);
+        auto compute = [&](size_t first, size_t last) {
+          for (size_t i = first; i < last; ++i) {
+            const U start = out->rows[row_id + i].pc;
+            initial[i] = symbol_close(*p, {Symbol{I(start), 0, 0, {}, {}}});
+          }
+        };
+        fa_decode::planner_parallel::SharedTeam().For(count, 16, compute);
+      }
+      initial_states[pc] = intern_symbols(std::move(initial[offset]));
+    } else if (initial_states[pc] == NONE) {
+      initial_states[pc] = intern_symbols(symbol_close(*p, {Symbol{I(pc), 0, 0, {}, {}}}));
+    }
     todo.push_back({root, initial_states[pc]});
     auto bind_return = [&](U node) {
       U& group = residual_groups[node];
@@ -352,23 +351,28 @@ std::shared_ptr<const TokenProgram> compile_tokens(
     };
     if (root == 0 && v->trie.size() >= 8192) {
       std::vector<U> real;
-      if (auto projection = project_lexical_row(*p, pc, *v, real)) {
+      if (auto projection = project_lexical_row(*p, pc, *v, real, lexical)) {
         out->trie_visits += projection->visits;
         require(out->trie_visits < 100000000, "cold token-trie work cap");
-        std::map<U, TokenSet> groups;
+        std::map<U, U> groups;
         for (U state : projection->encounter) {
           I bound = projection->table[state][256] ? -1 : I(real[state]);
           U symbolic = intern_symbols({Symbol{bound, 0, 0, {}, {}}});
           if (!projection->members[state]->empty())
-            groups.emplace(symbolic_states[symbolic].ready_id, projection->members[state]);
+            groups.emplace(symbolic_states[symbolic].ready_id, state);
         }
         std::vector<TokenResidual> residuals;
         for (U node : projection->returns)
           residuals.push_back({node, bind_return(node), Symbol{-1, 0, 0, {}, {}}});
         auto& row = out->rows[row_id];
         row.residual = std::move(residuals);
-        for (const auto& [ready, members] : groups)
-          row.emit.push_back({out->groups.intern_shared(members), ready_sets[ready]});
+        for (const auto& [ready, state] : groups)
+          row.emit.push_back(
+              {out->groups.intern_shared_key(
+                   projection->members[state], projection->member_keys[state]
+               ),
+               ready_sets[ready]}
+          );
         continue;
       }
     }
@@ -404,171 +408,5 @@ std::shared_ptr<const TokenProgram> compile_tokens(
     out->rows[row_id].residual = std::move(residuals);
   }
   compile_selector_partition(*out);
-  out->cold_ms = ms(begin);
-  return out;
-}
-void put_symbol(Writer& w, const Symbol& e) {
-  w.i(e.pc);
-  w.i(e.delta);
-  w.i(e.minimum);
-  w.u(e.push.size());
-  for (U x : e.push) w.u(x);
-  w.u(e.ops.size());
-  for (const auto& op : e.ops) put_op(w, op);
-}
-Symbol read_symbol(Reader& r, const Program& p) {
-  Symbol e;
-  e.pc = r.i();
-  e.delta = r.i();
-  e.minimum = r.i();
-  require(
-      e.pc >= -1 && e.pc < I(p.nodes.size()) && e.minimum <= 0 && e.minimum <= e.delta &&
-          e.delta >= -1048576 && e.delta <= 1048576 && e.minimum >= -1048576,
-      "invalid token effect"
-  );
-  for (U k = r.count(1024); k; --k) {
-    U pc = r.u();
-    require(pc < p.nodes.size(), "invalid token PUSH");
-    e.push.push_back(pc);
-  }
-  for (U k = r.count(4096); k; --k) {
-    Op op = get_op(r);
-    require(op.kind < 4 && op.spec < p.specs.size(), "invalid token choice");
-    if (op.kind == 1 || op.kind == 2)
-      require(op.field >= 0 && U(op.field) < p.specs[op.spec].fields, "invalid token field");
-    else
-      require(op.field == -1, "invalid token sentinel");
-    e.ops.push_back(op);
-  }
-  require(e.pc != -1 || e.push.empty(), "invalid residual PUSH");
-  return e;
-}
-uint64_t program_identity(const Program& p) {
-  auto b = export_program(p);
-  return hash_bytes(b.b.data(), b.b.size());
-}
-Blob dump_token_program(const TokenProgram& t) {
-  Writer w;
-  w.magic(t.scoped_returns ? "NSTOK004" : "NSTOK003");
-  w.q(program_identity(*t.program));
-  w.q(t.vocab->fingerprint);
-  w.u(t.vocab->count);
-  w.u(t.groups.values.size());
-  for (const auto& g : t.groups.values) {
-    w.u(g->size());
-    for (U x : *g) w.u(x);
-  }
-  w.u(t.rows.size());
-  for (const auto& row : t.rows) {
-    w.u(row.pc);
-    w.u(row.node);
-    w.u(row.emit.size());
-    for (const auto& e : row.emit) {
-      w.u(e.group);
-      w.u(e.effects.size());
-      for (const auto& s : e.effects) put_symbol(w, s);
-    }
-    w.u(row.residual.size());
-    for (const auto& e : row.residual) {
-      w.u(e.node);
-      w.u(e.terminal_group);
-      put_symbol(w, e.effect);
-    }
-  }
-  put_selector_partition(w, t);
-  w.q(hash_bytes(w.b.data(), w.b.size()));
-  return w;
-}
-std::shared_ptr<const TokenProgram> load_tokens(
-    std::shared_ptr<const Program> p,
-    std::shared_ptr<const Vocabulary> v,
-    const void* data,
-    size_t len
-) {
-  Reader r(data, len);
-  const bool scoped = r.n - r.k >= 8 && std::memcmp(r.p + r.k, "NSTOK004", 8) == 0;
-  r.magic(scoped ? "NSTOK004" : "NSTOK003");
-  require(
-      r.q() == program_identity(*p) && r.q() == v->fingerprint && r.u() == v->count,
-      "token artifact program/vocabulary identity mismatch"
-  );
-  auto out = std::make_shared<TokenProgram>();
-  out->program = p;
-  out->vocab = v;
-  for (U n = r.count(4000000), i = 0; i < n; ++i) {
-    std::vector<U> g;
-    for (U j = r.count(); j; --j) {
-      U token = r.u();
-      require(token < v->count, "invalid token group");
-      g.push_back(token);
-    }
-    require(
-        std::is_sorted(g.begin(), g.end()) && std::adjacent_find(g.begin(), g.end()) == g.end(),
-        "noncanonical token group"
-    );
-    require(out->groups.intern(std::move(g)) == i, "duplicate token group");
-  }
-  require(
-      !out->groups.values.empty() && out->groups.values[0]->empty(), "missing empty token group"
-  );
-  for (U n = r.count(100000), i = 0; i < n; ++i) {
-    TokenProgramRow row;
-    row.pc = r.u();
-    row.node = r.u();
-    require(row.pc < p->nodes.size() && row.node < v->trie.size(), "invalid token row");
-    require(
-        out->lookup.emplace(TokenProgram::key(row.pc, row.node), i).second, "duplicate token row"
-    );
-    for (U j = r.count(); j; --j) {
-      TokenEmission e;
-      e.group = r.u();
-      require(e.group < out->groups.values.size(), "invalid emission group");
-      for (U k = r.count(100000); k; --k) {
-        auto symbol = read_symbol(r, *p);
-        require(symbol.pc >= 0, "unresolved terminal effect");
-        e.effects.push_back(std::move(symbol));
-      }
-      row.emit.push_back(std::move(e));
-    }
-    for (U j = r.count(); j; --j) {
-      TokenResidual e;
-      e.node = r.u();
-      e.terminal_group = r.u();
-      require(
-          e.node < v->trie.size() && e.terminal_group < out->groups.values.size(),
-          "invalid residual reference"
-      );
-      e.effect = read_symbol(r, *p);
-      require(
-          e.effect.pc == -1 && *out->groups.values[e.terminal_group] == v->trie[e.node].tokens,
-          "invalid residual effect/group"
-      );
-      row.residual.push_back(std::move(e));
-    }
-    out->rows.push_back(std::move(row));
-  }
-  read_selector_partition(r, *out);
-  size_t prefix = r.k;
-  require(r.q() == hash_bytes(r.p, prefix), "token artifact checksum mismatch");
-  r.end();
-  validate_selector_partition(*out);
-  for (U pc = 0; pc < p->nodes.size(); ++pc)
-    if (!p->nodes[pc].bytes.empty()) out->find(pc, 0);
-  std::set<U> returns;
-  for (const auto& n : p->nodes)
-    for (auto [child, ret] : n.calls) {
-      (void)child;
-      returns.insert(ret);
-    }
-  out->returns.assign(returns.begin(), returns.end());
-  out->caller_scopes = derive_caller_scopes(*p);
-  require(!scoped || out->caller_scopes.complete(), "scoped token artifact exceeds caller budget");
-  out->scoped_returns = scoped;
-  out->find(p->root, 0);
-  for (U ret : returns) out->find(ret, 0);
-  for (const auto& row : out->rows)
-    for (const auto& e : row.residual)
-      for (U ret : out->returns_for(row.pc)) out->find(ret, e.node);
-  out->productivity = derive_productivity(*p, *v);
   return out;
 }

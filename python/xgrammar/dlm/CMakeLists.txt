@@ -27,10 +27,7 @@ install(
   DESTINATION dlm
   PATTERN ".*" EXCLUDE
 )
-add_library(
-  xgrammar_dlm_stack SHARED "${DLM_SRC}/stack/stack_native.cpp"
-                            "${DLM_SRC}/frontier/choice_frontier_core.cpp"
-)
+add_library(xgrammar_dlm_stack SHARED "${DLM_SRC}/stack/stack_native.cpp")
 target_compile_features(xgrammar_dlm_stack PRIVATE cxx_std_17)
 target_include_directories(xgrammar_dlm_stack PRIVATE "${DLM_SRC}/frontier")
 find_package(Threads REQUIRED)

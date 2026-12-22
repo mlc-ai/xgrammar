@@ -8,7 +8,7 @@ class EditOperators:
         self.native, self.lease, self.reserved = numeric.native, numeric.lease, numeric.reserved
         self.scores = numeric._scores
         self.workspaces = numeric.workspaces
-        self.proof = self.native.CertificateGraph(self.lease, 0, round_.posterior)
+        self.proof = self.native.CertificateGraph(self.lease, 0)
         self.delete_guard = None
         self.mask, self.delete, self.split = self.reserved
         self.candidate = torch.empty_like(round_.current)

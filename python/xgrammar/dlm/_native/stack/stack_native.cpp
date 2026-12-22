@@ -4,12 +4,11 @@
 // clang-format off
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include "../observation_clock.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -18,7 +17,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -26,48 +27,18 @@
 #include "choice_frontier_core.hpp"
 #include "identity_ranges.hpp"
 #include "planner_parallel.hpp"
-#include "planner_dma_bridge.h"
+#include "../token_partition.hpp"
 #include "symbolic_choice_core.hpp"
 // clang-format on
 
 namespace ns {
 using U = uint32_t;
 using I = int32_t;
-using Clock = std::chrono::steady_clock;
-double ms(Clock::time_point t) {
-  return std::chrono::duration<double, std::milli>(xgrammar::dlm::ObservationTime() - t).count();
-}
 void require(bool ok, const char* msg) {
   if (!ok) throw std::runtime_error(msg);
 }
 constexpr U NONE = UINT32_MAX;
 constexpr uint64_t INF = UINT64_MAX / 4;
-struct Profile {};
-#define NS_PROF(ID) ((void)0)
-struct ObservationCount {
-  constexpr ObservationCount(uint64_t = 0) {}
-  void operator++() {}
-  void operator+=(uint64_t) {}
-};
-struct Blob {
-  std::vector<uint8_t> b;
-};
-struct Writer : Blob {
-  void u(U v) {
-    for (int i = 0; i < 4; ++i) b.push_back((v >> (8 * i)) & 255);
-  }
-  void i(I v) { u(static_cast<U>(v)); }
-  void q(uint64_t v) {
-    u(U(v));
-    u(U(v >> 32));
-  }
-  void d(double v) {
-    uint64_t x;
-    std::memcpy(&x, &v, 8);
-    q(x);
-  }
-  void magic(const char* s) { b.insert(b.end(), s, s + 8); }
-};
 struct Reader {
   const uint8_t* p;
   size_t n, k = 0;
@@ -86,12 +57,6 @@ struct Reader {
     uint64_t lo = u();
     return lo | (uint64_t(u()) << 32);
   }
-  double d() {
-    auto x = q();
-    double v;
-    std::memcpy(&v, &x, 8);
-    return v;
-  }
   U count(U cap = 1000000) {
     U x = u();
     require(x <= cap && x <= n - k, "invalid/capped count");
@@ -103,11 +68,6 @@ struct Reader {
   }
   void end() { require(k == n, "unexpected trailing bytes"); }
 };
-uint64_t hash_bytes(const uint8_t* b, size_t n) {
-  uint64_t h = 1469598103934665603ull;
-  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-  return h;
-}
 template <class T>
 struct VecHash {
   size_t operator()(const std::vector<T>& v) const {
@@ -116,26 +76,19 @@ struct VecHash {
     return h;
   }
 };
-struct Op {
-  U kind, spec;
-  I field;
-  bool operator<(const Op& b) const {
-    return std::tie(kind, spec, field) < std::tie(b.kind, b.spec, b.field);
-  }
-  bool operator==(const Op& b) const {
-    return kind == b.kind && spec == b.spec && field == b.field;
-  }
-};
+using Op = dconstrain::symbolic_choice::ChoiceOp;
 struct Spec {
   U fields;
-  std::vector<uint64_t> required;
+  U required = 0;
 };
 struct Node {
   bool accept = false;
   std::vector<U> eps;
   std::vector<std::pair<U, U>> calls;
   std::vector<std::pair<U, Op>> choices;
-  std::map<U, std::vector<std::pair<U, I>>> bytes;
+  // Rows are immutable after loading. Keep them contiguous and ordered
+  // instead of allocating a separate tree node for every possible byte.
+  std::vector<std::pair<U, std::vector<std::pair<U, I>>>> bytes;
   std::array<U, 256> effect;
   Node() { effect.fill(NONE); }
 };
@@ -154,50 +107,9 @@ struct Program {
   std::vector<Spec> specs;
   std::vector<uint64_t> minimum;
   std::vector<std::vector<Effect>> effects;
-  double cold_ms = 0;
-  uint64_t cold_local_work = 0;
   // No concrete stack/config/environment registry can be owned here.
 };
-void put_op(Writer& w, const Op& o) {
-  w.u(o.kind);
-  w.u(o.spec);
-  w.i(o.field);
-}
 Op get_op(Reader& r) { return {r.u(), r.u(), r.i()}; }
-void put_raw(Writer& w, const Program& p) {
-  w.u(p.root);
-  w.u(p.nodes.size());
-  w.u(p.specs.size());
-  for (auto& s : p.specs) {
-    w.u(s.fields);
-    w.u(s.required.size());
-    for (auto x : s.required) w.q(x);
-  }
-  for (auto& n : p.nodes) {
-    w.u(n.accept);
-    w.u(n.eps.size());
-    for (auto x : n.eps) w.u(x);
-    w.u(n.calls.size());
-    for (auto [x, y] : n.calls) {
-      w.u(x);
-      w.u(y);
-    }
-    w.u(n.choices.size());
-    for (auto& [x, o] : n.choices) {
-      w.u(x);
-      put_op(w, o);
-    }
-    w.u(n.bytes.size());
-    for (auto& [b, row] : n.bytes) {
-      w.u(b);
-      w.u(row.size());
-      for (auto [x, d] : row) {
-        w.u(x);
-        w.i(d);
-      }
-    }
-  }
-}
 void read_raw(Reader& r, Program& p) {
   p.root = r.u();
   U n = r.count(100000), m = r.count(100000);
@@ -205,12 +117,11 @@ void read_raw(Reader& r, Program& p) {
   p.specs.resize(m);
   for (auto& s : p.specs) {
     s.fields = r.u();
-    require(s.fields <= 4096, "choice field cap");
-    U words = r.count(64);
-    require(words == (s.fields + 63) / 64, "choice mask shape");
-    for (U j = 0; j < words; ++j) s.required.push_back(r.q());
-    if (words && s.fields % 64)
-      require(!(s.required.back() >> (s.fields % 64)), "required mask overflow");
+    require(s.fields <= 30, "choice field cap");
+    require(r.u() == U(s.fields != 0), "choice mask shape");
+    uint64_t mask = s.fields ? r.q() : 0;
+    require(!(mask >> s.fields), "required mask overflow");
+    s.required = U(mask);
   }
   p.nodes.resize(n);
   for (auto& a : p.nodes) {
@@ -230,20 +141,28 @@ void read_raw(Reader& r, Program& p) {
     for (U j = r.count(); j; --j) {
       U x = r.u();
       Op o = get_op(r);
-      require(x < n && o.kind <= 4, "bad choice target/op");
-      if (o.kind != 4) {
+      require(x < n && o.kind <= Op::Semantic, "bad choice target/op");
+      if (o.kind != Op::Semantic) {
         require(o.spec < m, "bad choice spec");
-        if (o.kind == 1 || o.kind == 2)
+        if (o.is_selection())
           require(o.field >= 0 && U(o.field) < p.specs[o.spec].fields, "bad choice field");
         else
           require(o.field == -1, "bad choice sentinel");
       }
       a.choices.emplace_back(x, o);
     }
-    for (U j = r.count(256); j; --j) {
+    const U width = r.count(256);
+    a.bytes.reserve(width);
+    std::array<bool, 256> seen{};
+    bool ordered = true;
+    for (U j = 0; j < width; ++j) {
       U b = r.u();
-      require(b < 256 && !a.bytes.count(b), "duplicate/invalid byte");
-      auto& row = a.bytes[b];
+      require(b < 256 && !seen[b], "duplicate/invalid byte");
+      seen[b] = true;
+      if (j && b < a.bytes.back().first) ordered = false;
+      a.bytes.emplace_back();
+      a.bytes.back().first = b;
+      auto& row = a.bytes.back().second;
       for (U k = r.count(); k; --k) {
         U x = r.u();
         I d = r.i();
@@ -252,6 +171,10 @@ void read_raw(Reader& r, Program& p) {
       }
       require(!row.empty(), "empty byte row");
     }
+    if (!ordered)
+      std::sort(a.bytes.begin(), a.bytes.end(), [](const auto& x, const auto& y) {
+        return x.first < y.first;
+      });
   }
 }
 void minimums(Program& p) {
@@ -301,7 +224,7 @@ void minimums(Program& p) {
     }
   }
 }
-std::vector<Effect> local_effect(Program& p, const std::vector<std::pair<U, I>>& byte_edges) {
+std::vector<Effect> local_effect(const Program& p, const std::vector<std::pair<U, I>>& byte_edges) {
   // All pushed PCs below are literal instruction operands. No incoming caller
   // stack or concrete choice environment is instantiated by this cold pass.
   std::deque<Effect> todo;
@@ -312,7 +235,6 @@ std::vector<Effect> local_effect(Program& p, const std::vector<std::pair<U, I>>&
     todo.pop_front();
     if (!seen.insert(t).second) continue;
     require(seen.size() <= 100000, "cold local-program closure cap");
-    ++p.cold_local_work;
     auto& n = p.nodes.at(t.pc);
     for (U x : n.eps) {
       auto v = t;
@@ -329,7 +251,7 @@ std::vector<Effect> local_effect(Program& p, const std::vector<std::pair<U, I>>&
     for (auto& [x, o] : n.choices) {
       auto v = t;
       v.pc = x;
-      if (o.kind != 4) v.ops.push_back(o);
+      if (o.kind != Op::Semantic) v.ops.push_back(o);
       require(v.ops.size() <= 4096, "local choice sequence cap");
       todo.push_back(std::move(v));
     }
@@ -349,107 +271,47 @@ std::vector<Effect> local_effect(Program& p, const std::vector<std::pair<U, I>>&
   return {out.begin(), out.end()};
 }
 void compile(Program& p) {
-  auto t = xgrammar::dlm::ObservationTime();
   minimums(p);
-  std::map<std::vector<std::pair<U, I>>, U> memo;
+  // Give each distinct transition list an ID in bytecode order before
+  // computing the independent closures. Map keys have stable addresses.
+  using Edges = std::vector<std::pair<U, I>>;
+  std::map<Edges, U> memo;
+  std::vector<const Edges*> inputs;
+  // Repeated deterministic transitions can reuse the assigned ID before closure expansion.
+  std::vector<U> singleton(p.nodes.size(), NONE);
   for (auto& node : p.nodes)
     for (auto& [b, raw] : node.bytes) {
+      if (raw.size() == 1 && raw.front().second == 0) {
+        U& previous = singleton[raw.front().first];
+        if (previous != NONE) {
+          node.effect[b] = previous;
+          continue;
+        }
+      }
       auto key = raw;
       std::sort(key.begin(), key.end());
       key.erase(std::unique(key.begin(), key.end()), key.end());
-      auto it = memo.find(key);
-      U id;
-      if (it != memo.end())
-        id = it->second;
-      else {
-        id = p.effects.size();
-        auto e = local_effect(p, key);
-        p.effects.push_back(std::move(e));
-        memo.emplace(std::move(key), id);
-      }
-      node.effect[b] = id;
+      auto [it, inserted] = memo.try_emplace(std::move(key), U(inputs.size()));
+      if (inserted) inputs.push_back(&it->first);
+      node.effect[b] = it->second;
+      if (raw.size() == 1 && raw.front().second == 0) singleton[raw.front().first] = it->second;
     }
-  p.cold_ms = ms(t);
+  p.effects.resize(inputs.size());
+  auto compute = [&](size_t start, size_t end) {
+    for (size_t i = start; i < end; ++i) p.effects[i] = local_effect(p, *inputs[i]);
+  };
+  if (inputs.size() >= 256)
+    fa_decode::planner_parallel::SharedTeam().For(inputs.size(), 32, compute);
+  else
+    compute(0, inputs.size());
 }
-Blob export_program(const Program& p) {
-  Writer w;
-  w.magic("NSPROG01");
-  put_raw(w, p);
-  w.u(p.minimum.size());
-  for (auto x : p.minimum) w.q(x);
-  w.u(p.effects.size());
-  for (auto& row : p.effects) {
-    w.u(row.size());
-    for (auto& e : row) {
-      w.i(e.pc);
-      w.i(e.delta);
-      w.u(e.push.size());
-      for (U x : e.push) w.u(x);
-      w.u(e.ops.size());
-      for (auto& o : e.ops) put_op(w, o);
-    }
-  }
-  for (auto& n : p.nodes)
-    for (auto& [b, row] : n.bytes) {
-      (void)row;
-      w.u(n.effect[b]);
-    }
-  w.q(hash_bytes(w.b.data(), w.b.size()));
-  return w;
-}
-std::shared_ptr<const Program> load(const void* data, size_t length, bool raw) {
+std::shared_ptr<const Program> load(const void* data, size_t length) {
   Reader r(data, length);
+  r.magic("NSRAW001");
   auto p = std::make_shared<Program>();
-  r.magic(raw ? "NSRAW001" : "NSPROG01");
   read_raw(r, *p);
-  if (raw) {
-    r.end();
-    compile(*p);
-  } else {
-    U n = r.count(100000);
-    require(n == p->nodes.size(), "minimum shape");
-    for (U j = 0; j < n; ++j) {
-      auto x = r.q();
-      require(x <= INF, "minimum overflow");
-      p->minimum.push_back(x);
-    }
-    U m = r.count(1000000);
-    p->effects.resize(m);
-    for (auto& row : p->effects)
-      for (U j = r.count(); j; --j) {
-        Effect e;
-        e.pc = r.i();
-        e.delta = r.i();
-        require(e.pc >= -1 && e.pc < I(n) && e.delta >= -1 && e.delta <= 1, "bad effect");
-        for (U k = r.count(1024); k; --k) {
-          U x = r.u();
-          require(x < n, "bad effect PUSH");
-          e.push.push_back(x);
-        }
-        for (U k = r.count(4096); k; --k) {
-          Op o = get_op(r);
-          require(o.kind < 4 && o.spec < p->specs.size(), "bad effect choice");
-          if (o.kind == 1 || o.kind == 2)
-            require(o.field >= 0 && U(o.field) < p->specs[o.spec].fields, "bad effect field");
-          else
-            require(o.field == -1, "bad effect sentinel");
-          e.ops.push_back(o);
-        }
-        require(e.pc != -1 || e.push.empty(), "invalid opaque RETURN");
-        row.push_back(std::move(e));
-      }
-    for (auto& a : p->nodes)
-      for (auto& [b, row] : a.bytes) {
-        (void)row;
-        U id = r.u();
-        require(id < m, "invalid program ID");
-        a.effect[b] = id;
-      }
-    size_t prefix = r.k;
-    auto checksum = r.q();
-    require(checksum == hash_bytes(r.p, prefix), "artifact checksum mismatch");
-    r.end();
-  }
+  r.end();
+  compile(*p);
   return p;
 }
 using Thread = std::array<I, 4>;  // pc, stack, depth, environment
@@ -479,36 +341,7 @@ struct Return {
   U parent, pc;
   bool live;
 };
-struct Env {
-  U parent, spec;
-  std::vector<uint64_t> mask;
-};
 #include "compact_environments.hpp"
-#include "env_action_cache.hpp"
-// One authority for guards/updates, used by both concrete transitions and
-// the isolated completion-witness search. Failed guards never commit a mask.
-template <class Get, class Make>
-U apply_environment_op(const Program& p, U env, const Op& o, Get get, Make make) {
-  if (o.kind == 4) return env;
-  const auto& spec = p.specs.at(o.spec);
-  if (o.kind == 0) return make(env, o.spec, std::vector<uint64_t>(spec.required.size()));
-  if (!env || get(env).spec != o.spec) return NONE;
-  const auto& frame = get(env);
-  bool nonzero = false;
-  for (auto word : frame.mask) nonzero |= word != 0;
-  if (o.kind == 1 || o.kind == 2) {
-    if ((o.kind == 1 && nonzero) || (o.kind == 2 && !nonzero)) return NONE;
-    U word = U(o.field) / 64;
-    uint64_t bit = uint64_t(1) << (U(o.field) % 64);
-    if (frame.mask[word] & bit) return NONE;
-    auto mask = frame.mask;
-    mask[word] |= bit;
-    return make(frame.parent, o.spec, std::move(mask));
-  }
-  for (size_t i = 0; i < frame.mask.size(); ++i)
-    if ((frame.mask[i] & spec.required[i]) != spec.required[i]) return NONE;
-  return frame.parent;
-}
 struct TrieBuildNode {
   std::map<uint8_t, U> children;
   std::vector<U> tokens;
@@ -517,13 +350,11 @@ struct TrieNode {
   U edge_begin = 0, edge_end = 0;
   std::vector<U> tokens;
 };
-std::atomic<uint64_t> next_vocab{1};
 using TokenSet = std::shared_ptr<const std::vector<U>>;
 struct LexicalProjection;
 struct Vocabulary {
   mutable std::mutex lexical_mutex;
   mutable std::vector<std::shared_ptr<const LexicalProjection>> lexical_rows;
-  uint64_t id = next_vocab.fetch_add(1), fingerprint = 0;
   U count = 0;
   std::vector<TrieNode> trie;
   std::vector<std::pair<uint8_t, U>> edges;
@@ -532,11 +363,6 @@ struct Vocabulary {
   std::array<std::array<bool, 256>, 2> atomic_pairs{};
   bool pair_aligned = true;
   explicit Vocabulary(Reader& r) {
-    fingerprint = hash_bytes(r.p, r.n);
-    if (r.n >= 8 && std::memcmp(r.p, "NSVPR001", 8) == 0) {
-      ReadPrefixVocabulary(r);
-      return;
-    }
     r.magic("NSVOC001");
     count = r.count(1000000);
     std::vector<TrieBuildNode> building{{}};
@@ -577,65 +403,6 @@ struct Vocabulary {
       trie.push_back({begin, U(edges.size()), std::move(node.tokens)});
     }
   }
-
-  // The XGrammar tokenizer already ordered these records and determined their
-  // common prefixes. Extend the previous path by its new suffix only, then
-  // transpose the insertion-order edges to the CSR consumed by token programs.
-  void ReadPrefixVocabulary(Reader& r) {
-    r.magic("NSVPR001");
-    count = r.count();
-    require(size_t(count) * 4 <= r.n - r.k, "truncated prefix token IDs");
-    r.k += size_t(count) * 4;  // Python retains the packed local-to-model IDs.
-    trie.emplace_back();
-    std::vector<std::pair<U, uint8_t>> incoming;
-    std::vector<U> path{0};
-    std::vector<bool> seen(count, false);
-    std::array<uint8_t, 2> first{};
-    for (U i = 0; i < count; ++i) {
-      U token = r.u(), keep = r.u(), added = r.u();
-      require(token < count && !seen[token], "invalid prefix token ID");
-      seen[token] = true;
-      require(
-          keep < path.size() && added <= r.n - r.k && uint64_t(keep) + added <= 1048576,
-          "invalid token prefix length"
-      );
-      require(incoming.size() + added < 4000000, "vocabulary trie cap");
-      path.resize(keep + 1);
-      for (U pos = keep; pos < keep + added; ++pos) {
-        uint8_t byte = r.p[r.k++];
-        if (pos < 2) first[pos] = byte;
-        if (!(pos % 2) && byte > 1) pair_aligned = false;
-        U parent = path.back();
-        incoming.emplace_back(parent, byte);
-        ++trie[parent].edge_end;
-        path.push_back(trie.size());
-        trie.emplace_back();
-      }
-      U length = keep + added;
-      if (length % 2) pair_aligned = false;
-      if (length == 1) atomic_bytes[first[0]] = true;
-      if (length == 2 && first[0] < 2) atomic_pairs[first[0]][first[1]] = true;
-      trie[path.back()].tokens.push_back(token);
-    }
-    r.end();
-    U offset = 0;
-    for (auto& node : trie) {
-      U degree = node.edge_end;
-      node.edge_begin = node.edge_end = offset;
-      offset += degree;
-      std::sort(node.tokens.begin(), node.tokens.end());
-    }
-    edges.resize(incoming.size());
-    for (U i = 0; i < incoming.size(); ++i) {
-      auto [parent, byte] = incoming[i];
-      auto& node = trie[parent];
-      require(
-          node.edge_begin == node.edge_end || edges[node.edge_end - 1].first < byte,
-          "token prefixes are out of order"
-      );
-      edges[node.edge_end++] = {byte, i + 1};
-    }
-  }
 };
 // clang-format off
 #include "lexical_projection.hpp"
@@ -646,25 +413,17 @@ struct Vocabulary {
 // clang-format on
 struct Session {
   std::unique_ptr<std::unordered_map<U, U>> completion_tokens;
-  Profile profile;
   std::shared_ptr<const Program> p;
   U cap, start;
   std::vector<Return> stacks{{0, 0, true}};
   std::unordered_map<uint64_t, U> stack_ids;
-  std::vector<Env> envs{{0, 0, {}}};
-  std::unordered_map<std::vector<uint64_t>, U, VecHash<uint64_t>> env_ids;
-  std::unordered_map<SmallEnvKey, U, SmallEnvHash> small_env_ids;
-  ObservationCount env_apply_calls = 0, env_small_lookups = 0, env_small_hits = 0,
-                   env_small_creations = 0;
-  EnvActionCache env_actions;
-  ObservationCount env_select_hits = 0, env_select_misses = 0;
+  Environments envs;
   std::vector<Threads> states{{}};
   StateIndex state_ids;
   InstancePages single_states;
   std::unordered_map<Threads, U, ThreadsHash> closures;
-  std::unordered_map<uint64_t, U> byte_cache;
   using Row = std::vector<std::pair<U, U>>;
-  std::unordered_map<uint64_t, std::unordered_map<U, Row>> rows;
+  std::unordered_map<U, Row> rows;
   // Exact disjoint token partitions: shared token IDs, not one edge per spelling.
   std::shared_ptr<const TokenProgram> token_program;
   // Enabled only by the explicit lazy-window path. The immutable cold object
@@ -674,8 +433,6 @@ struct Session {
   std::vector<int8_t> productive_cache;
   std::unordered_map<std::vector<U>, std::shared_ptr<const PartitionRecipe>, VecHash<U>> recipes;
   uint64_t recipe_bytes = 0;
-  ObservationCount recipe_hits = 0, recipe_builds = 0, recipe_unretained = 0;
-  ObservationCount bound_parts = 0, union_parts = 0, target_items_bound = 0;
   static constexpr uint64_t recipe_budget = 8ull << 20;
   RowScratch contribution_scratch;
   RowJobSet row_seen;
@@ -683,9 +440,6 @@ struct Session {
   std::vector<U> row_groups, row_destinations;
   std::vector<const Threads*> row_targets;
   Threads row_combined;
-  ObservationCount token_program_applications = 0, residual_dispatches = 0, partition_splits = 0;
-  ObservationCount byte_miss = 0, byte_hit = 0, closure_work = 0, effect_work = 0, returns = 0,
-                   row_miss = 0, row_hit = 0;
   // clang-format off
 #include "template_binding.hpp"
 #include "head_overlay.hpp"
@@ -693,18 +447,11 @@ struct Session {
 #include "completion_memo.hpp"
 #include "env_productivity.hpp"
   // clang-format on
-  explicit Session(std::shared_ptr<const Program> g, U limit) : p(std::move(g)), cap(limit) {
+  explicit Session(std::shared_ptr<const TokenProgram> tokens, U limit)
+      : p(tokens->program), cap(limit), envs(limit), token_program(std::move(tokens)) {
     require(cap >= 2 && cap <= 8000000, "session cap range");
     state_ids.insert(StateIndex::hash({}), 0);
     start = closure({Thread{I(p->root), 0, 0, 0}});
-  }
-  void bind_tokens(std::shared_ptr<const TokenProgram> t) {
-    require(!token_program && rows.empty(), "token program already bound");
-    require(
-        p.get() == t->program.get() || program_identity(*p) == program_identity(*t->program),
-        "token program grammar identity mismatch"
-    );
-    token_program = std::move(t);
   }
   const std::vector<U>& tokens(U group) const { return *token_program->groups.values.at(group); }
   U intern(Threads v) {
@@ -712,7 +459,6 @@ struct Session {
     return intern_canonical(v);
   }
   U intern_canonical(const Threads& v) {
-    NS_PROF(1);
     U base = find_shared_state(v);
     if (base != NONE) return base;
     U known = NONE, hash = 0;
@@ -733,12 +479,10 @@ struct Session {
     return id;
   }
   U push(U parent, U ret) {
-    NS_PROF(2);
     uint64_t k = (uint64_t(parent) << 32) | ret;
     if (shared_head && parent < head_stacks) {
       auto found = shared_head->stack_ids.find(k);
       if (found != shared_head->stack_ids.end()) {
-        ++shared_stack_hits;
         return found->second;
       }
     }
@@ -772,7 +516,6 @@ struct Session {
     lazy_productivity = true;
   }
   bool productive(U state) {
-    NS_PROF(3);
     require(
         lazy_productivity && state < state_count(), "lazy productivity not bound/invalid state"
     );
@@ -807,90 +550,7 @@ struct Session {
     remember_productivity(state, result);
     return result;
   }
-  U environment(U parent, U spec, std::vector<uint64_t> mask) {
-    if (mask.size() <= 1 && mask.size() == p->specs.at(spec).required.size())
-      return small_environment(parent, spec, mask.empty() ? 0 : mask[0]);
-    std::vector<uint64_t> key{parent, spec};
-    key.insert(key.end(), mask.begin(), mask.end());
-    if (shared_head && parent < head_envs) {
-      auto found = shared_head->env_ids.find(key);
-      if (found != shared_head->env_ids.end()) {
-        ++shared_env_hits;
-        return found->second;
-      }
-    }
-    auto it = env_ids.find(key);
-    if (it != env_ids.end()) return it->second;
-    require(env_count() < cap, "native environment cap");
-    U id = env_count();
-    envs.push_back({parent, spec, std::move(mask)});
-    env_ids.emplace(std::move(key), id);
-    return id;
-  }
-  U small_environment(U parent, U spec, uint64_t mask) {
-    ++env_small_lookups;
-    SmallEnvKey key{parent, spec, mask};
-    if (shared_head && parent < head_envs) {
-      auto found = shared_head->small_env_ids.find(key);
-      if (found != shared_head->small_env_ids.end()) {
-        ++shared_env_hits;
-        ++env_small_hits;
-        return found->second;
-      }
-    }
-    auto found = small_env_ids.find(key);
-    if (found != small_env_ids.end()) {
-      ++env_small_hits;
-      return found->second;
-    }
-    require(env_count() < cap, "native environment cap");
-    U id = env_count();
-    std::vector<uint64_t> words(p->specs.at(spec).required.size());
-    if (!words.empty()) words[0] = mask;
-    envs.push_back({parent, spec, std::move(words)});
-    small_env_ids.emplace(key, id);
-    ++env_small_creations;
-    return id;
-  }
-  U apply(U env, const Op& o) {
-    NS_PROF(4);
-    ++env_apply_calls;
-    if (o.kind == 4) return env;
-    const auto& spec = p->specs.at(o.spec);
-    if (spec.required.size() <= 1) {
-      if (o.kind == 0) return small_environment(env, o.spec, 0);
-      if (!env || env_at(env).spec != o.spec) return NONE;
-      const auto& frame = env_at(env);
-      uint64_t mask = frame.mask.empty() ? 0 : frame.mask[0];
-      if (o.kind == 1 || o.kind == 2) {
-        if ((o.kind == 1 && mask) || (o.kind == 2 && !mask)) return NONE;
-        uint64_t bit = uint64_t(1) << U(o.field);
-        if (mask & bit) return NONE;
-        U known = NONE;
-        if (shared_head && env < head_envs) known = shared_head->env_actions.find(env, U(o.field));
-        if (known == NONE) known = env_actions.find(env, U(o.field));
-        if (known != NONE) {
-          ++env_select_hits;
-          return known;
-        }
-        ++env_select_misses;
-        U target = small_environment(frame.parent, o.spec, mask | bit);
-        env_actions.put(env, U(o.field), spec.fields, target);
-        return target;
-      }
-      uint64_t required = spec.required.empty() ? 0 : spec.required[0];
-      return (mask & required) == required ? frame.parent : NONE;
-    }
-    return apply_environment_op(
-        *p,
-        env,
-        o,
-        [&](U id) -> const Env& { return env_at(id); },
-        [&](U parent, U spec, std::vector<uint64_t> mask) {
-          return environment(parent, spec, std::move(mask));
-        }
-    );
-  }
+  U apply(U env, const Op& o) { return envs.apply(*p, env, o); }
   bool live(const Thread& t) const {
     return t[0] == -1 || (p->minimum[t[0]] != INF && stack_at(t[1]).live);
   }
@@ -907,7 +567,6 @@ struct Session {
       q.pop_front();
       if (!seen.insert(t).second) continue;
       require(seen.size() < cap, "native epsilon closure cap");
-      ++closure_work;
       if (!live(t)) continue;
       if (t[0] == -1) {
         ready.push_back(t);
@@ -952,80 +611,23 @@ struct Session {
     auto& s = state_at(state);
     return std::binary_search(s.begin(), s.end(), Thread{-1, 0, 0, 0});
   }
-  U byte(U state, uint8_t b) {
-    require(state < state_count(), "unknown session state");
-    if (!state) return 0;
-    uint64_t key = (uint64_t(state) << 8) | b;
-    auto known = byte_cache.find(key);
-    if (known != byte_cache.end()) {
-      ++byte_hit;
-      return known->second;
-    }
-    ++byte_miss;
-    require(byte_cache.size() < uint64_t(cap) * 8, "native byte cache cap");
-    Threads ready, residuals;
-    auto input = state_at(state);
-    for (auto t : input) {
-      if (t[0] == -1) continue;
-      U id = p->nodes[t[0]].effect[b];
-      if (id == NONE) continue;
-      ++effect_work;
-      for (auto& e : p->effects[id]) {
-        I depth = t[2] + e.delta;
-        if (depth < 0) continue;
-        U env = t[3];
-        for (auto& o : e.ops) {
-          env = apply(env, o);
-          if (env == NONE) break;
-        }
-        if (env == NONE) continue;
-        U stack = t[1];
-        for (U ret : e.push) stack = push(stack, ret);
-        if (e.pc >= 0) {
-          Thread v{e.pc, I(stack), depth, I(env)};
-          if (live(v)) ready.push_back(v);
-        } else {
-          ++returns;
-          if (stack) {
-            auto ret = stack_at(stack);
-            residuals.push_back({I(ret.pc), I(ret.parent), depth, I(env)});
-          } else if (depth == 0 && env == 0)
-            ready.push_back({-1, 0, 0, 0});
-        }
-      }
-    }
-    U r = closure(std::move(residuals));
-    ready.insert(ready.end(), state_at(r).begin(), state_at(r).end());
-    U out = intern(std::move(ready));
-    byte_cache.emplace(key, out);
-    return out;
-  }
-  U advance(U state, const uint8_t* b, size_t n) {
-    require(state < state_count(), "unknown session state");
-    for (size_t j = 0; j < n && state; ++j) state = byte(state, b[j]);
-    return state;
-  }
   std::shared_ptr<const PartitionRecipe> recipe(const std::vector<U>& groups) {
     if (shared_head) {
       auto found = shared_head->recipes.find(groups);
       if (found != shared_head->recipes.end()) {
-        ++recipe_hits;
         return found->second;
       }
     }
     auto found = recipes.find(groups);
     if (found != recipes.end()) {
-      ++recipe_hits;
       return found->second;
     }
-    ++recipe_builds;
     auto result = make_partition_recipe(*token_program, groups);
     uint64_t bytes = result->storage_bytes() + groups.capacity() * sizeof(U) + 96;
     if (bytes <= recipe_budget - recipe_bytes) {
       recipes.emplace(groups, result);
       recipe_bytes += bytes;
-    } else
-      ++recipe_unretained;  // Exact cheap recipe construction, not a cold-compiler/solver fallback.
+    }
     return result;
   }
   bool apply_symbol(const Thread& t, const Symbol& e, Thread& result) {
@@ -1042,29 +644,19 @@ struct Session {
     result = {e.pc, I(stack), I(depth), I(env)};
     return live(result);
   }
-  const Row& row(U state, const Vocabulary& v) {
-    NS_PROF(0);
-    require(
-        token_program && token_program->vocab->fingerprint == v.fingerprint,
-        "required cold token program missing or tokenizer mismatch; no warm compilation"
-    );
+  const Row& row(U state) {
     if (shared_head && state < head_states) {
-      const auto& base = shared_head->rows.begin()->second;
+      const auto& base = shared_head->rows;
       auto found = base.find(state);
       if (found != base.end()) {
-        ++row_hit;
-        ++shared_row_hits;
         return found->second;
       }
     }
-    auto& cache = rows[v.id];
-    auto known = cache.find(state);
-    if (known != cache.end()) {
-      ++row_hit;
+    auto known = rows.find(state);
+    if (known != rows.end()) {
       return known->second;
     }
-    ++row_miss;
-    require(cache.size() < cap, "native token row cap");
+    require(rows.size() < cap, "native token row cap");
     TemplateBinding binding;
     const TemplateNode* pattern = nullptr;
     if (templates) {
@@ -1074,14 +666,10 @@ struct Session {
         if (pattern->uniform_environment && pattern->holes.empty() &&
             binding.depth >= pattern->need &&
             int64_t(binding.depth) + pattern->max_delta <= INT32_MAX) {
-          ++template_fast_rows;
           auto packed = instantiate_template_row(*pattern, binding);
-          return cache.emplace(state, std::move(packed)).first->second;
+          return rows.emplace(state, std::move(packed)).first->second;
         }
-        ++template_partial_rows;
-        if (binding.depth < pattern->need) ++template_guard_rows;
-      } else
-        ++template_miss_rows;
+      }
     }
     // Contributions have already-compiled token selectors. No token-trie walk,
     // byte replay, or per-token target sorting occurs in this path.
@@ -1109,7 +697,6 @@ struct Session {
       work.pop_back();
       if (!seen.insert(job)) continue;
       require(seen.size() < uint64_t(cap) * 8, "token residual dispatch cap");
-      ++token_program_applications;
       const auto& r = token_program->rows[job.row];
       for (const auto& e : r.emit) {
         Threads* dst = nullptr;
@@ -1124,7 +711,6 @@ struct Session {
       for (const auto& e : r.residual) {
         Thread t;
         if (!apply_symbol(job.thread, e.effect, t)) continue;
-        ++residual_dispatches;
         if (t[1]) {
           auto ret = stack_at(t[1]);
           t[0] = ret.pc;
@@ -1156,24 +742,20 @@ struct Session {
       U dst = 0;
       if (owners.size() == 1) {
         const auto& target = *targets[owners[0]];
-        target_items_bound += target.size();
         dst = intern_canonical(target);
       } else {
-        ++union_parts;
         auto& combined = row_combined;
         combined.clear();
         size_t n = 0;
         for (U i : owners) n += targets[i]->size();
         combined.reserve(n);
         for (U i : owners) combined.insert(combined.end(), targets[i]->begin(), targets[i]->end());
-        target_items_bound += n;
         canonicalize(combined);
         dst = intern_canonical(combined);
       }
       destinations.push_back(dst);
     }
     for (const auto& part : plan->parts) {
-      ++bound_parts;
       U dst = destinations[part.owner];
       if (dst) packed.emplace_back(part.group, dst);
     }
@@ -1183,261 +765,144 @@ struct Session {
     finish_row_vector(targets, 4096);
     finish_row_vector(destinations, 4096);
     finish_row_vector(row_combined, 256);
-    return cache.emplace(state, std::move(packed)).first->second;
+    return rows.emplace(state, std::move(packed)).first->second;
   }
 };
 // clang-format off
 #include "compact_window.hpp"
 #include "proposal_window.hpp"
-#include "cached_head.hpp"
 #include "deferred_env_window.hpp"
 // clang-format on
+// Own the entire cold result as one unit. Windows retain their token
+// program, and each cursor either overlays the first block or builds exact
+// windows when the tokenizer has incomplete byte coverage.
+struct Schema {
+  std::shared_ptr<const TokenProgram> tokens;
+  std::shared_ptr<const Session> head;
+  U edge_cap = 5000000;
+
+  std::unique_ptr<Window> prepare(U horizon, bool any_order) {
+    if (!tokens->productivity.valid) return {};
+    if (any_order) edge_cap = 80000000;
+    auto base = std::make_shared<Session>(tokens, any_order ? 8000000 : 100000);
+    base->bind_templates(compile_templates(tokens, 8192));
+    base->enable_lazy_productivity();
+    auto window = build(base.get(), base->start, horizon, false, base->cap, edge_cap, false, true);
+    head = std::move(base);
+    return window;
+  }
+};
 }  // namespace ns
 
 namespace {
 thread_local std::string error;
-using PH = std::shared_ptr<const ns::Program>;
-using SH = std::shared_ptr<ns::Session>;
-using VH = std::shared_ptr<ns::Vocabulary>;
-using TH = std::shared_ptr<const ns::TokenProgram>;
-using GH = std::shared_ptr<const ns::TemplateGraph>;
-using HH = std::shared_ptr<const ns::CachedHead>;
-using WH = std::shared_ptr<const ns::Window>;
-const ns::Window& window(void* handle) { return **static_cast<WH*>(handle); }
-}  // namespace
-#define NS_TRY   \
-  error.clear(); \
-  try
-#define NS_CATCH_NULL                   \
-  catch (const std::exception& e) {     \
-    error = e.what();                   \
-    return nullptr;                     \
-  }                                     \
-  catch (...) {                         \
-    error = "unknown native exception"; \
-    return nullptr;                     \
-  }
-extern "C" {
-const char* ns_error() { return error.c_str(); }
-void* ns_program(const void* b, size_t n, int raw) {
-  NS_TRY { return new PH(ns::load(b, n, raw != 0)); }
-  NS_CATCH_NULL
-}
-void ns_program_delete(void* p) { delete static_cast<PH*>(p); }
-void* ns_program_dump(void* p) {
-  NS_TRY { return new ns::Blob(ns::export_program(**static_cast<PH*>(p))); }
-  NS_CATCH_NULL
-}
-void* ns_vocab(const void* b, size_t n) {
-  NS_TRY {
-    ns::Reader r(b, n);
-    return new VH(std::make_shared<ns::Vocabulary>(r));
-  }
-  NS_CATCH_NULL
-}
-void ns_vocab_delete(void* p) { delete static_cast<VH*>(p); }
-void* ns_token_program(void* p, void* v) {
-  NS_TRY { return new TH(ns::compile_tokens(*static_cast<PH*>(p), *static_cast<VH*>(v))); }
-  NS_CATCH_NULL
-}
-void* ns_token_load(void* p, void* v, const void* b, size_t n) {
-  NS_TRY { return new TH(ns::load_tokens(*static_cast<PH*>(p), *static_cast<VH*>(v), b, n)); }
-  NS_CATCH_NULL
-}
-void* ns_token_dump(void* p) {
-  NS_TRY { return new ns::Blob(ns::dump_token_program(**static_cast<TH*>(p))); }
-  NS_CATCH_NULL
-}
-const char* ns_productivity_error(void* p) {
-  const auto& certificate = (*static_cast<TH*>(p))->productivity;
-  return certificate.valid ? nullptr : certificate.reason.c_str();
-}
-void ns_token_delete(void* p) { delete static_cast<TH*>(p); }
-void* ns_template_graph(void* t, uint32_t cap) {
-  NS_TRY { return new GH(ns::compile_templates(*static_cast<TH*>(t), cap)); }
-  NS_CATCH_NULL
-}
-void ns_template_delete(void* p) { delete static_cast<GH*>(p); }
-void* ns_bind_templates(void* s, void* g) {
-  NS_TRY {
-    (*static_cast<SH*>(s))->bind_templates(*static_cast<GH*>(g));
-    return s;
-  }
-  NS_CATCH_NULL
-}
-void* ns_bind_tokens(void* s, void* t) {
-  NS_TRY {
-    (*static_cast<SH*>(s))->bind_tokens(*static_cast<TH*>(t));
-    return s;
-  }
-  NS_CATCH_NULL
-}
-void* ns_prepare_head(
-    void* p, void* t, void* v, void* g, uint32_t h, int final, uint32_t cap, uint32_t edges
-) {
-  NS_TRY {
-    return new HH(ns::prepare_head(
-        *static_cast<PH*>(p),
-        *static_cast<TH*>(t),
-        *static_cast<VH*>(v),
-        g ? *static_cast<GH*>(g) : GH{},
-        h,
-        final != 0,
-        cap,
-        edges
-    ));
-  }
-  NS_CATCH_NULL
-}
-void ns_head_delete(void* p) { delete static_cast<HH*>(p); }
-uint32_t ns_head_start(void* p) { return (*static_cast<HH*>(p))->base->start; }
-void* ns_head_request(void* p) {
-  NS_TRY { return new SH(std::make_shared<ns::Session>((*static_cast<HH*>(p))->base)); }
-  NS_CATCH_NULL
-}
-void* ns_head_window(void* p) {
-  NS_TRY { return new WH((*static_cast<HH*>(p))->first); }
-  NS_CATCH_NULL
-}
-void* ns_session(void* p, uint32_t cap) {
-  NS_TRY { return new SH(std::make_shared<ns::Session>(*static_cast<PH*>(p), cap)); }
-  NS_CATCH_NULL
-}
-void ns_session_delete(void* p) { delete static_cast<SH*>(p); }
-int ns_state_productive(void* p, uint32_t state) {
+using VocabularyHandle = std::shared_ptr<const ns::Vocabulary>;
+using ns::Schema;
+using ns::Session;
+using ns::U;
+using ns::Window;
+// C ABI calls return pointers or nonnegative results. Keep a single
+// per-thread exception boundary, including for Python's worker pool.
+template <class Fn>
+auto checked(Fn fn) noexcept -> decltype(fn()) {
   try {
-    auto& session = **static_cast<SH*>(p);
-    session.enable_lazy_productivity();
-    return session.productive(state);
+    return fn();
   } catch (const std::exception& e) {
     error = e.what();
+  } catch (...) {
+    error = "unknown native exception";
+  }
+  if constexpr (std::is_pointer_v<decltype(fn())>)
+    return nullptr;
+  else
     return -1;
-  }
 }
-uint32_t ns_start(void* p) { return (*static_cast<SH*>(p))->start; }
-uint32_t ns_advance(void* p, uint32_t state, const void* b, size_t n) {
-  NS_TRY {
-    ns::require(b || !n, "null token bytes");
-    return (*static_cast<SH*>(p))->advance(state, static_cast<const uint8_t*>(b), n);
-  }
-  catch (const std::exception& e) {
-    error = e.what();
-    return ns::NONE;
-  }
+}  // namespace
+extern "C" {
+const char* ns_error() { return error.c_str(); }
+void* ns_vocab(const void* b, size_t n) {
+  return checked([&] {
+    ns::Reader r(b, n);
+    return new VocabularyHandle(std::make_shared<ns::Vocabulary>(r));
+  });
 }
-uint32_t ns_token_target(void* p, void* v, uint32_t state, uint32_t token) {
-  NS_TRY {
-    auto& s = **static_cast<SH*>(p);
-    auto& vocab = **static_cast<VH*>(v);
-    ns::require(token < vocab.count, "token ID out of range");
-    for (auto [group, target] : s.row(state, vocab)) {
-      const auto& ids = s.tokens(group);
-      if (std::binary_search(ids.begin(), ids.end(), token)) return target;
+void ns_vocab_delete(VocabularyHandle* v) { delete v; }
+Schema* ns_compile_stack(
+    const void* b, size_t n, VocabularyHandle* v, U horizon, int any_order, Window** first
+) {
+  return checked([&] {
+    auto schema = std::make_unique<Schema>();
+    schema->tokens = ns::compile_tokens(ns::load(b, n), *v);
+    *first = schema->prepare(horizon, any_order).release();
+    return schema.release();
+  });
+}
+void ns_schema_delete(Schema* s) { delete s; }
+Session* ns_request(const Schema* s, U* start) {
+  return checked([&] {
+    auto session =
+        s->head ? std::make_unique<Session>(s->head) : std::make_unique<Session>(s->tokens, 100000);
+    *start = session->start;
+    return session.release();
+  });
+}
+void ns_session_delete(Session* s) { delete s; }
+int ns_state_productive(Session* s, U state) {
+  return checked([&] {
+    s->enable_lazy_productivity();
+    return int(s->productive(state));
+  });
+}
+// Validate a whole tape with a single GIL release. State zero means rejection.
+U ns_replay(Session* s, U state, const U* tape, size_t n) {
+  return checked([&] {
+    for (size_t i = 0; i < n && state; ++i) {
+      ns::require(tape[i] < s->token_program->vocab->count, "token ID out of range");
+      U next = 0;
+      for (auto [group, target] : s->row(state)) {
+        const auto& ids = s->tokens(group);
+        if (std::binary_search(ids.begin(), ids.end(), tape[i])) {
+          next = target;
+          break;
+        }
+      }
+      state = next;
     }
-    return 0;
-  }
-  catch (const std::exception& e) {
-    error = e.what();
-    return ns::NONE;
-  }
+    return state;
+  });
 }
-void* ns_window(
-    void* s, void* v, uint32_t start, uint32_t h, int final, uint32_t cells, uint32_t edges
+Window* ns_prepare_window(
+    Session* s, const Schema* schema, U state, U h, int final, int64_t future, int adaptive
 ) {
-  NS_TRY {
-    return new WH(
-        ns::build(*static_cast<SH*>(s), *static_cast<VH*>(v), start, h, final != 0, cells, edges)
-    );
-  }
-  NS_CATCH_NULL
-}
-void* ns_lazy_window(
-    void* s, void* v, uint32_t start, uint32_t h, int final, uint32_t cells, uint32_t edges
-) {
-  NS_TRY {
-    auto session = *static_cast<SH*>(s);
-    session->enable_lazy_productivity();
-    return new WH(
-        ns::build(session, *static_cast<VH*>(v), start, h, final != 0, cells, edges, false, true)
-    );
-  }
-  NS_CATCH_NULL
-}
-void* ns_adaptive_window(
-    void* s, void* v, uint32_t start, uint32_t h, int final, uint32_t cells, uint32_t edges
-) {
-  NS_TRY {
-    auto session = *static_cast<SH*>(s);
-    session->enable_lazy_productivity();
-    return new WH(
-        ns::build_factored(session, *static_cast<VH*>(v), start, h, final != 0, cells, edges, true)
-    );
-  }
-  NS_CATCH_NULL
+  return checked([&] {
+    ns::require(s->token_program == schema->tokens, "window token program mismatch");
+    const auto cells = s->cap, edges = schema->edge_cap;
+    if (future >= 0 && (uint64_t(future) <= h || schema->head)) {
+      ns::require(uint64_t(future) <= UINT32_MAX, "future budget out of range");
+      return ns::budget_window(s, state, h, U(future), cells, edges).release();
+    }
+    if (!schema->head) return ns::build(s, state, h, final, cells, edges, !final).release();
+    if (adaptive) return ns::build_factored(s, state, h, final, cells, edges, true).release();
+    return ns::build(s, state, h, final, cells, edges, false, true).release();
+  });
 }
 int ns_window_admits_proposal(
-    void* p, const uint32_t* tape, size_t len, const uint32_t* reserved, size_t nr
+    const Window* w, const U* tape, size_t n, const U* reserved, size_t nr
 ) {
-  NS_TRY {
-    const auto& w = window(p);
-    ns::require(tape && len == w.horizon && reserved, "proposal shape mismatch");
-    return ns::admits_proposal(w, tape, reserved, nr) ? 1 : 0;
-  }
-  catch (const std::exception& e) {
-    error = e.what();
-    return -1;
-  }
+  return checked([&] {
+    ns::require(tape && n == w->horizon && reserved, "proposal shape mismatch");
+    return int(ns::admits_proposal(*w, tape, reserved, nr));
+  });
 }
-void ns_window_delete(void* p) { delete static_cast<WH*>(p); }
-void* ns_packed_graph_compact(void* p, void* tokens, const uint32_t* groups, size_t count) {
-  NS_TRY {
-    const auto& w = window(p);
-    ns::require(
-        w.token_program.get() == static_cast<TH*>(tokens)->get(),
-        "packed graph token owner mismatch"
-    );
-    return new ns::Blob(ns::dump_packed_graph(w, groups, count));
-  }
-  NS_CATCH_NULL
+void ns_window_delete(Window* w) { delete w; }
+U* ns_graph_columns(const Window* w, const U* groups, size_t n, size_t* count) {
+  return checked([&] { return ns::graph_columns(*w, groups, n, count); });
 }
-void* ns_packed_members(void* p, void* tokens, const int64_t* ids, size_t n) {
-  NS_TRY {
-    auto& w = window(p);
-    ns::require(
-        w.token_program.get() == static_cast<TH*>(tokens)->get(),
-        "window token program owner mismatch"
-    );
-    return new ns::Blob(ns::dump_packed_members(w, ids, n));
-  }
-  NS_CATCH_NULL
-}
-void* ns_budget_window(
-    void* session,
-    void* vocab,
-    uint32_t start,
-    uint32_t horizon,
-    uint32_t future,
-    uint32_t cells,
-    uint32_t edges
+void ns_graph_delete(U* data) { delete[] data; }
+int64_t* ns_member_columns(
+    const Window* w, const U* groups, size_t n, const int64_t* ids, size_t size, size_t* count
 ) {
-  NS_TRY {
-    return new WH(ns::budget_window(
-        *static_cast<SH*>(session), *static_cast<VH*>(vocab), start, horizon, future, cells, edges
-    ));
-  }
-  NS_CATCH_NULL
+  return checked([&] { return ns::member_columns(*w, groups, n, ids, size, count); });
 }
-void* ns_exact_partial_window(
-    void* s, void* v, uint32_t start, uint32_t h, uint32_t cells, uint32_t edges
-) {
-  NS_TRY {
-    return new WH(
-        ns::build(*static_cast<SH*>(s), *static_cast<VH*>(v), start, h, false, cells, edges, true)
-    );
-  }
-  NS_CATCH_NULL
-}
-const void* ns_blob_data(void* p) { return static_cast<ns::Blob*>(p)->b.data(); }
-size_t ns_blob_size(void* p) { return static_cast<ns::Blob*>(p)->b.size(); }
-void ns_blob_delete(void* p) { delete static_cast<ns::Blob*>(p); }
+void ns_members_delete(int64_t* data) { delete[] data; }
 }

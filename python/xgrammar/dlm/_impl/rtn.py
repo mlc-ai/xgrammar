@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
-from .actions import ChoiceOp, ChoiceSpec
+
+@dataclass(frozen=True)
+class ChoiceSpec:
+    field_count: int
+    required_mask: int
+
+
+@dataclass(frozen=True, order=True)
+class ChoiceOp:
+    kind: Literal["push", "select_first", "select_next", "close"]
+    spec_id: int
+    field_index: int = -1
 
 
 @dataclass(frozen=True)
@@ -139,4 +152,118 @@ class _RTNBuilder:
             current = following
 
 
-__all__ = ["_RTNBuilder", "_Rule"]
+def encode_ordinary(data):
+    """Separate literal bytes (0, b) from physical markers (1, code)."""
+    result = bytearray(2 * len(data))
+    result[1::2] = data
+    return bytes(result)
+
+
+def marshal_rtn(
+    builder, root, *, byte_envelope=False, alternate_stop=False, thinking=None, implicit_tool=None
+):
+    """Encode the RTN and its optional byte/stop envelope in NSRAW001 order."""
+    data = bytearray(b"NSRAW001")
+    put = data.extend
+    pack = struct.pack
+
+    count = len(builder.byte_edges)
+    mids = (
+        {
+            pc: count + i
+            for i, pc in enumerate(pc for pc, row in enumerate(builder.byte_edges) if row)
+        }
+        if byte_envelope
+        else {}
+    )
+    start = count + len(mids)
+    answer = start if byte_envelope else root.start
+    size = start + 4 + int(alternate_stop) if byte_envelope else count
+    if thinking is None:
+        prefix, entry, body, exits = (), 0, 0, ()
+    else:
+        from xgrammar.dlm.thinking import prefix_graph
+
+        prefix, entry, body, exits = prefix_graph(thinking)
+    put(
+        pack(
+            "<III",
+            size + entry if prefix else answer,
+            size + len(prefix),
+            len(builder.choice_specs),
+        )
+    )
+    for spec in builder.choice_specs:
+        words = (spec.field_count + 63) // 64
+        put(pack("<II", spec.field_count, words))
+        put(spec.required_mask.to_bytes(words * 8, "little"))
+    kinds = {"push": 0, "select_first": 1, "select_next": 2, "close": 3}
+
+    def put_bytes(row):
+        put(pack("<I", len(row)))
+        for byte, edges in sorted(row.items()):
+            if len(edges) == 1:
+                ((target, delta),) = edges
+                put(pack("<IIIi", byte, 1, target, delta))
+            else:
+                put(pack("<II", byte, len(edges)))
+                for target, delta in sorted(edges):
+                    put(pack("<Ii", target, delta))
+
+    for pc, row in enumerate(builder.byte_edges):
+        eps = builder.epsilon_edges[pc]
+        calls = builder.call_edges[pc]
+        choices = builder.choice_edges[pc]
+        put(pack("<II", pc in builder.rule_accepts, len(eps)))
+        if eps:
+            put(pack(f"<{len(eps)}I", *sorted(eps)))
+        put(pack("<I", len(calls)))
+        for target, ret in sorted(calls):
+            put(pack("<II", target, ret))
+        put(pack("<I", len(choices)))
+        for target, op in sorted(choices):
+            put(pack("<IIIi", target, kinds[op.kind], op.spec_id, op.field_index))
+        if byte_envelope and row:
+            put(pack("<5I", 1, 0, 1, mids[pc], 0))
+        else:
+            put_bytes(row)
+
+    if byte_envelope:
+        # Split each literal transition into (ordinary, byte). The control
+        # prefix is disjoint, so ordinary token spellings cannot mimic an EOS.
+        for pc in mids:
+            put(pack("<4I", 0, 0, 0, 0))
+            put_bytes(builder.byte_edges[pc])
+        put(pack("<7I", 0, 0, 1, root.start, start + 1, 0, 0))
+        stops = {0: ((start + 3, 0),)}
+        if alternate_stop:
+            stops[1] = ((start + 3, 0),)
+        tail = [
+            ({1: ((start + 2, 0),)}, 0),
+            (stops, 0),
+            ({1: ((start + (4 if alternate_stop else 2), 0),)}, 1),
+        ]
+        if alternate_stop:
+            # After a second stop ID only canonical EOS can pad the canvas.
+            tail.append(({0: ((start + 3, 0),)}, 0))
+        for row, accept in tail:
+            put(pack("<4I", accept, 0, 0, 0))
+            put_bytes(row)
+    # These states already use the physical two-byte alphabet. The only
+    # epsilon exit enters the original answer root after the closing control.
+    for pc, row in enumerate(prefix):
+        put(pack("<II", 0, pc in exits))
+        if pc in exits:
+            put(pack("<I", answer))
+        enter_tool = pc == body and implicit_tool is not None
+        put(pack("<I", enter_tool))
+        if enter_tool:
+            put(pack("<II", implicit_tool, start + 1))
+        put(pack("<I", 0))
+        put_bytes(
+            {
+                byte: [(size + target, delta) for target, delta in edges]
+                for byte, edges in row.items()
+            }
+        )
+    return bytes(data)

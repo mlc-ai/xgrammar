@@ -16,7 +16,7 @@ def create_request_backend(server_args, tokenizer, vocab_size, eos_token_ids, co
 
 
 def _prepare_cuda_runtime(scheduler):
-    """Load the same two libraries used by the window solver before serving CUDA requests."""
+    """Load the window solver before serving CUDA requests."""
     if scheduler.tp_worker.device == "cuda":
         import torch
 

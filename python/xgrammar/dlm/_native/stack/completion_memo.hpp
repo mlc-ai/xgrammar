@@ -6,35 +6,23 @@ std::unordered_map<Thread, CompletionPrograms, ThreadHash> completion_programs;
 static constexpr size_t completion_key_limit = 8192, completion_variants = 8,
                         completion_op_limit = 524288;
 size_t completion_stored_ops = 0;
-ObservationCount completion_memo_queries = 0, completion_memo_hits = 0, completion_memo_checks = 0,
-                 completion_memo_stored = 0;
 bool check_completion_program(const Thread& seed, const std::vector<Op>& ops) const {
-  U env = U(seed[3]), base = env_count();
-  std::vector<Env> temporary;
-  auto get = [&](U id) -> const Env& { return id < base ? env_at(id) : temporary.at(id - base); };
-  auto make = [&](U parent, U spec, std::vector<uint64_t> mask) {
-    require(uint64_t(base) + temporary.size() < UINT32_MAX, "completion proof env ID overflow");
-    U id = base + temporary.size();
-    temporary.push_back({parent, spec, std::move(mask)});
-    return id;
-  };
+  U env = U(seed[3]);
+  Environments frames(UINT32_MAX, &envs, true);
   for (const auto& op : ops) {
-    env = apply_environment_op(*p, env, op, get, make);
+    env = frames.apply(*p, env, op);
     if (env == NONE) return false;
   }
   return env == 0;
 }
 bool try_completion_programs(const Thread& seed) {
-  ++completion_memo_queries;
   Thread key = seed;
   key[3] = 0;
   auto try_map = [&](const auto& map) {
     auto found = map.find(key);
     if (found == map.end()) return false;
     for (const auto& program : found->second) {
-      ++completion_memo_checks;
       if (check_completion_program(seed, program)) {
-        ++completion_memo_hits;
         return true;
       }
     }
@@ -62,6 +50,5 @@ bool remember_completion_program(const Thread& seed, std::vector<Op> ops) {
     found = completion_programs.emplace(key, CompletionPrograms{}).first;
   completion_stored_ops += ops.size();
   found->second.push_back(std::move(ops));
-  ++completion_memo_stored;
   return true;
 }

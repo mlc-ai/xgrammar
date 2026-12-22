@@ -6,9 +6,11 @@ def tokenizer_info(tokenizer, *, vocab_size, stop_token_ids):
     from xgrammar import TokenizerInfo, VocabType
 
     byte_decoder = getattr(tokenizer, "byte_decoder", None)
-    if byte_decoder is None:
+    if byte_decoder is None or stop_token_ids is None:
         return TokenizerInfo.from_huggingface(
-            tokenizer, vocab_size=vocab_size, stop_token_ids=list(stop_token_ids)
+            tokenizer,
+            vocab_size=vocab_size,
+            stop_token_ids=None if stop_token_ids is None else list(stop_token_ids),
         )
     vocab = tokenizer.get_vocab()
     added = tokenizer.get_added_vocab()

@@ -1,259 +1,178 @@
 #pragma once
-// The IF body is a clone of the maintained ordinary MAP Graph. A safe branch
-// does NOT launch its preparation/LSE/Class/Group/DP nodes at all.
+// CUDA conditional nodes share an owner. A sequence keeps its own last
+// node, so nested DELETE queries can return to their parent without
+// mutating or saving global graph-building state.
+struct GraphSequence {
+  cudaGraph_t graph;
+  cudaGraphNode_t tail = nullptr;
+  cudaGraphConditionalHandle condition(bool initial = false) {
+    cudaGraphConditionalHandle handle;
+    C10_CUDA_CHECK(cudaGraphConditionalHandleCreate(
+        &handle, graph, initial, initial ? cudaGraphCondAssignDefault : 0
+    ));
+    return handle;
+  }
+  void add(
+      void* fn, int blocks, int threads, void** args, bool cooperative = false, int bytes = 0
+  ) {
+    cudaKernelNodeParams params{};
+    params.func = fn;
+    params.gridDim = dim3(blocks);
+    params.blockDim = dim3(threads);
+    params.kernelParams = args;
+    params.sharedMemBytes = bytes;
+    cudaGraphNode_t node;
+    C10_CUDA_CHECK(
+        cudaGraphAddKernelNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &params)
+    );
+    tail = node;
+    if (cooperative) {
+      cudaKernelNodeAttrValue attr{};
+      attr.cooperative = 1;
+      C10_CUDA_CHECK(
+          cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeCooperative, &attr)
+      );
+    }
+  }
+  GraphSequence branch(cudaGraphConditionalHandle handle) {
+    cudaGraphNodeParams params{};
+    params.type = cudaGraphNodeTypeConditional;
+    params.conditional.handle = handle;
+    params.conditional.type = cudaGraphCondTypeIf;
+    params.conditional.size = 1;
+    cudaGraphNode_t node;
+    C10_CUDA_CHECK(add_graph_node(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &params));
+    tail = node;
+    return {params.conditional.phGraph_out[0]};
+  }
+};
+
+class ConditionalGraph {
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t executable = nullptr;
+  int device = -1;
+
+ public:
+  ConditionalGraph() = default;
+  ConditionalGraph(const ConditionalGraph&) = delete;
+  ConditionalGraph& operator=(const ConditionalGraph&) = delete;
+  GraphSequence start() {
+    C10_CUDA_CHECK(cudaGetDevice(&device));
+    C10_CUDA_CHECK(cudaGraphCreate(&graph, 0));
+    return {graph};
+  }
+  void compile() { C10_CUDA_CHECK(cudaGraphInstantiateWithFlags(&executable, graph, 0)); }
+  void launch(cudaStream_t stream) { C10_CUDA_CHECK(cudaGraphLaunch(executable, stream)); }
+  ~ConditionalGraph() {
+    if (!graph) return;
+    try {
+      c10::cuda::CUDAGuard guard(device);
+      if (executable) cudaGraphExecDestroy(executable);
+      cudaGraphDestroy(graph);
+    } catch (...) {
+    }
+  }
+};
+
+// Both a proposal certificate and a single-deletion trial traverse the same
+// graph. Only the width of the probes and their input validation differ.
+struct Reachability {
+  CertificateView view{};
+  Tensor verdict;
+  std::vector<Tensor> buffers;
+  void* kernel = nullptr;
+  int blocks = 1, shared = 0;
+  bool cooperative = false;
+  int64_t bytes = 0;
+
+  void prepare(Workspace& w, bool deletion) {
+    view = w.certificate();
+    auto allocate = [&](int64_t n, torch::ScalarType type) {
+      buffers.push_back(w.empty({n}, type));
+      bytes += buffers.back().nbytes();
+      return buffers.back();
+    };
+    view.tiles = deletion ? 1 : (w.vocab + 4095) / 4096;
+    view.known = allocate(w.h, torch::kInt32).data_ptr<int>();
+    view.tile_invalid = allocate(int64_t(w.h) * view.tiles, torch::kInt32).data_ptr<int>();
+    verdict = allocate(1, torch::kInt32);
+    view.verdict = verdict.data_ptr<int>();
+    const char* segmented_setting = std::getenv("DCONSTRAIN_CERTIFICATE_SEGMENTED");
+    bool segmented =
+        w.edge_mode() && (deletion || !segmented_setting || std::strcmp(segmented_setting, "0"));
+    if (!deletion && !segmented && w.c <= 64) {
+      kernel = (void*)certificate_fused_small;
+      shared = 2 * w.c;
+      return;
+    }
+    int frontier_bytes = 8 * ((w.c + 31) / 32) + w.g;
+    if (!deletion && !segmented && w.c <= 512 && frontier_bytes <= 48000) {
+      kernel = (void*)certificate_fused_frontier;
+      shared = frontier_bytes;
+      return;
+    }
+    cooperative = true;
+    view.frontiers = allocate(2LL * w.c, torch::kUInt8).data_ptr<uint8_t>();
+    int tiles;
+    if (segmented) {
+      tiles = (w.job_capacity + 31) / 32;
+      const char* flag = std::getenv(
+          deletion ? "DCONSTRAIN_DELETE_SPARSE_PREFIX" : "DCONSTRAIN_CERTIFICATE_SPARSE_PREFIX"
+      );
+      bool sparse = deletion ? !flag || std::strcmp(flag, "0") : flag && !std::strcmp(flag, "1");
+      const char* early = std::getenv("DCONSTRAIN_CERTIFICATE_EARLY_EXIT");
+      bool stop = !deletion && early && !std::strcmp(early, "1");
+      if (stop) view.layer_counts = allocate(w.h + 1, torch::kInt32).data_ptr<int>();
+      view.tile_reachable = allocate(w.job_capacity, torch::kUInt8).data_ptr<uint8_t>();
+      if (sparse) {
+        view.prefix_resume = allocate(2, torch::kInt32).data_ptr<int>();
+        view.frontier_ids = allocate(CertificateFrontierCapacity, torch::kInt32).data_ptr<int>();
+        shared = CertificateFrontierSharedBytes;
+        kernel = stop ? (void*)certificate_walk<8, true, true, true>
+                      : (void*)certificate_walk<8, true, false, true>;
+      } else {
+        kernel = stop ? (void*)certificate_walk<8, true, true> : (void*)certificate_walk<8, true>;
+      }
+    } else {
+      tiles = deletion ? (w.c + 31) / 32 : (w.c + 7) / 8;
+      kernel = deletion ? (void*)certificate_walk<8, false> : (void*)certificate_walk<32, false>;
+    }
+    int active = 0;
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, 256, shared));
+    auto props = at::cuda::getDeviceProperties(w.input.get_device());
+    TORCH_CHECK(props->cooperativeLaunch && active > 0, "cooperative certificate unavailable");
+    blocks = std::max(1, std::min({256, tiles, std::min(2, active) * props->multiProcessorCount}));
+  }
+  void append(GraphSequence& sequence, cudaGraphConditionalHandle handle) {
+    void* args[] = {&view, &handle};
+    sequence.add(kernel, blocks, 256, args, cooperative, shared);
+  }
+};
+
 class CertificateGraph {
  public:
   std::shared_ptr<Workspace> owner;
-  CertificateView view{};
-  uint64_t bound_epoch = 0;
-  Tensor native_packet, policy_counters, round_eligible, layer_counts, prefix_resume;
-  bool stop_empty = false, profile_layers = false, sparse_prefix = false;
-  std::shared_ptr<PosteriorContext> shared_csr;
-  Tensor legal_classes, legal_groups, known, bad, control, verdict, frontiers, out_offsets,
-      out_permutation, out_columns, out_temp, out_target, out_label, frontier_ids, tile_reachable;
-  cudaGraph_t graph = nullptr;
-  cudaGraphExec_t executable = nullptr;
-  cudaGraphConditionalHandle handle{};
-  std::string mode;
-  int blocks = 1;
-  uint64_t replays = 0, binds = 0;
-  CertificateGraph(
-      std::shared_ptr<LeaseOwner> lease, uintptr_t map_graph, std::shared_ptr<PosteriorContext> csr
-  )
-      : owner(lease->owner), shared_csr(std::move(csr)) {
-    TORCH_CHECK(
-        shared_csr && shared_csr->owner == owner,
-        "certificate and posterior require the same workspace"
-    );
+  Reachability proof;
+  Tensor native_packet;
+  ConditionalGraph graph;
+  CertificateGraph(std::shared_ptr<LeaseOwner> lease, uintptr_t map_graph) : owner(lease->owner) {
     lease->check();
     auto& w = *owner;
     c10::cuda::CUDAGuard guard(w.input.device());
-    auto ints = w.input.options().dtype(torch::kInt32);
-    legal_classes = torch::empty({w.k}, ints);
-    legal_groups = torch::empty({w.g}, ints);
-    known = torch::empty({w.h}, ints);
-    bad = torch::empty({w.h, (w.vocab + 4095) / 4096}, ints);
-    verdict = torch::empty({}, ints);
-    control = torch::empty({2}, ints.dtype(torch::kInt64));
-    native_packet = torch::empty({3}, ints.dtype(torch::kInt64));
-    frontiers = torch::empty({2, w.c}, ints.dtype(torch::kUInt8));
-    view.meta = w.meta.data_ptr<int>();
-    view.prepared = w.prepared.data_ptr<int>();
-    view.offsets = w.offsets.data_ptr<int>();
-    view.permutation = w.permutation.data_ptr<int>();
-    view.source = w.sources;
-    view.label = w.labels;
-    view.terminal = w.terminal;
-    view.cells = w.c;
-    view.groups = w.g;
-    view.classes = w.k;
-    view.row_bytes = w.row_bytes;
-    view.observed = w.prepared_fixed ? w.fixed_mask.data_ptr<bool>() : nullptr;
-    view.strict_native = w.prepared_strict_native;
-    view.native_packet = w.prepared_fixed ? native_packet.data_ptr<int64_t>() : nullptr;
-    view.horizon = w.h;
-    view.mask = w.mask;
-    view.vocab = w.vocab;
-    view.tiles = (w.vocab + 4095) / 4096;
-    view.lookup = w.token_class.data_ptr<int>();
-    view.ambiguous = w.frozen_safe.data_ptr<int>();
-    view.rows = w.rows;
-    view.predicates = w.predicates;
-    view.class_offsets = w.classes_offsets.data_ptr<int>();
-    view.class_permutation = w.classes_perm.data_ptr<int>();
-    view.token_ids = w.owned_tokens.data_ptr<int>();
-    view.class_legal = legal_classes.data_ptr<int>();
-    view.group_legal = legal_groups.data_ptr<int>();
-    view.known = known.data_ptr<int>();
-    view.tile_invalid = bad.data_ptr<int>();
-    view.verdict = verdict.data_ptr<int>();
-    view.control = control.data_ptr<int64_t>();
-    view.frontiers = frontiers.data_ptr<uint8_t>();
-    const int support_slots = w.g;
-    mode = w.c <= 64                                                             ? "single"
-           : w.c <= 512 && 8 * int64_t((w.c + 31) / 32) + support_slots <= 48000 ? "frontier"
-                                                                                 : "multi32";
-    const char* segmented_setting = std::getenv("DCONSTRAIN_CERTIFICATE_SEGMENTED");
-    const char* early_setting = std::getenv("DCONSTRAIN_CERTIFICATE_EARLY_EXIT");
-    stop_empty = early_setting && std::string(early_setting) == "1";
-    const char* prefix_setting = std::getenv("DCONSTRAIN_CERTIFICATE_SPARSE_PREFIX");
-    sparse_prefix = (prefix_setting && std::string(prefix_setting) == "1");
-    auto segmented_kernel =
-        sparse_prefix
-            ? (stop_empty ? (profile_layers ? certificate_fused_segmented<true, true, true>
-                                            : certificate_fused_segmented<true, false, true>)
-                          : (profile_layers ? certificate_fused_segmented<false, true, true>
-                                            : certificate_fused_segmented<false, false, true>))
-            : (stop_empty ? (profile_layers ? certificate_fused_segmented<true, true, false>
-                                            : certificate_fused_segmented<true, false, false>)
-                          : (profile_layers ? certificate_fused_segmented<false, true, false>
-                                            : certificate_fused_segmented<false, false, false>));
-    if (w.edge_mode() && !(segmented_setting && std::string(segmented_setting) == "0")) {
-      mode = "segmented";
-      tile_reachable = torch::empty({w.job_capacity}, ints.dtype(torch::kUInt8));
-      view.jobs_meta = w.job_meta.data_ptr<int>();
-      view.job_offsets = w.job_offsets.data_ptr<int>();
-      view.job_targets = w.job_targets.data_ptr<int>();
-      view.job_begins = w.job_begins.data_ptr<int>();
-      view.job_ends = w.job_ends.data_ptr<int>();
-      view.heavy_rows = w.job_heavy_rows.data_ptr<int>();
-      view.tile_reachable = tile_reachable.data_ptr<uint8_t>();
-      if (stop_empty || profile_layers) {
-        layer_counts = torch::empty({w.h + 1}, ints);
-        view.layer_counts = layer_counts.data_ptr<int>();
-      }
-      if (sparse_prefix) {
-        prefix_resume = torch::empty({2}, ints);
-        frontier_ids = torch::empty({CertificateFrontierCapacity}, ints);
-        view.prefix_resume = prefix_resume.data_ptr<int>();
-        view.frontier_ids = frontier_ids.data_ptr<int>();
-        view.target = w.owned_targets.data_ptr<int>();
-        view.out_offsets = shared_csr->source_off.data_ptr<int>();
-        view.out_perm = shared_csr->source_perm.data_ptr<int>();
-      }
-      int active = 0;
-      C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &active, segmented_kernel, 256, sparse_prefix ? CertificateFrontierSharedBytes : 0
+    proof.prepare(w, false);
+    native_packet = w.empty({3}, torch::kInt64);
+    proof.view.native_packet = w.prepared_fixed ? native_packet.data_ptr<int64_t>() : nullptr;
+    auto root = graph.start();
+    auto needed = map_graph ? root.condition(true) : cudaGraphConditionalHandle{};
+    proof.append(root, needed);
+    if (map_graph) {
+      auto branch = root.branch(needed);
+      cudaGraphNode_t child;
+      C10_CUDA_CHECK(cudaGraphAddChildGraphNode(
+          &child, branch.graph, nullptr, 0, reinterpret_cast<cudaGraph_t>(map_graph)
       ));
-      auto props = at::cuda::getDeviceProperties(w.input.get_device());
-      TORCH_CHECK(props->cooperativeLaunch, "segmented certificate unavailable");
-      blocks = std::max(
-          1,
-          std::min(
-              {256,
-               (w.job_capacity + 31) / 32,
-               2 * props->multiProcessorCount,
-               active * props->multiProcessorCount}
-          )
-      );
     }
-    if (mode == "multi32") {
-      int active = 0;
-      C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &active, certificate_fused_multi_warp<32>, 256, 0
-      ));
-      auto props = at::cuda::getDeviceProperties(w.input.get_device());
-      TORCH_CHECK(props->cooperativeLaunch, "cooperative certificate unavailable");
-      blocks = std::max(
-          1,
-          std::min(
-              {256,
-               (w.c + 8 - 1) / 8,
-               2 * props->multiProcessorCount,
-               active * props->multiProcessorCount}
-          )
-      );
-    }
-    if (mode == "frontier") {
-      w.reserve_csr(w.a, w.c, out_offsets, out_permutation, out_columns, out_temp);
-      out_target = torch::empty({w.a}, ints);
-      out_label = torch::empty({w.a}, ints);
-      view.out_offsets = out_offsets.data_ptr<int>();
-      view.out_target = out_target.data_ptr<int>();
-      view.out_label = out_label.data_ptr<int>();
-    }
-    try {
-      C10_CUDA_CHECK(cudaGraphCreate(&graph, 0));
-      C10_CUDA_CHECK(cudaGraphConditionalHandleCreate(&handle, graph, 1, cudaGraphCondAssignDefault)
-      );
-      cudaGraphNode_t probe, branch;
-      cudaKernelNodeParams params{};
-      void* args[] = {&view, &handle};
-      if (mode == "segmented")
-        params.func = reinterpret_cast<void*>(segmented_kernel);
-      else if (mode == "single")
-        params.func = reinterpret_cast<void*>(certificate_fused_small);
-      else if (mode == "frontier")
-        params.func = reinterpret_cast<void*>(certificate_fused_frontier);
-      else
-        params.func = reinterpret_cast<void*>(certificate_fused_multi_warp<32>);
-      params.gridDim = dim3(blocks);
-      params.blockDim = dim3(256);
-      params.kernelParams = args;
-      if (mode == "single") params.sharedMemBytes = 2 * w.c;
-      if (mode == "frontier") params.sharedMemBytes = 8 * ((w.c + 31) / 32) + support_slots;
-      if (mode == "segmented" && sparse_prefix)
-        params.sharedMemBytes = CertificateFrontierSharedBytes;
-      C10_CUDA_CHECK(cudaGraphAddKernelNode(&probe, graph, nullptr, 0, &params));
-      if (mode == "multi32" || mode == "segmented") {
-        cudaKernelNodeAttrValue attr{};
-        attr.cooperative = 1;
-        C10_CUDA_CHECK(
-            cudaGraphKernelNodeSetAttribute(probe, cudaKernelNodeAttributeCooperative, &attr)
-        );
-      }
-      cudaGraphNodeParams conditional{};
-      conditional.type = cudaGraphNodeTypeConditional;
-      conditional.conditional.handle = handle;
-      conditional.conditional.type = cudaGraphCondTypeIf;
-      conditional.conditional.size = 1;
-      C10_CUDA_CHECK(add_graph_node(&branch, graph, &probe, 1, &conditional));
-      if (map_graph) {
-        cudaGraphNode_t child;
-        C10_CUDA_CHECK(cudaGraphAddChildGraphNode(
-            &child,
-            conditional.conditional.phGraph_out[0],
-            nullptr,
-            0,
-            reinterpret_cast<cudaGraph_t>(map_graph)
-        ));
-      }
-      C10_CUDA_CHECK(cudaGraphInstantiateWithFlags(&executable, graph, 0));
-    } catch (...) {
-      if (executable) cudaGraphExecDestroy(executable);
-      if (graph) cudaGraphDestroy(graph);
-      throw;
-    }
-  }
-  ~CertificateGraph() {
-    try {
-      c10::cuda::CUDAGuard guard(owner->input.device());
-      if (executable) cudaGraphExecDestroy(executable);
-      if (graph) cudaGraphDestroy(graph);
-    } catch (...) {
-    }
-  }
-  void bind(std::shared_ptr<LeaseOwner> lease) {
-    lease->check();
-    TORCH_CHECK(lease->owner == owner, "certificate bind owner changed");
-    auto& w = *owner;
-    c10::cuda::CUDAGuard guard(w.input.device());
-    auto stream = at::cuda::getCurrentCUDAStream(w.input.get_device()).stream();
-    TORCH_CHECK(stream == w.last_stream, "certificate bind stream changed");
-    if (bound_epoch != lease->epoch) {
-      if (mode == "segmented" && sparse_prefix) shared_csr->bind(lease);
-      if (mode == "frontier") {
-        w.build_csr(
-            w.sources,
-            w.actual_a,
-            w.actual_c,
-            w.c,
-            out_offsets,
-            out_permutation,
-            out_columns,
-            out_temp,
-            stream
-        );
-        if (w.actual_a)
-          reorder_payload<<<(w.actual_a + 255) / 256, 256, 0, stream>>>(
-              out_permutation.data_ptr<int>(),
-              w.owned_targets.data_ptr<int>(),
-              w.labels,
-              out_target.data_ptr<int>(),
-              out_label.data_ptr<int>(),
-              w.actual_a
-          );
-      }
-      certificate_class_legal<<<(w.actual_k + 255) / 256, 256, 0, stream>>>(view);
-      certificate_group_legal<<<(w.actual_g + 255) / 256, 256, 0, stream>>>(
-          view,
-          w.support_offset.data_ptr<int>(),
-          w.support_id.data_ptr<int>(),
-          reinterpret_cast<uint32_t*>(w.support_bits.data_ptr<int>())
-      );
-      bound_epoch = lease->epoch;
-      ++binds;
-    }
+    graph.compile();
   }
   void replay_into(
       std::shared_ptr<LeaseOwner> lease, Tensor logits, Tensor tokens, Tensor holes, Tensor packet
@@ -283,7 +202,7 @@ class CertificateGraph {
             packet.scalar_type() == torch::kInt64 && packet.numel() == 3,
         "certificate tape dtype/geometry changed"
     );
-    bind(lease);
+    auto& view = proof.view;
     if (w.prepared_fixed && packet.data_ptr() != native_packet.data_ptr())
       native_packet.copy_(packet);
     certificate_classify_validate<<<dim3(view.tiles, w.h), 256, 0, stream>>>(
@@ -293,9 +212,8 @@ class CertificateGraph {
         holes.data_ptr<bool>(),
         packet.data_ptr<int64_t>()
     );
-    C10_CUDA_CHECK(cudaGraphLaunch(executable, stream));
+    graph.launch(stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    ++replays;
   }
   void run_native(
       std::shared_ptr<LeaseOwner> lease,
@@ -311,14 +229,14 @@ class CertificateGraph {
       Tensor output,
       Tensor accepted,
       Tensor receipt,
-      Tensor counters,
-      c10::optional<Tensor> confidence = c10::nullopt,
-      c10::optional<Tensor> stage_status = c10::nullopt
+      Tensor confidence,
+      Tensor stage_status
   ) {
     lease->check();
     auto& w = *owner;
+    auto& view = proof.view;
     TORCH_CHECK(
-        w.prepared_fixed && view.observed == w.fixed_mask.data_ptr<bool>(),
+        w.prepared_fixed && view.native_packet == native_packet.data_ptr<int64_t>(),
         "native round requires the frozen-aware MAP graph"
     );
     auto vector = [&](const Tensor& t, torch::ScalarType type, int n) {
@@ -337,18 +255,12 @@ class CertificateGraph {
     vector(accepted, torch::kBool, w.h);
     TORCH_CHECK(receipt.numel() == 4 || receipt.numel() == 5, "native receipt size");
     vector(receipt, torch::kInt64, receipt.numel());
+    vector(confidence, torch::kFloat32, w.h);
     TORCH_CHECK(
-        counters.numel() == 0 || counters.numel() == 6 || counters.numel() == 7,
-        "invalid execution latch geometry"
+        stage_status.device() == w.input.device() && stage_status.scalar_type() == torch::kInt32 &&
+            stage_status.numel() == 1,
+        "stage status geometry changed"
     );
-    vector(counters, torch::kInt64, counters.numel());
-    if (confidence) vector(*confidence, torch::kFloat32, w.h);
-    if (stage_status)
-      TORCH_CHECK(
-          stage_status->device() == w.input.device() &&
-              stage_status->scalar_type() == torch::kInt32 && stage_status->numel() == 1,
-          "stage status geometry changed"
-      );
     replay_into(lease, logits, known, holes, packet);
     publish_native_round<<<1, 256, 0, w.last_stream>>>(
         view,
@@ -363,11 +275,8 @@ class CertificateGraph {
         output.data_ptr<int64_t>(),
         accepted.data_ptr<bool>(),
         receipt.data_ptr<int64_t>(),
-        counters.data_ptr<int64_t>(),
-        confidence ? confidence->data_ptr<float>() : nullptr,
-        stage_status ? stage_status->data_ptr<int>() : nullptr,
-        counters.numel() == 7 ? counters.data_ptr<int64_t>() + 6 : nullptr,
-        false,
+        confidence.data_ptr<float>(),
+        stage_status.data_ptr<int>(),
         receipt.numel() == 5
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();

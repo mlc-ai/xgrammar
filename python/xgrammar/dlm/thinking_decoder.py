@@ -97,15 +97,35 @@ class ThinkingDecoder(BlockDecoder):
     def commit(self, token_ids):
         return self.preview_commit(token_ids).apply()
 
-    def seal(self, scores, proposal, reserved, *, log_softmax_on_miss=False):
+    def replay(self, token_ids):
+        if not self.in_thought:
+            result = super().replay(token_ids)
+            self._answer_started = True
+            return result
+        self.begin_native(len(token_ids), False)
+        try:
+            return self.commit(token_ids)
+        finally:
+            self._native_width = 0
+
+    def seal(self, scores, proposal, reserved=(), *, mask_token_id=None, log_softmax_on_miss=False):
         """Accept a legal native canvas unchanged. Repair only at the publication boundary."""
+        if not self.in_thought:
+            return super().seal(
+                scores,
+                proposal,
+                reserved,
+                mask_token_id=mask_token_id,
+                log_softmax_on_miss=log_softmax_on_miss,
+            )
+        proposal = self._proposal(scores, proposal)
         tape = proposal.tolist()
         try:
             ticket = self.preview_commit(tape)
             if not any(t in reserved for t in tape):
                 if ticket.complete or (
-                    self.grammar._stack.lazy_windows
-                    and self.cursor.session.productive(ticket.block._state)
+                    self.grammar._stack.cached_head is not None
+                    and self.cursor.productive(ticket.block._state)
                 ):
                     return proposal, tape, ticket
         except ValueError:
@@ -125,8 +145,8 @@ class ThinkingDecoder(BlockDecoder):
         # An early native EOS or physical Kimi tool section is a model
         # signal to leave reasoning. Preserve the required explicit close.
         boundary = set(self.grammar.stop_token_ids)
-        if self.grammar.output_format == "kimi_tool_call":
-            boundary.add(self.grammar._stack.control_token_ids[0])
+        if self.grammar.answer_start is not None:
+            boundary.add(self.grammar.answer_start)
         if index == len(tape) and self.opened:
             signal = next((i for i, t in enumerate(tape) if t in boundary), None)
             if signal is not None:

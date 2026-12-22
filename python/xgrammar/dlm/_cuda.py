@@ -28,33 +28,25 @@ class _FastRound:
 
         self.invalid = vector(torch.int32)
         self.known, self.holes = vector(torch.long), vector(torch.bool)
-        self.weighted = (
-            native.WeightedEditContext(lease, reserved[1], True) if weighted_delete else None
-        )
+        self.weighted = native.WeightedEditContext(lease, reserved[1]) if weighted_delete else None
         if self.weighted is None:
             self.current, self.current_probability = vector(torch.long), vector(torch.float32)
             self.posterior = native.PosteriorContext(lease, True)
         else:
-            self.weighted.bind(lease)
             self.current = self.weighted.current
             self.current_probability = self.weighted.current_probability
             self.posterior = self.weighted.posterior
         self.output, self.accepted = vector(torch.long), vector(torch.bool)
         self.receipt = vector(torch.long, 5 if weighted_delete else 4)
-        self._publication_latch = vector(torch.long, 0)
         self.graph = torch.cuda.CUDAGraph(keep_graph=True)
         stream = torch.cuda.Stream(device=anchor.device)
         stream.wait_stream(torch.cuda.current_stream(anchor.device))
-        # The native prepared kernel can write only its own score buffer.
-        self.scratch = vector(torch.float32, 0)
         with torch.cuda.stream(stream):
             self.graph.capture_begin(capture_error_mode="thread_local")
             try:
                 # This source belongs to the round. Hits never enter the numeric child.
                 lease.stabilize_scores(self.source, offsets, True)
-                lease.capture_fixed_prepare(
-                    self.source, self.scratch, self.invalid, list(reserved), strict_native=True
-                )
+                lease.capture_fixed_prepare(self.source, self.invalid)
                 if self.weighted is None:
                     self.witness = lease.capture_numeric()
                     self.posterior.launch_paired(
@@ -64,7 +56,7 @@ class _FastRound:
                     self.witness = self.weighted.capture(lease, self.source)
             finally:
                 self.graph.capture_end()
-        self.proof = native.CertificateGraph(lease, self.graph.raw_cuda_graph(), self.posterior)
+        self.proof = native.CertificateGraph(lease, self.graph.raw_cuda_graph())
 
     def submit(self, scores, canvas, frozen, proposals, candidates, *, permit_delete=True):
         if self.weighted is not None:
@@ -76,14 +68,7 @@ class _FastRound:
         self.current.copy_(canvas)
         packet = self.proof.native_packet
         self.lease.stage_native(
-            canvas,
-            frozen,
-            proposals,
-            candidates,
-            self.known,
-            self.holes,
-            packet,
-            model_vocab_size=self.vocab_size,
+            canvas, frozen, proposals, candidates, self.known, self.holes, packet, self.vocab_size
         )
         self.proof.run_native(
             self.lease,
@@ -99,7 +84,6 @@ class _FastRound:
             self.output,
             self.accepted,
             self.receipt,
-            self._publication_latch,
             self.posterior.values,
             self.posterior.status,
         )
@@ -143,22 +127,9 @@ class _FastRound:
 
 def pack_canvas(prepared, width):
     """Pack the current request window on the host, independently of model logits."""
-    bridge, _ = _extensions()
     graph, members = prepared.graph, prepared.memberships
-    if hasattr(graph, "ranges"):
-        return bridge.pack_ranges(
-            graph.ranges,
-            graph.terminal,
-            members.tokens,
-            members.owners,
-            members.groups,
-            graph.cells,
-            graph.horizon,
-            width,
-            graph.edge_count,
-        )
-    return bridge.pack(
-        graph.edges,
+    return _extensions().Canvas(
+        graph.ranges if hasattr(graph, "ranges") else graph.edges,
         graph.terminal,
         members.tokens,
         members.owners,
@@ -166,6 +137,7 @@ def pack_canvas(prepared, width):
         graph.cells,
         graph.horizon,
         width,
+        graph.edge_count,
     )
 
 
@@ -177,15 +149,13 @@ class CudaMap:
         width = vocab_size + int(self.padding)
         self.vocabulary_size = vocab_size
         self.offsets = torch.empty(scores.shape[0], dtype=torch.float32, device=self.device)
-        _, self.native = _extensions()
+        self.native = _extensions()
         layout = getattr(prepared, "_cuda_layout", None)
         if layout is None:
             layout = pack_canvas(prepared, width)
-        publication, workspaces = resources.for_device(self.device)
-        self.workspaces = workspaces
-        self.published = publication.publish(layout)
-        self.lease = workspaces.acquire_native(
-            self.published.capsule, self._scores(scores), mask_id, list(reserved)
+        self.workspaces = resources.for_device(self.device)
+        self.lease = self.workspaces.acquire_native(
+            layout, self._scores(scores), mask_id, list(reserved)
         )
         self.round = None
         self.weighted_delete = False
@@ -260,7 +230,6 @@ class CudaMap:
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             self.edits = self.round = None
             self.lease.release()
-            self.published = None
 
 
 class _EmptyCudaMap:

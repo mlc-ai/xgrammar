@@ -13,6 +13,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 
 from ...compiler import GrammarCompiler
+from .requests import open_decoder
 
 
 def enable_json_backend(scheduler):
@@ -33,7 +34,6 @@ def make_json_backend(scheduler, native_reasoner=None):
         mask_token_id=config.mask_id,
         control_token_ids=(config.delete_token_id, config.split_token_id),
         horizon=config.block_size,
-        cache_size=0,  # GrammarManager caches the compiled object and copies the cursor.
     )
     return JsonBackend(native_reasoner, compiler, model.context_len)
 
@@ -49,12 +49,21 @@ class JsonBackend(BaseGrammarBackend):
         self.context_len = context_len
 
     def dispatch_json(self, key_string):
-        return JsonWindow(self.compiler.compile_json_schema(key_string), self.context_len)
+        job = self.compiler.prepare_schema(key_string)
+        return JsonWindow(job, self.context_len, self.compiler.stops)
 
     def get_cached_or_future_value(self, key, require_reasoning):
         if key[0] != "json":
             return InvalidGrammarObject(self.json_only), True
-        return super().get_cached_or_future_value(key, require_reasoning)
+        # GrammarManager parks a host Future before prefill. Return a usable
+        # request object instead, retaining the host's JSON admission checks.
+        try:
+            grammar = self._init_value_dispatch(key, require_reasoning)
+        except (TypeError, ValueError, OverflowError, RuntimeError) as error:
+            return InvalidGrammarObject(str(error)), True
+        if not isinstance(grammar, InvalidGrammarObject):
+            grammar.maybe_init_reasoning(require_reasoning)
+        return grammar, True
 
     def resume_dllm_requests(self, scheduler):
         for req in scheduler.grammar_manager.get_ready_grammar_requests():
@@ -75,20 +84,26 @@ class JsonBackend(BaseGrammarBackend):
 
     def reset(self):
         super().reset()
+        self.compiler.clear_cache()
         if self.other is not None:
             self.other.reset()
 
+    def close(self):
+        self.executor.shutdown(wait=True)
+        self.compiler.close()
+
 
 class JsonWindow(BaseGrammarObject):
-    def __init__(self, compiled, context_len):
+    def __init__(self, job, context_len, stops):
         super().__init__()
-        self.compiled = compiled
+        self.job = job
+        self.stops = stops
         self.context_len = context_len
-        self.grammar_stats = GrammarStats(dispatch_type="json")
+        self.grammar_stats = GrammarStats(dispatch_type="json", is_cache_hit=job.cache_hit)
         self.decoder = self.owner = self.block = None
 
     def copy(self):
-        return type(self)(self.compiled, self.context_len)
+        return type(self)(self.job, self.context_len, self.stops)
 
     def bind_dllm_request(self, req):
         self.owner = proxy(req)
@@ -96,8 +111,11 @@ class JsonWindow(BaseGrammarObject):
     def _open(self, algorithm, state):
         if self.block is state:
             return self.span
+        start = state["prompt_len"]
+        if start == algorithm.block_size:
+            return slice(start, start)
         if self.decoder is None:
-            self.decoder = self.compiled.new_decoder(stop_at_eos=True)
+            self.decoder = open_decoder(self.job, self.grammar_stats)
             finalize(self, self.decoder.close)
         elif self.decoder.prepared is not None:
             # Retraction can discard an uncommitted FDFO block.
@@ -105,7 +123,6 @@ class JsonWindow(BaseGrammarObject):
         req = self.owner
         available = self.context_len - req.seqlen
         budget = max(0, min(req.sampling_params.max_new_tokens - len(req.output_ids), available))
-        start = state["prompt_len"]
         width = min(algorithm.block_size - start, budget)
         self.span = slice(start, start + width)
         self.block = state
@@ -169,25 +186,22 @@ class JsonWindow(BaseGrammarObject):
             return ready
         block = slice(row * algorithm.block_size, (row + 1) * algorithm.block_size)
         ids, logits = batch.input_ids[block], logits[block]
-        stop = self.compiled.stop_token_ids[0]
+        stop = self.stops[0]
         if "json_ticket" not in state:
             try:
+                if state.get("json_error"):
+                    raise ValueError(state["json_error"])
                 span = self._open(algorithm, state)
                 final = ids.clone()
                 tokens = final[span]
-                if state.get("json_error"):
-                    raise ValueError(state["json_error"])
                 if tokens.numel():
-                    try:
-                        ticket = self.decoder.preview_commit(tokens.tolist())
-                    except ValueError:
-                        reserved = (
-                            algorithm.mask_id,
-                            algorithm.delete_token_id,
-                            algorithm.split_token_id,
-                        )
-                        tokens.copy_(self.decoder.maximize(logits[span], reserved))
-                        ticket = self.decoder.preview_commit(tokens.tolist())
+                    resolved, _, ticket = self.decoder.seal(
+                        logits[span],
+                        tokens,
+                        (algorithm.mask_id, algorithm.delete_token_id, algorithm.split_token_id),
+                    )
+                    if resolved is not tokens:
+                        tokens.copy_(resolved)
                 else:
                     ticket = None
                     if not self.decoder.complete:
@@ -213,14 +227,15 @@ class JsonWindow(BaseGrammarObject):
             req.request_finish(
                 FINISH_ABORT(state["json_error"], HTTPStatus.BAD_REQUEST, "BadRequestError")
             )
-            self.decoder.close()
+            if self.decoder is not None:
+                self.decoder.close()
         elif ticket is not None:
             ticket.apply()
             if ticket.complete:
                 req = self.owner
                 if req.sampling_params.ignore_eos:
                     tape = ids[self.span].tolist()
-                    end = next(i for i, t in enumerate(tape) if t in self.compiled.stop_token_ids)
+                    end = next(i for i, t in enumerate(tape) if t in self.stops)
                     req.finished_len = len(req.output_ids) + end + 1
                     req.request_finish(FINISH_MATCHED_TOKEN(matched=tape[end]))
                 self.decoder.close()

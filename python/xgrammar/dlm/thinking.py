@@ -3,8 +3,7 @@
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-from ._impl.dconstrain._core.grammars.json.rtn_builder import _RTNBuilder
-from ._impl.stack_compiler.kimi import encode_ordinary
+from ._impl.rtn import _RTNBuilder, encode_ordinary
 
 # Disjoint from ordinary (0, byte), JSON EOS and the Kimi call controls.
 OPEN = bytes((1, 240))
@@ -21,6 +20,11 @@ class ThinkingFormat:
 LLADA = ThinkingFormat("<think>", "</think>", b"")
 GEMMA = ThinkingFormat("<|channel>", "<channel|>", b"thought\n")
 FORMATS = {"llada": LLADA, "gemma": GEMMA}
+
+
+def validate_thinking_limit(thinking, limit):
+    if limit is not None and (not thinking or type(limit) is not int or limit < 0):
+        raise ValueError("a nonnegative thinking limit requires a thinking channel")
 
 
 @dataclass(frozen=True)

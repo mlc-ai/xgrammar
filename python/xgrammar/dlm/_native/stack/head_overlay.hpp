@@ -2,18 +2,13 @@
 // registries append only states/stacks not already present in that prefix.
 std::shared_ptr<const Session> shared_head;
 U head_states = 0, head_stacks = 0, head_envs = 0;
-ObservationCount shared_row_hits = 0, shared_state_hits = 0, shared_stack_hits = 0,
-                 shared_env_hits = 0;
 // Missing views of a shared state stay sparse; private arrays use only the
 // appended suffix. A new request must not allocate O(head_states) slots.
 std::unordered_map<U, TemplateBinding> head_binding_memos;
 std::unordered_map<U, bool> head_productivity_memos;
 size_t state_count() const { return size_t(head_states) + states.size(); }
 size_t stack_count() const { return size_t(head_stacks) + stacks.size(); }
-size_t env_count() const { return size_t(head_envs) + envs.size(); }
-const Env& env_at(U id) const {
-  return id < head_envs ? shared_head->envs.at(id) : envs.at(id - head_envs);
-}
+const Env& env_at(U id) const { return envs.at(id); }
 const Threads& state_at(U id) const {
   return id < head_states ? shared_head->states.at(id) : states.at(id - head_states);
 }
@@ -25,7 +20,6 @@ const ReturnSummary& stack_summary(U id) const {
                           : stack_summaries.at(id - head_stacks);
 }
 U find_shared_state(const Threads& value) {
-  NS_PROF(5);
   if (!shared_head) return NONE;
   for (const auto& t : value)
     if (U(t[1]) >= head_stacks || U(t[3]) >= head_envs) return NONE;
@@ -37,7 +31,6 @@ U find_shared_state(const Threads& value) {
         shared_head->state_ids.find(value, StateIndex::hash(value), [&](U state) -> const Threads& {
           return shared_head->state_at(state);
         });
-  if (id != NONE) ++shared_state_hits;
   return id;
 }
 
@@ -81,9 +74,9 @@ void remember_productivity(U state, bool value) {
   productive_cache[offset] = value;
 }
 explicit Session(std::shared_ptr<const Session> base)
-    : p(base->p), cap(base->cap), start(base->start) {
+    : p(base->p), cap(base->cap), start(base->start), envs(cap, &base->envs) {
   require(
-      !base->shared_head && base->lazy_productivity && base->rows.size() == 1,
+      !base->shared_head && base->lazy_productivity && !base->rows.empty(),
       "invalid shared head snapshot"
   );
   shared_head = std::move(base);
@@ -95,9 +88,6 @@ explicit Session(std::shared_ptr<const Session> base)
   single_states.clear();
   stacks.clear();
   stack_ids.clear();
-  envs.clear();
-  env_ids.clear();
-  small_env_ids.clear();
   token_program = shared_head->token_program;
   templates = shared_head->templates;
   lazy_productivity = true;

@@ -1,131 +1,30 @@
 // Immutable, caller-independent token partition. No Session/stack/env here.
 // Source selectors are unions of disjoint atoms; grammar effects stay symbolic.
 void compile_selector_partition(TokenProgram& t) {
-  auto begin = xgrammar::dlm::ObservationTime();
   t.pad_group = t.groups.intern(t.vocab->pads);
   t.empty_piece_group = t.groups.intern(t.vocab->trie[0].tokens);
   t.source_group_count = t.groups.values.size();
-  // Add one selector at a time. Tokens with the same previous membership
-  // acquire the same new signature; retain one chain per distinct signature.
-  struct Signature {
-    U parent, group, last_child;
-  };
-  std::vector<Signature> signatures{{0, 0, 0}};
-  std::vector<U> owner(t.vocab->count, 0);
+  TokenPartition partition(t.vocab->count);
   uint64_t incidence = 0;
   for (U group = 1; group < t.source_group_count; ++group) {
     const auto& tokens = *t.groups.values[group];
     incidence += tokens.size();
     require(incidence <= 16000000, "selector incidence cap");
-    for (U token : tokens) {
-      U previous = owner[token], child = signatures[previous].last_child;
-      if (signatures[child].group != group) {
-        child = signatures.size();
-        signatures.push_back({previous, group, 0});
-        signatures[previous].last_child = child;
-      }
-      owner[token] = child;
-    }
+    for (U token : tokens) partition.add(token, group);
   }
   t.selector_atoms.resize(t.source_group_count);
-  std::vector<U> atom_for(signatures.size(), NONE);
   std::vector<std::vector<U>> pieces;
-  for (U token = 0; token < owner.size(); ++token) {
-    U signature = owner[token];
-    if (!signature) continue;
-    U& atom = atom_for[signature];
-    if (atom == NONE) {
-      atom = pieces.size();
-      require(atom < 1000000, "selector atom cap");
-      pieces.emplace_back();
-      for (U id = signature; id; id = signatures[id].parent)
-        t.selector_atoms[signatures[id].group].push_back(atom);
-    }
-    pieces[atom].push_back(token);
-  }
+  partition.visit(
+      [&](U atom, U group) {
+        require(atom < 1000000, "selector atom cap");
+        t.selector_atoms[group].push_back(atom);
+      },
+      [&](U atom, U token) {
+        if (atom == pieces.size()) pieces.emplace_back();
+        pieces[atom].push_back(token);
+      }
+  );
   for (auto& members : pieces) t.atom_groups.push_back(t.groups.intern_sorted(std::move(members)));
-  t.partition_cold_ms = ms(begin);
-}
-
-void put_selector_partition(Writer& w, const TokenProgram& t) {
-  w.u(t.source_group_count);
-  w.u(t.pad_group);
-  w.u(t.empty_piece_group);
-  w.u(t.atom_groups.size());
-  for (U g : t.atom_groups) w.u(g);
-  w.u(t.selector_atoms.size());
-  for (const auto& row : t.selector_atoms) {
-    w.u(row.size());
-    for (U a : row) w.u(a);
-  }
-}
-void read_selector_partition(Reader& r, TokenProgram& t) {
-  t.source_group_count = r.u();
-  t.pad_group = r.u();
-  t.empty_piece_group = r.u();
-  require(
-      t.source_group_count > 0 && t.source_group_count <= t.groups.values.size(),
-      "invalid source selector count"
-  );
-  for (U n = r.count(1000000); n; --n) t.atom_groups.push_back(r.u());
-  U n = r.count(4000000);
-  require(n == t.source_group_count, "selector map shape");
-  t.selector_atoms.resize(n);
-  uint64_t count = 0;
-  for (auto& row : t.selector_atoms) {
-    U m = r.count(1000000);
-    count += m;
-    require(count <= 16000000, "selector map incidence cap");
-    for (U i = 0; i < m; ++i) row.push_back(r.u());
-  }
-}
-void validate_selector_partition(const TokenProgram& t) {
-  require(
-      t.pad_group < t.source_group_count && t.empty_piece_group < t.source_group_count,
-      "invalid control selector"
-  );
-  require(
-      *t.groups.values[t.pad_group] == t.vocab->pads &&
-          *t.groups.values[t.empty_piece_group] == t.vocab->trie[0].tokens,
-      "control selector identity mismatch"
-  );
-  std::vector<U> token_atom(t.vocab->count, NONE);
-  for (U atom = 0; atom < t.atom_groups.size(); ++atom) {
-    U group = t.atom_groups[atom];
-    require(
-        group < t.groups.values.size() && !t.groups.values[group]->empty(),
-        "invalid/empty partition atom"
-    );
-    for (U token : *t.groups.values[group]) {
-      require(token_atom[token] == NONE, "overlapping partition atoms");
-      token_atom[token] = atom;
-    }
-  }
-  for (U group = 0; group < t.source_group_count; ++group) {
-    const auto& atoms = t.selector_atoms[group];
-    require(
-        std::is_sorted(atoms.begin(), atoms.end()) &&
-            std::adjacent_find(atoms.begin(), atoms.end()) == atoms.end(),
-        "noncanonical selector atom row"
-    );
-    uint64_t size = 0;
-    for (U atom : atoms) {
-      require(atom < t.atom_groups.size(), "invalid selector atom ID");
-      size += t.groups.values[t.atom_groups[atom]]->size();
-    }
-    require(size == t.groups.values[group]->size(), "selector atom coverage size mismatch");
-    for (U token : *t.groups.values[group])
-      require(
-          std::binary_search(atoms.begin(), atoms.end(), token_atom[token]),
-          "selector atom coverage mismatch"
-      );
-  }
-  for (const auto& row : t.rows) {
-    for (const auto& e : row.emit)
-      require(e.group < t.source_group_count, "emission not a source selector");
-    for (const auto& e : row.residual)
-      require(e.terminal_group < t.source_group_count, "residual not a source selector");
-  }
 }
 
 struct RecipePart {

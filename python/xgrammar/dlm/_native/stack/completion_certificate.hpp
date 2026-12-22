@@ -3,22 +3,19 @@
 // These two opcodes exist ONLY in verified completion proofs. They are never
 // grammar transitions, serialized RTN instructions, or default env programs.
 constexpr U completion_fill_next = 5, completion_fill_first = 6, completion_close_range = 7;
-template <class Get, class Make>
-U apply_completion_op(const Program& p, U env, const Op& op, Get get, Make make) {
-  if (op.kind <= 4) return apply_environment_op(p, env, op, get, make);
+U apply_completion_op(const Program& p, U env, const Op& op, Environments& frames) {
+  if (op.kind <= Op::Semantic) return frames.apply(p, env, op);
   if (op.kind == completion_close_range) {
-    if (!env || get(env).spec < op.spec || get(env).spec > U(op.field)) return NONE;
-    return get(env).parent;
+    if (!env || frames.at(env).spec < op.spec || frames.at(env).spec > U(op.field)) return NONE;
+    return frames.at(env).parent;
   }
   require(
       op.kind == completion_fill_next || op.kind == completion_fill_first,
       "invalid completion opcode"
   );
-  if (!env || get(env).spec != op.spec) return NONE;
-  const auto& frame = get(env);
-  bool required = false, nonzero = false;
-  for (auto word : p.specs.at(op.spec).required) required |= word != 0;
-  for (auto word : frame.mask) nonzero |= word != 0;
+  if (!env || frames.at(env).spec != op.spec) return NONE;
+  const auto& frame = frames.at(env);
+  const bool required = p.specs.at(op.spec).required != 0, nonzero = frame.mask != 0;
   if (required && ((op.kind == completion_fill_next && !nonzero) ||
                    (op.kind == completion_fill_first && nonzero)))
     return NONE;
@@ -55,8 +52,7 @@ struct CompletionCertificates {
   std::vector<CompletionCertificate> pc;
   std::vector<CompletionStep> fallback;
   uint64_t stored_ops = 0;
-  uint64_t completion_loops = 0, completion_first_loops = 0, loop_analysis_work = 0,
-           loop_analysis_passes = 0, completion_ranges = 0;
+  uint64_t loop_analysis_work = 0;
   explicit CompletionCertificates(const Program& p) {
     U n = p.nodes.size();
     pc.resize(n);
@@ -124,7 +120,7 @@ struct CompletionCertificates {
     for (U source = 0; source < n; ++source) {
       std::map<U, std::vector<U>> groups;
       for (auto [target, op] : p.nodes[source].choices)
-        if (op.kind == 3 && p.specs[op.spec].fields == 0) groups[target].push_back(op.spec);
+        if (op.kind == Op::Close && p.specs[op.spec].fields == 0) groups[target].push_back(op.spec);
       for (auto& entry : groups) {
         auto& ids = entry.second;
         std::sort(ids.begin(), ids.end());
@@ -137,7 +133,6 @@ struct CompletionCertificates {
             step.known = true;
             step.ops = {{completion_close_range, ids[begin], I(ids[end - 1])}};
             macros[source].push_back({entry.first, std::move(step)});
-            ++completion_ranges;
           }
           begin = end;
         }
@@ -147,7 +142,6 @@ struct CompletionCertificates {
     // Each round can use only independently proved member returns from the
     // previous round. Thus recursive/cyclic objects cannot certify themselves.
     for (U round = 0; round < 16 && loop_analysis_work < 8000000; ++round) {
-      ++loop_analysis_passes;
       if (!discover_completion_loops(p, macros)) break;
       derive_pc(p, macros);
     }
@@ -167,7 +161,7 @@ struct CompletionCertificates {
       // Missing required fields may need SELECT. Those seeds retain exact
       // search; this certificate optimizes only an independently valid suffix.
       for (auto edge : node.choices)
-        if (edge.second.kind != 1 && edge.second.kind != 2) reverse[edge.first].push_back(source);
+        if (!edge.second.is_selection()) reverse[edge.first].push_back(source);
       for (const auto& macro : macros[source]) reverse[macro.target].push_back(source);
       for (auto edge : node.calls) {
         U id = calls.size();
@@ -221,10 +215,10 @@ struct CompletionCertificates {
             candidate = join_completion(step, pc[target]);
           }
       for (auto [target, op] : node.choices)
-        if (!candidate.known && op.kind != 1 && op.kind != 2 && cost[target] + 1 == cost[id]) {
+        if (!candidate.known && !op.is_selection() && cost[target] + 1 == cost[id]) {
           CompletionCertificate step;
           step.known = true;
-          if (op.kind != 4) step.ops.push_back(op);
+          if (op.kind != Op::Semantic) step.ops.push_back(op);
           candidate = join_completion(step, pc[target]);
         }
       for (auto [child, next] : node.calls)

@@ -1,6 +1,10 @@
 #pragma once
-// Included inside workspace_detail. New scheduling paths; inherited kernels
-// remain unchanged and are available as explicit fallbacks.
+__device__ void better(float score, int id, float& best, int& winner) {
+  if (score > best || (score == best && id < winner)) {
+    best = score;
+    winner = id;
+  }
+}
 template <int Width>
 __device__ __forceinline__ void subgroup_best(float& score, int& id) {
   constexpr unsigned all = 0xffffffffu >> (32 - Width);
@@ -12,82 +16,99 @@ __device__ __forceinline__ void subgroup_best(float& score, int& id) {
   }
 }
 
-template <int Width>
-__device__ __forceinline__ void subgroup_row(
-    const int* source,
-    const int* labels,
-    const int* offsets,
-    const int* permutation,
-    const float* weights,
-    const int* group_tokens,
-    float* costs,
-    int* back_src,
-    int* back_tok,
-    int* valid,
-    int cells,
-    int width,
-    int position,
-    const int* meta,
-    int target
-) {
-  int lane = threadIdx.x % Width;
-  if (target >= meta[1]) return;
-  float best = -INFINITY;
-  int winner = INT_MAX;
-  for (int j = offsets[target] + lane; j < offsets[target + 1]; j += Width) {
-    int original = permutation[j], src = source[original], g = labels[original];
-    float w = weights[int64_t(position) * width + g];
-    float score = __fadd_rn(costs[int64_t(position) * cells + src], w);
-    if (isnan(score) || score == INFINITY) {
-      atomicExch(valid, -3);
-      continue;
+// Every MAP schedule uses the same scores, tie order and backpointers.
+// Only the assignment of incoming edges to warps and the cost storage vary.
+struct MapView {
+  const int *source, *labels, *csr, *permutation;
+  const float* weights;
+  const int* group_tokens;
+  float* costs;
+  int *back_src, *back_tok, *valid;
+  const int* meta;
+  const bool* terminal;
+  int64_t* output;
+  int cells, groups, horizon, mask;
+
+  template <int Width>
+  __device__ __forceinline__ void reduce(
+      int position, const float* previous, int begin, int end, float& best, int& winner
+  ) const {
+    for (int j = begin + threadIdx.x % Width; j < end; j += Width) {
+      int original = permutation[j], src = source[original], group = labels[original];
+      float w = weights[int64_t(position) * groups + group];
+      float score = __fadd_rn(previous[src], w);
+      if (isnan(score) || score == INFINITY) {
+        atomicExch(valid, -3);
+        continue;
+      }
+      better(score, original, best, winner);
     }
-    better(score, original, best, winner);
+    subgroup_best<Width>(best, winner);
   }
-  subgroup_best<Width>(best, winner);
-  if (!lane) {
-    int64_t slot = int64_t(position) * cells + target;
+
+  __device__ __forceinline__ void store(int position, int row, float* next, float best, int winner)
+      const {
+    int64_t slot = int64_t(position) * cells + row;
     bool okay = isfinite(best) && winner != INT_MAX;
-    costs[int64_t(position + 1) * cells + target] = best;
+    next[row] = best;
     back_src[slot] = okay ? source[winner] : -1;
-    back_tok[slot] = okay ? group_tokens[int64_t(position) * width + labels[winner]] : -1;
+    back_tok[slot] = okay ? group_tokens[int64_t(position) * groups + labels[winner]] : -1;
   }
+
+  template <int Width>
+  __device__ __forceinline__ void row(int position, int target, const float* previous, float* next)
+      const {
+    if (target >= meta[1]) return;
+    float best = -INFINITY;
+    int winner = INT_MAX;
+    reduce<Width>(position, previous, csr[target], csr[target + 1], best, winner);
+    if (!(threadIdx.x % Width)) store(position, target, next, best, winner);
+  }
+
+  __device__ __forceinline__ void trace(float best, int state) const {
+    bool invalid = valid[0] < 0, okay = valid[0] == 1 && isfinite(best) && state != INT_MAX;
+    for (int p = horizon - 1; p >= 0; --p) {
+      int64_t slot = int64_t(p) * cells + (okay ? state : 0);
+      int token = okay ? back_tok[slot] : -1, next = okay ? back_src[slot] : -1;
+      if (token < 0 || next < 0) {
+        okay = false;
+        token = mask;
+      }
+      output[p] = token;
+      state = next;
+    }
+    valid[0] = invalid ? -3 : int(okay);
+  }
+};
+
+__global__ void dp_warp(MapView v, int position) {
+  float* previous = v.costs + int64_t(position) * v.cells;
+  v.row<32>(position, (blockIdx.x * blockDim.x + threadIdx.x) / 32, previous, previous + v.cells);
 }
 
-template <int Width>
-__global__ void dp_subgroup(
-    const int* source,
-    const int* labels,
-    const int* offsets,
-    const int* permutation,
-    const float* weights,
-    const int* group_tokens,
-    float* costs,
-    int* back_src,
-    int* back_tok,
-    int* valid,
-    int cells,
-    int width,
-    int position,
-    const int* meta
-) {
-  subgroup_row<Width>(
-      source,
-      labels,
-      offsets,
-      permutation,
-      weights,
-      group_tokens,
-      costs,
-      back_src,
-      back_tok,
-      valid,
-      cells,
-      width,
-      position,
-      meta,
-      (blockIdx.x * blockDim.x + threadIdx.x) / Width
-  );
+__global__ void fused_grouped_dp(MapView v) {
+  extern __shared__ float previous_next[];
+  float* previous = previous_next;
+  float* next = previous + v.cells;
+  int active = v.meta[1];
+  for (int i = threadIdx.x; i < v.cells; i += blockDim.x)
+    previous[i] = i == v.meta[0] ? 0.f : -INFINITY;
+  __syncthreads();
+  for (int p = 0; p < v.horizon; ++p) {
+    for (int row = threadIdx.x / 32; row < active; row += blockDim.x / 32)
+      v.row<32>(p, row, previous, next);
+    __syncthreads();
+    float* swap = previous;
+    previous = next;
+    next = swap;
+  }
+  if (!threadIdx.x) {
+    float best = -INFINITY;
+    int state = INT_MAX;
+    for (int i = 0; i < active; ++i)
+      if (v.terminal[i]) better(previous[i], i, best, state);
+    v.trace(best, state);
+  }
 }
 
 constexpr int EdgeTile = 128;
@@ -125,20 +146,8 @@ __global__ void scatter_row_jobs(
 
 template <int Width>
 __global__ void dp_edge_tiles(
-    const int* source,
-    const int* labels,
-    const int* csr,
-    const int* permutation,
-    const float* weights,
-    const int* group_tokens,
-    float* costs,
-    int* back_src,
-    int* back_tok,
-    int* valid,
-    int cells,
-    int width,
+    MapView v,
     int position,
-    const int* meta,
     const int* jobs_meta,
     const int* job_offsets,
     const int* targets,
@@ -150,41 +159,16 @@ __global__ void dp_edge_tiles(
     int* completion
 ) {
   int job = (blockIdx.x * blockDim.x + threadIdx.x) / Width, lane = threadIdx.x % Width;
+  float* previous = v.costs + int64_t(position) * v.cells;
   if (!jobs_meta[0]) {
-    subgroup_row<Width>(
-        source,
-        labels,
-        csr,
-        permutation,
-        weights,
-        group_tokens,
-        costs,
-        back_src,
-        back_tok,
-        valid,
-        cells,
-        width,
-        position,
-        meta,
-        job
-    );
+    v.row<Width>(position, job, previous, previous + v.cells);
     return;
   }
   if (job >= jobs_meta[1]) return;
   int row = targets[job];
   float best = -INFINITY;
   int winner = INT_MAX;
-  for (int j = begins[job] + lane; j < ends[job]; j += Width) {
-    int original = permutation[j], src = source[original], g = labels[original];
-    float w = weights[int64_t(position) * width + g];
-    float score = __fadd_rn(costs[int64_t(position) * cells + src], w);
-    if (isnan(score) || score == INFINITY) {
-      atomicExch(valid, -3);
-      continue;
-    }
-    better(score, original, best, winner);
-  }
-  subgroup_best<Width>(best, winner);
+  v.reduce<Width>(position, previous, begins[job], ends[job], best, winner);
   int tiles = job_offsets[row + 1] - job_offsets[row], last = tiles == 1;
   if (tiles > 1) {
     // Device publication follows NVIDIA's last-producer reduction pattern:
@@ -209,47 +193,14 @@ __global__ void dp_edge_tiles(
     }
   }
   if (last && !lane) {
-    int64_t slot = int64_t(position) * cells + row;
-    bool okay = isfinite(best) && winner != INT_MAX;
-    costs[int64_t(position + 1) * cells + row] = best;
-    back_src[slot] = okay ? source[winner] : -1;
-    back_tok[slot] = okay ? group_tokens[int64_t(position) * width + labels[winner]] : -1;
+    v.store(position, row, previous + v.cells, best, winner);
     if (tiles > 1) completion[heavy_slot[row]] = 0;
   }
 }
 
-__device__ __forceinline__ void emit_trace(
-    float best,
-    int state,
-    const int* back_src,
-    const int* back_tok,
-    int64_t* output,
-    int* valid,
-    int* end_out,
-    float* score_out,
-    int horizon,
-    int cells,
-    int mask
-) {
-  bool invalid = valid[0] < 0, okay = valid[0] == 1 && isfinite(best) && state != INT_MAX;
-  score_out[0] = best;
-  end_out[0] = okay ? state : -1;
-  for (int p = horizon - 1; p >= 0; --p) {
-    int64_t slot = int64_t(p) * cells + (okay ? state : 0);
-    int token = okay ? back_tok[slot] : -1, next = okay ? back_src[slot] : -1;
-    if (token < 0 || next < 0) {
-      okay = false;
-      token = mask;
-    }
-    output[p] = token;
-    state = next;
-  }
-  valid[0] = invalid ? -3 : int(okay);
-}
-
-// These three terminal kernels all launch one or more eight-warp CTAs.
+// Terminal reductions use eight warps per CTA.
 __device__ __forceinline__ void block_best_256(float& best, int& state) {
-  warp_best(best, state);
+  subgroup_best<32>(best, state);
   __shared__ float values[8];
   __shared__ int states[8];
   if (threadIdx.x % 32 == 0) {
@@ -260,48 +211,16 @@ __device__ __forceinline__ void block_best_256(float& best, int& state) {
   if (threadIdx.x < 32) {
     best = threadIdx.x < 8 ? values[threadIdx.x] : -INFINITY;
     state = threadIdx.x < 8 ? states[threadIdx.x] : INT_MAX;
-    warp_best(best, state);
+    subgroup_best<32>(best, state);
   }
 }
-__global__ void trace_parallel(
-    const float* costs,
-    const bool* terminal,
-    const int* back_src,
-    const int* back_tok,
-    int64_t* output,
-    int* valid,
-    int* end_out,
-    float* score_out,
-    int horizon,
-    int cells,
-    int mask,
-    const int* meta
-) {
-  float best = -INFINITY;
-  int state = INT_MAX;
-  for (int i = threadIdx.x; i < meta[1]; i += blockDim.x)
-    if (terminal[i]) better(costs[int64_t(horizon) * cells + i], i, best, state);
-  block_best_256(best, state);
-  if (!threadIdx.x)
-    emit_trace(
-        best, state, back_src, back_tok, output, valid, end_out, score_out, horizon, cells, mask
-    );
-}
-
-__global__ void terminal_tiles(
-    const float* costs,
-    const bool* terminal,
-    float* partial,
-    int* ids,
-    int horizon,
-    int cells,
-    const int* meta
-) {
+__global__ void terminal_tiles(MapView v, float* partial, int* ids) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (blockIdx.x * blockDim.x >= meta[1]) return;
+  if (blockIdx.x * blockDim.x >= v.meta[1]) return;
   float best = -INFINITY;
   int state = INT_MAX;
-  if (i < meta[1] && terminal[i]) better(costs[int64_t(horizon) * cells + i], i, best, state);
+  if (i < v.meta[1] && v.terminal[i])
+    better(v.costs[int64_t(v.horizon) * v.cells + i], i, best, state);
   block_best_256(best, state);
   if (!threadIdx.x) {
     partial[blockIdx.x] = best;
@@ -309,29 +228,16 @@ __global__ void terminal_tiles(
   }
 }
 
-// Parallel checkpoint construction shortens the serial traceback dependency
-// chain. DP, edge ordinals and backpointers are unchanged.
-__global__ void trace_from_partials(
-    const float* partial,
-    const int* ids,
-    const int* back_src,
-    const int* back_tok,
-    int64_t* output,
-    int* valid,
-    int* end_out,
-    float* score_out,
-    int horizon,
-    int cells,
-    int mask,
-    const int* meta
-) {
+__global__ void trace_best(MapView v, const float* partial, const int* ids) {
   float best = -INFINITY;
   int state = INT_MAX;
-  for (int j = threadIdx.x; j < (meta[1] + 255) / 256; j += blockDim.x)
-    better(partial[j], ids[j], best, state);
+  if (partial) {
+    for (int j = threadIdx.x; j < (v.meta[1] + 255) / 256; j += blockDim.x)
+      better(partial[j], ids[j], best, state);
+  } else {
+    for (int i = threadIdx.x; i < v.meta[1]; i += blockDim.x)
+      if (v.terminal[i]) better(v.costs[int64_t(v.horizon) * v.cells + i], i, best, state);
+  }
   block_best_256(best, state);
-  if (!threadIdx.x)
-    emit_trace(
-        best, state, back_src, back_tok, output, valid, end_out, score_out, horizon, cells, mask
-    );
+  if (!threadIdx.x) v.trace(best, state);
 }

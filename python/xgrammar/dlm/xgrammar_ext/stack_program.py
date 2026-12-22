@@ -4,7 +4,7 @@ from collections import deque
 from functools import lru_cache
 from struct import iter_unpack
 
-from .._impl.dconstrain._core.grammars.json.actions import ChoiceOp, ChoiceSpec
+from .._impl.rtn import ChoiceOp, ChoiceSpec
 from .._native_library import require_parameters_library
 
 
@@ -106,12 +106,12 @@ def compile_rules(documents, profile, builder, *, wire="json", argument_count=0)
     lowered = _module()["compile_parameters"](
         list(texts),
         profile.property_order == "any",
-        profile.whitespace == "json",
-        profile.max_any_order_properties,
+        True,  # Allow JSON whitespace.
+        30,  # Native choice frame capacity.
         wire == "gemma",
         argument_count,
         profile.max_nesting_depth,
-        profile.max_generic_nesting_depth,
+        profile.max_nesting_depth,
     )
     return _append(builder, keys, lowered)
 

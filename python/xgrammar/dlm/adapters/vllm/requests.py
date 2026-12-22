@@ -5,6 +5,15 @@ import json
 REQUEST_KEY = "xgrammar_dlm"
 
 
+def request_options(value):
+    spec = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(spec, dict):
+        raise ValueError("Expected an object for xgrammar_dlm options.")
+    if "request_tag" in spec and not isinstance(spec["request_tag"], str):
+        raise ValueError("xgrammar_dlm request_tag must be a string")
+    return spec
+
+
 def thinking_header(tokenizer):
     return tuple(tokenizer.encode("<|turn>system\n<|think|>", add_special_tokens=False))
 
@@ -73,16 +82,13 @@ def adapt_json_sampling_params(params, model_type="diffusion_gemma", model_runne
     if not isinstance(schema, (dict, bool)):
         raise ValueError("Expected a JSON schema object or boolean.")
     extra = dict(params.extra_args or {})
-    options = extra.get("xgrammar_dlm", {})
-    options = json.loads(options) if isinstance(options, str) else dict(options)
-    if not isinstance(options, dict):
-        raise ValueError("Expected an object for xgrammar_dlm options.")
+    options = dict(request_options(extra.get(REQUEST_KEY, {})))
     # In fixed order even the insertion order of properties is part of the language.
     if "schema" in options and json.dumps(options["schema"]) != json.dumps(schema):
         raise ValueError("Conflicting structured-output and diffusion schemas.")
     options.setdefault("protocol", "json")
     options["schema"] = schema
-    extra["xgrammar_dlm"] = json.dumps(options, separators=(",", ":"), allow_nan=False)
+    extra[REQUEST_KEY] = json.dumps(options, separators=(",", ":"), allow_nan=False)
     request = params.clone()
     request.extra_args = extra
     request.structured_outputs = None

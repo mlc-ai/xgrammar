@@ -18,14 +18,12 @@ class DeviceResources:
             if device not in self._pools:
                 from ._cuda import _extensions
 
-                bridge, numeric = _extensions()
-                self._pools[device] = bridge.PublicationPool(device.index), numeric.WorkspacePool(
-                    300, 16 << 30
-                )
+                numeric = _extensions()
+                self._pools[device] = numeric.WorkspacePool(300, 16 << 30)
             return self._pools[device]
 
     def close(self):
-        # Live maps hold their own leases. CUDA may wait for a retired publication.
+        # Live maps hold their own leases. New requests cannot borrow after shutdown.
         with self._lock:
             pools, self._pools = self._pools, None
         if pools is not None:

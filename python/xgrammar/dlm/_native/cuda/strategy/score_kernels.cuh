@@ -1,5 +1,5 @@
 #pragma once
-// Candidate stage3/4/5 kernels. Promoted only after stage1 is frozen.
+// Reduce token classes to grammar groups with deterministic tie breaking.
 template <int Width>
 __device__ __forceinline__ void group_best_width(
     const int* off,
@@ -32,216 +32,152 @@ __device__ __forceinline__ int fixed_class(
     return -1;
   return token_class[token];
 }
-__device__ __forceinline__ bool class_supports(
-    int cl, int group, const uint8_t* rows, const uint32_t* predicates, int row_bytes
-) {
-  if (cl < 0) return false;
-  unsigned pred = predicates[group];
-  return rows[int64_t(cl) * row_bytes + pred / 8] & (1u << (pred % 8));
-}
-__device__ __forceinline__ void store_fixed_group(
-    int64_t token,
-    int group,
-    int64_t slot,
-    const int* token_class,
-    const int* min_tokens,
-    const uint8_t* rows,
-    const uint32_t* predicates,
-    int row_bytes,
-    int vocab,
-    const int* meta,
-    float* maxima,
-    int* output_tokens
-) {
-  const int cl = fixed_class(token, token_class, vocab, meta);
-  const bool accepted = class_supports(cl, group, rows, predicates, row_bytes);
-  maxima[slot] = accepted ? 0.f : -INFINITY;
-  output_tokens[slot] = accepted ? int(token) : min_tokens[group];
-}
-template <int Width>
-__global__ void group_subwarp(
+__global__ void partition_tiny_groups(
     const int* off,
-    const int* ids,
+    const int* support_ids,
     const uint32_t* bits,
-    const float* values,
-    const int* tokens,
-    float* maxima,
-    int* output_tokens,
-    int classes,
-    int groups,
-    const int* meta,
-    const bool* holes,
-    const int64_t* fixed,
-    const bool* observed,
-    const int* token_class,
-    const int* min_tokens,
-    const uint8_t* rows,
-    const uint32_t* predicates,
-    int row_bytes,
-    int vocab,
-    const int* ambiguous
+    int* tiny_ids,
+    int* regular_ids,
+    int* counts,
+    int* tiny_size,
+    int* tiny_classes,
+    const int* meta
 ) {
-  int group = (blockIdx.x * blockDim.x + threadIdx.x) / Width, p = blockIdx.y,
-      lane = threadIdx.x % Width;
-  if (group >= meta[3]) return;
-  float best = -INFINITY;
-  int token = INT_MAX;
-  if (observed[p] && !holes[p] && !ambiguous[0]) {
-    if (!lane)
-      store_fixed_group(
-          fixed[p],
-          group,
-          int64_t(p) * groups + group,
-          token_class,
-          min_tokens,
-          rows,
-          predicates,
-          row_bytes,
-          vocab,
-          meta,
-          maxima,
-          output_tokens
-      );
-    return;
+  int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= meta[3]) return;
+  int selected[4], n = 0;
+  bool tiny = true;
+  for (int j = off[g]; j < off[g + 1]; ++j) {
+    unsigned word = bits[j];
+    if (n + __popc(word) > 4) {
+      tiny = false;
+      break;
+    }
+    while (word) {
+      int bit = __ffs(word) - 1;
+      selected[n++] = 32 * support_ids[j] + bit;
+      word &= word - 1;
+    }
   }
-  group_best_width<Width>(off, ids, bits, values, tokens, classes, group, p, best, token);
-  if (!lane) {
-    maxima[int64_t(p) * groups + group] = best;
-    output_tokens[int64_t(p) * groups + group] = token;
+  if (tiny) {
+    tiny_size[g] = n;
+    for (int i = 0; i < n; ++i) tiny_classes[4 * g + i] = selected[i];
+    tiny_ids[atomicAdd(counts, 1)] = g;
+  } else
+    regular_ids[atomicAdd(counts + 1, 1)] = g;
+}
+// All schedulers use the same membership layout and frozen-token rule.
+// Only the work assignment changes: one lane for up to four classes,
+// eight lanes for the general sparse reduction.
+struct GroupScores {
+  const int *offsets, *ids;
+  const uint32_t* bits;
+  const float* values;
+  const int* tokens;
+  float* maxima;
+  int* output;
+  int classes, groups;
+  const int* meta;
+  const int64_t* fixed;
+  const bool* observed;
+  const int *lookup, *min_tokens;
+  const uint8_t* rows;
+  int row_bytes, vocab;
+};
+
+template <int Width>
+__global__ void reduce_groups(
+    GroupScores v, const int* selection, const int* counts, const int* sizes, const int* small
+) {
+  const int p = blockIdx.y, lane = threadIdx.x % Width;
+  const int count = selection ? counts[Width == 1 ? 0 : 1] : v.meta[3];
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / Width; i < count;
+       i += gridDim.x * blockDim.x / Width) {
+    const int group = selection ? selection[i] : i;
+    const int64_t out = int64_t(p) * v.groups + group;
+    if (v.observed[p]) {
+      if (!lane) {
+        int cl = fixed_class(v.fixed[p], v.lookup, v.vocab, v.meta);
+        bool accepted =
+            cl >= 0 && (v.rows[int64_t(cl) * v.row_bytes + group / 8] & (1u << (group % 8)));
+        v.maxima[out] = accepted ? 0.f : -INFINITY;
+        v.output[out] = accepted ? int(v.fixed[p]) : v.min_tokens[group];
+      }
+      continue;
+    }
+    float best = -INFINITY;
+    int token = INT_MAX;
+    if constexpr (Width == 1) {
+      for (int j = 0; j < sizes[group]; ++j) {
+        int64_t slot = int64_t(p) * v.classes + small[4 * group + j];
+        better(v.values[slot], v.tokens[slot], best, token);
+      }
+    } else {
+      group_best_width<Width>(
+          v.offsets, v.ids, v.bits, v.values, v.tokens, v.classes, group, p, best, token
+      );
+    }
+    if (!lane) {
+      v.maxima[out] = best;
+      v.output[out] = token;
+    }
   }
 }
 
-// Metadata below is bind-only. Minima retain even -inf tie token semantics.
-__global__ void scatter_token_classes(
-    const int* tokens,
-    const int* classes,
-    int* lookup,
-    int count,
-    int vocab,
-    int bound,
-    int* ambiguous
-) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < count && tokens[i] >= 0 && tokens[i] < vocab && classes[i] >= 0 && classes[i] < bound) {
-    int prior = atomicCAS(lookup + tokens[i], -1, classes[i]);
-    if (prior != -1 && prior != classes[i]) atomicExch(ambiguous, 1);
-  }
-}
-__global__ void tile_token_minimum(
-    const uint32_t* tokens,
-    const int* permutation,
-    const int* begin,
-    const int* end,
-    int* minima,
-    int tiles
-) {
-  int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+// Each physical token has one class. The class carries every group
+// membership, even if several grammar edges can consume the same token.
+__global__ void scatter_token_classes(Membership m, int* lookup, int tiles) {
+  int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   if (tile >= tiles) return;
-  int v = INT_MAX;
-  for (int j = begin[tile] + lane; j < end[tile]; j += 32) v = min(v, int(tokens[permutation[j]]));
-  for (int d = 16; d; d /= 2) v = min(v, __shfl_down_sync(0xffffffff, v, d));
-  if (!lane) minima[tile] = v;
+  for (int j = m.begin[tile] + threadIdx.x % 32; j < m.end[tile]; j += 32)
+    lookup[m.tokens[j]] = m.tile_class[tile];
 }
-__global__ void class_token_minimum(const int* off, const int* partial, int* minima, int classes) {
-  int cl = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-  if (cl >= classes) return;
-  int v = INT_MAX;
-  for (int j = off[cl] + lane; j < off[cl + 1]; j += 32) v = min(v, partial[j]);
-  for (int d = 16; d; d /= 2) v = min(v, __shfl_down_sync(0xffffffff, v, d));
-  if (!lane) minima[cl] = v;
-}
-__global__ void group_token_minimum(
-    const int* off,
-    const int* ids,
-    const uint32_t* bits,
-    const int* class_min,
-    int* group_min,
-    int groups,
-    const int* meta
-) {
-  int group = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-  if (group >= meta[3]) return;
-  int v = INT_MAX;
-  for (int j = off[group]; j < off[group + 1]; ++j)
-    if (bits[j] & (1u << lane)) v = min(v, class_min[32 * ids[j] + lane]);
-  for (int d = 16; d; d /= 2) v = min(v, __shfl_down_sync(0xffffffff, v, d));
-  if (!lane) group_min[group] = v;
-}
-__global__ void condition_frozen(
-    float* scores,
-    const bool* holes,
-    const int64_t* fixed,
-    const bool* observed,
-    const int64_t* proposals,
-    const bool* candidates,
-    const int* meta,
-    int* valid,
-    int vocab,
-    const int* ambiguous
-) {
-  int p = blockIdx.y;
-  bool is_fixed = observed[p];
-  if (is_fixed && !ambiguous[0]) {
-    if (!blockIdx.x && !threadIdx.x && (fixed[p] < 0 || fixed[p] >= vocab)) atomicExch(valid, -3);
-    return;
-  }
+// Direct solves receive preconditioned rows. Reject NaN/+inf only after masking controls.
+__global__ void mask_and_validate(float* scores, const int* meta, int* valid, int vocab) {
   for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < vocab; t += gridDim.x * blockDim.x) {
-    int64_t i = int64_t(p) * vocab + t;
-    int64_t known = is_fixed ? fixed[p] : (candidates[p] ? proposals[p] : 0);
-    if (!t && (is_fixed || candidates[p]) && (known < 0 || known >= vocab)) atomicExch(valid, -3);
-    bool reserved = t == meta[6] || t == meta[7] || t == meta[8];
-    float value = is_fixed ? (t == fixed[p] ? 0.f : -INFINITY) : scores[i];
-    if (reserved) value = -INFINITY;
-    if (reserved || is_fixed) scores[i] = value;
-    if (!holes[p] && (isnan(value) || value == INFINITY)) atomicExch(valid, -3);
+    float& value = scores[int64_t(blockIdx.y) * vocab + t];
+    if (t == meta[6] || t == meta[7] || t == meta[8])
+      value = -INFINITY;
+    else if (isnan(value) || value == INFINITY)
+      atomicExch(valid, -3);
   }
 }
 __global__ void class_tiles_frozen(
     const float* scores,
-    const bool* holes,
     const bool* observed,
-    const uint32_t* token_ids,
-    const int* permutation,
+    const int* token_ids,
     const int* begin,
     const int* end,
     float* maxima,
     int* output_tokens,
     int* valid,
     int vocab,
-    int tiles,
-    int mask,
-    const int* ambiguous
+    int tiles
 ) {
   int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32, p = blockIdx.y, lane = threadIdx.x % 32;
-  if (tile >= tiles || (observed[p] && !holes[p] && !ambiguous[0])) return;
+  if (tile >= tiles || observed[p]) return;
   float best = -INFINITY;
   int token = INT_MAX;
-  if (holes[p]) {
-    if (begin[tile] < end[tile]) {
-      best = 0;
-      token = mask;
+  for (int j = begin[tile] + lane; j < end[tile]; j += 32) {
+    int t = token_ids[j];
+    if (t < 0 || t >= vocab) {
+      atomicExch(valid, -3);
+      continue;
     }
-  } else
-    for (int j = begin[tile] + lane; j < end[tile]; j += 32) {
-      int t = token_ids[permutation[j]];
-      if (t < 0 || t >= vocab) {
-        atomicExch(valid, -3);
-        continue;
-      }
-      float value = scores[int64_t(p) * vocab + t];
-      if (isnan(value) || value == INFINITY) {
-        atomicExch(valid, -3);
-        continue;
-      }
-      better(value, t, best, token);
+    float value = scores[int64_t(p) * vocab + t];
+    if (isnan(value) || value == INFINITY) {
+      atomicExch(valid, -3);
+      continue;
     }
-  warp_best(best, token);
+    better(value, t, best, token);
+  }
+  subgroup_best<32>(best, token);
   if (!lane) {
     maxima[int64_t(p) * tiles + tile] = best;
     output_tokens[int64_t(p) * tiles + tile] = token;
   }
 }
-__global__ void merge_frozen(
+__global__ void merge_classes(
     const int* off,
     const float* partial,
     const int* partial_tokens,
@@ -249,51 +185,17 @@ __global__ void merge_frozen(
     int* output_tokens,
     int classes,
     int tiles,
-    const bool* holes,
-    const bool* observed,
-    const int64_t* fixed,
-    const int* lookup,
-    const int* min_tokens,
-    int vocab,
-    const int* meta,
-    const int* ambiguous
+    const bool* observed
 ) {
   int cl = (blockIdx.x * blockDim.x + threadIdx.x) / 32, p = blockIdx.y, lane = threadIdx.x % 32;
-  if (cl >= classes) return;
+  if (cl >= classes || observed[p]) return;
   float best = -INFINITY;
   int token = INT_MAX;
-  if (observed[p] && !holes[p] && !ambiguous[0]) {
-    if (!lane) {
-      int known = fixed_class(fixed[p], lookup, vocab, meta);
-      bool live = off[cl] < off[cl + 1], hit = live && known == cl;
-      maxima[int64_t(p) * classes + cl] = hit ? 0.f : -INFINITY;
-      output_tokens[int64_t(p) * classes + cl] = hit ? int(fixed[p]) : min_tokens[cl];
-    }
-    return;
-  }
   for (int j = off[cl] + lane; j < off[cl + 1]; j += 32)
     better(partial[int64_t(p) * tiles + j], partial_tokens[int64_t(p) * tiles + j], best, token);
-  warp_best(best, token);
+  subgroup_best<32>(best, token);
   if (!lane) {
     maxima[int64_t(p) * classes + cl] = best;
     output_tokens[int64_t(p) * classes + cl] = token;
-  }
-}
-
-// One CTA per position: merge every live class exactly once into shared memory,
-// then reuse those values for all groups. Full logits are not recomputed per group.
-__global__ void reorder_payload(
-    const int* permutation,
-    const int* source,
-    const int* label,
-    int* sorted_source,
-    int* sorted_label,
-    int edges
-) {
-  int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j < edges) {
-    int original = permutation[j];
-    sorted_source[j] = source[original];
-    sorted_label[j] = label[original];
   }
 }

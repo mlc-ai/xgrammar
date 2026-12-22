@@ -7,16 +7,10 @@
 // compile and O(env nesting) when binding, instead of one DFS per seen mask.
 bool neutral_completion(const Program& p, const CompletionCertificate& proof) const {
   if (!proof.known) return false;
-  std::vector<Env> frames{{0, 0, {}}};
   U env = 0;
-  auto get = [&](U id) -> const Env& { return frames.at(id); };
-  auto make = [&](U parent, U spec, std::vector<uint64_t> mask) {
-    U id = frames.size();
-    frames.push_back({parent, spec, std::move(mask)});
-    return id;
-  };
+  Environments frames(UINT32_MAX, nullptr, true);
   for (const auto& op : proof.ops) {
-    env = apply_completion_op(p, env, op, get, make);
+    env = apply_completion_op(p, env, op, frames);
     if (env == NONE) return false;
   }
   return env == 0;
@@ -41,7 +35,7 @@ bool discover_completion_loops(
           {source, delta, std::max<int64_t>(0, -int64_t(delta)), std::max<int64_t>(0, delta)}
       );
     for (auto [target, op] : node.choices)
-      if (op.kind == 4) reverse[target].push_back({source, 0, 0, 0});
+      if (op.kind == Op::Semantic) reverse[target].push_back({source, 0, 0, 0});
     for (auto [child, target] : node.calls)
       if (neutral[child]) {
         const auto& proof = pc[child];
@@ -51,16 +45,16 @@ bool discover_completion_loops(
   std::vector<std::vector<std::pair<U, std::pair<U, I>>>> first(p.specs.size());
   for (U source = 0; source < n; ++source)
     for (auto [target, op] : p.nodes[source].choices)
-      if (op.kind == 1) first[op.spec].push_back({source, {target, op.field}});
+      if (op.kind == Op::First) first[op.spec].push_back({source, {target, op.field}});
   for (U dispatch = 0; dispatch < n; ++dispatch) {
     const auto& node = p.nodes[dispatch];
     for (auto [close_target, close_op] : node.choices) {
-      if (close_op.kind != 3) continue;
+      if (close_op.kind != Op::Close) continue;
       const U spec = close_op.spec;
       const auto& fields = p.specs[spec];
       std::vector<U> required;
       for (U field = 0; field < fields.fields; ++field)
-        if ((fields.required[field / 64] >> (field % 64)) & 1) required.push_back(field);
+        if ((fields.required >> field) & 1) required.push_back(field);
       if (required.empty()) continue;
       if (std::any_of(macros[dispatch].begin(), macros[dispatch].end(), [&](const auto& m) {
             return m.step.ops[0].kind == completion_fill_next && m.step.ops[0].spec == spec;
@@ -70,7 +64,7 @@ bool discover_completion_loops(
       bool covered = true;
       for (U field : required)
         if (std::none_of(node.choices.begin(), node.choices.end(), [&](const auto& edge) {
-              return edge.second.kind == 2 && edge.second.spec == spec &&
+              return edge.second.kind == Op::Next && edge.second.spec == spec &&
                      U(edge.second.field) == field;
             })) {
           covered = false;
@@ -100,8 +94,8 @@ bool discover_completion_loops(
       for (U field : required) {
         const CompletionCertificate* found = nullptr;
         for (auto [target, op] : node.choices)
-          if (op.kind == 2 && op.spec == spec && U(op.field) == field && reach[target].known &&
-              reach[target].delta == 0) {
+          if (op.kind == Op::Next && op.spec == spec && U(op.field) == field &&
+              reach[target].known && reach[target].delta == 0) {
             found = &reach[target];
             break;
           }
@@ -115,14 +109,12 @@ bool discover_completion_loops(
       if (!covered) continue;
       loop.ops = {{completion_fill_next, spec, -1}};
       macros[dispatch].push_back({close_target, loop});
-      ++completion_loops;
       changed = true;
       // At an empty first-dispatch, every required member is unseen. One
       // independently proved first member suffices to enter the next-loop.
       for (const auto& entry : first[spec]) {
         U source = entry.first, target = entry.second.first, field = U(entry.second.second);
-        if (!((fields.required[field / 64] >> (field % 64)) & 1) || !reach[target].known ||
-            reach[target].delta != 0)
+        if (!((fields.required >> field) & 1) || !reach[target].known || reach[target].delta != 0)
           continue;
         if (std::any_of(macros[source].begin(), macros[source].end(), [&](const auto& m) {
               return m.step.ops[0].kind == completion_fill_first && m.step.ops[0].spec == spec;
@@ -133,7 +125,6 @@ bool discover_completion_loops(
         initial.need = std::max(initial.need, reach[target].need);
         initial.maximum = std::max(initial.maximum, reach[target].maximum);
         macros[source].push_back({close_target, std::move(initial)});
-        ++completion_first_loops;
       }
     }
   }

@@ -3,12 +3,6 @@ std::shared_ptr<const TemplateGraph> templates;
 std::vector<TemplateBinding> template_bindings;
 std::unordered_map<Threads, TemplateBinding, ThreadsHash> structural_bindings;
 InstancePages template_instance_ids;
-ObservationCount template_fast_rows = 0, template_partial_rows = 0, template_miss_rows = 0;
-ObservationCount template_instances = 0, template_return_holes = 0, template_targets = 0,
-                 template_guard_rows = 0;
-ObservationCount template_return_dispatches = 0;
-ObservationCount template_instance_hits = 0;
-ObservationCount template_thread_uses = 0;
 void bind_templates(std::shared_ptr<const TemplateGraph> g) {
   require(
       !templates && rows.empty() && token_program.get() == g->tokens.get(),
@@ -17,7 +11,6 @@ void bind_templates(std::shared_ptr<const TemplateGraph> g) {
   templates = std::move(g);
 }
 TemplateBinding template_binding(U state) {
-  NS_PROF(6);
   auto known = known_template_binding(state);
   if (known.node != NONE) return known;
   const auto& input = state_at(state);
@@ -85,7 +78,6 @@ TemplateBinding template_binding(U state) {
   return memoize(binding);
 }
 U instantiate_template(const TemplateLink& link, const TemplateBinding& source) {
-  NS_PROF(7);
   U base = source.stack;
   for (U ret : link.push) base = push(base, ret);
   int64_t depth = int64_t(source.depth) + link.delta;
@@ -94,13 +86,11 @@ U instantiate_template(const TemplateLink& link, const TemplateBinding& source) 
   if (shared_head && base < head_stacks && source.env < head_envs) {
     U found = shared_head->template_instance_ids.find(key);
     if (found != NONE) {
-      ++template_instance_hits;
       return found;
     }
   }
   U known = template_instance_ids.find(key);
   if (known != NONE) {
-    ++template_instance_hits;
     return known;
   }
   Threads ready;
@@ -112,16 +102,13 @@ U instantiate_template(const TemplateLink& link, const TemplateBinding& source) 
     int64_t d = depth + s.delta;
     require(d <= INT32_MAX, "template instance target depth overflow");
     ready.push_back({s.pc, I(stack), I(d), I(source.env)});
-    ++template_targets;
   }
   U id = intern(std::move(ready));
-  ++template_instances;
   template_instance_ids.put(key, id);
   remember_template_binding(id, {link.node, base, I(depth), source.env});
   return id;
 }
 Row instantiate_template_row(const TemplateNode& node, const TemplateBinding& binding) {
-  NS_PROF(9);
   auto& destinations = row_destinations;
   destinations.clear();
   destinations.reserve(node.destinations.size());
@@ -138,7 +125,6 @@ Row instantiate_template_row(const TemplateNode& node, const TemplateBinding& bi
   Row result;
   result.reserve(node.plan->parts.size());
   for (const auto& part : node.plan->parts) {
-    ++bound_parts;
     U dst = destinations[part.owner];
     if (dst) result.emplace_back(part.group, dst);
   }
@@ -162,7 +148,6 @@ void template_contributions(const TemplateNode& node, const TemplateBinding& bin
       require(depth <= INT32_MAX, "template target depth overflow");
       if (!target) target = &contribution_scratch.get(emission.group);
       target->push_back({s.pc, I(stack), I(depth), I(env)});
-      ++template_targets;
     }
   }
   for (const auto& hole : node.holes) {
@@ -175,7 +160,6 @@ void template_contributions(const TemplateNode& node, const TemplateBinding& bin
     if (env == NONE) continue;
     int64_t depth = int64_t(binding.depth) + hole.delta;
     require(depth <= INT32_MAX, "template return depth overflow");
-    ++template_return_holes;
     if (binding.stack) {
       const auto frame = stack_at(binding.stack);
       row_work.push_back(
@@ -186,7 +170,7 @@ void template_contributions(const TemplateNode& node, const TemplateBinding& bin
       contribution_scratch.get(hole.terminal_group).push_back({-1, 0, 0, 0});
   }
 }
-const TemplateNode* return_variant(U node_id, U& stack, bool record_dispatch = true) {
+const TemplateNode* return_variant(U node_id, U& stack) {
   const auto* node = &templates->nodes[node_id];
   if (!stack || node->by_return.empty()) return node;
   const auto frame = stack_at(stack);
@@ -198,7 +182,6 @@ const TemplateNode* return_variant(U node_id, U& stack, bool record_dispatch = t
   );
   if (branch == node->by_return.end() || branch->first != frame.pc) return node;
   stack = frame.parent;
-  if (record_dispatch) ++template_return_dispatches;
   return branch->second.get();
 }
 bool template_thread_contributions(const Thread& t) {
@@ -207,7 +190,6 @@ bool template_thread_contributions(const Thread& t) {
   if (node_id == NONE) return false;
   TemplateBinding binding{node_id, U(t[1]), t[2], U(t[3])};
   const auto* node = return_variant(binding.node, binding.stack);
-  ++template_thread_uses;
   template_contributions(*node, binding);
   return true;
 }

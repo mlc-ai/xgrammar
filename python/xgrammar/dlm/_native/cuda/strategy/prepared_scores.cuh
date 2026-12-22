@@ -6,7 +6,7 @@
 constexpr float CommonScoreLimit = 4096.f;
 __global__ void numeric_row_offsets(
     const float* scores,
-    const uint32_t* tokens,
+    const int* tokens,
     float* offsets,
     int count,
     int vocab,
@@ -62,7 +62,6 @@ __global__ void reset_prepared_invalid(int* invalid, int h) {
 }
 __global__ void prepare_fixed_score_pair(
     const float* logits,
-    float* public_scores,
     float* numeric,
     int* invalid,
     const int64_t* fixed,
@@ -70,35 +69,19 @@ __global__ void prepare_fixed_score_pair(
     int vocab,
     int r0,
     int r1,
-    int r2,
-    bool strict_native,
-    const int64_t* source_pointer = nullptr,
-    const int* ambiguous = nullptr,
-    const int64_t* validity_pointer = nullptr
+    int r2
 ) {
-  if (source_pointer) logits = reinterpret_cast<const float*>(source_pointer[0]);
-  const int* checked =
-      validity_pointer ? reinterpret_cast<const int*>(validity_pointer[0]) : nullptr;
   int p = blockIdx.y, begin = blockIdx.x * 4096, end = min(begin + 4096, vocab);
   bool frozen = observed[p], bad = frozen && (fixed[p] < 0 || fixed[p] >= vocab);
-  bool compact_frozen = frozen && !public_scores && ambiguous && !ambiguous[0];
-  if (strict_native && checked) bad |= checked[p] != 0;
-  if (compact_frozen && (!strict_native || checked)) {
-    if (bad && !threadIdx.x) atomicExch(invalid + p, 1);
-    return;
-  }
   for (int t = begin + threadIdx.x; t < end; t += blockDim.x) {
-    bool reserved = t == r0 || t == r1 || t == r2;
-    float x = frozen ? (t == fixed[p] ? 0.f : -INFINITY) : logits[int64_t(p) * vocab + t];
-    bool fail = !reserved && (isnan(x) || x == INFINITY);
-    bad |= fail;
-    if (strict_native && !checked) {
-      float original = logits[int64_t(p) * vocab + t];
-      bad |= isnan(original) || original == INFINITY;
+    const int64_t i = int64_t(p) * vocab + t;
+    const float raw = logits[i];
+    const bool invalid_score = isnan(raw) || raw == INFINITY;
+    bad |= invalid_score;
+    if (!frozen) {
+      bool reserved = t == r0 || t == r1 || t == r2;
+      numeric[i] = reserved || invalid_score ? -INFINITY : raw;
     }
-    float value = reserved || fail ? -INFINITY : x;
-    if (public_scores) public_scores[int64_t(p) * vocab + t] = value;
-    if (!compact_frozen) numeric[int64_t(p) * vocab + t] = value;
   }
   if (__syncthreads_or(bad) && !threadIdx.x) atomicExch(invalid + p, 1);
 }
@@ -112,16 +95,11 @@ __global__ void stage_native_round(
     const bool* candidates,
     int64_t* fixed,
     bool* fixed_mask,
-    bool* map_holes,
-    bool* map_candidates,
     int64_t* known,
     bool* holes,
     int64_t* packet,
     int h,
-    int vocab,
-    const float* source = nullptr,
-    int64_t* source_pointer = nullptr,
-    const int* validation = nullptr
+    int vocab
 ) {
   int p = threadIdx.x;
   bool accepted = false, bad = false, hole = false;
@@ -130,7 +108,6 @@ __global__ void stage_native_round(
     bad = canvas[p] < 0 || canvas[p] >= vocab || proposals[p] < 0 || proposals[p] >= vocab;
     fixed[p] = canvas[p];
     fixed_mask[p] = frozen[p];
-    map_holes[p] = map_candidates[p] = false;
     known[p] = frozen[p] ? canvas[p] : proposals[p];
     holes[p] = hole = !(frozen[p] || accepted);
   }
@@ -140,9 +117,5 @@ __global__ void stage_native_round(
     packet[0] = invalid;
     packet[1] = count;
     packet[2] = empty;
-    if (source_pointer) {
-      source_pointer[0] = reinterpret_cast<int64_t>(source);
-      source_pointer[1] = reinterpret_cast<int64_t>(validation);
-    }
   }
 }

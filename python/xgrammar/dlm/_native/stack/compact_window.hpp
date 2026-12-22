@@ -2,35 +2,18 @@
 struct Edge {
   U src, token, dst;
 };
+struct ApplicationRange {
+  U first, count, source, target, group;
+};
 struct Window {
-  Window() = default;
-  Window(const Window&) = delete;
-  std::shared_ptr<Session> session;
-  std::shared_ptr<Vocabulary> vocab;
   std::shared_ptr<const TokenProgram> token_program;
-  U horizon = 0;
-  bool final = false;
+  U horizon;
   std::vector<U> states, terminal, distance;
-  mutable std::vector<Edge> edges;
-  std::vector<FaDecodeApplicationRangeV1> ranges;
+  std::vector<Edge> edges;
+  std::vector<ApplicationRange> ranges;
   U applications = 0;
   bool ranged = false;
-  mutable bool adjacency_ready = true;
-  size_t edge_count() const { return ranged ? applications : edges.size(); }
-  // Exact diagnostic/CPU solver materialization only. Production transfers
-  // affine segments through the default runtime's existing ABI 13 callback.
-  void materialize_edges() const {
-    if (adjacency_ready) return;
-    if (ranged && edges.empty()) {
-      edges.reserve(applications);
-      for (const auto& r : ranges)
-        for (U i = 0; i < r.count; ++i) edges.push_back({r.source + i, r.group, r.target + i});
-    }
-    std::stable_sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) {
-      return a.src < b.src;
-    });
-    adjacency_ready = true;
-  }
+  Window(const Session& session, U h) : token_program(session.token_program), horizon(h) {}
   const std::vector<U>& tokens(U group) const { return *token_program->groups.values.at(group); }
 };
 // Exact shortest token distance to any accepting state on a closed topology.
@@ -106,8 +89,7 @@ void mark_guarded_productive(Window& w, Session& s) {
     }
 }
 std::unique_ptr<Window> build(
-    std::shared_ptr<Session> s,
-    std::shared_ptr<Vocabulary> v,
+    Session* s,
     U start,
     U h,
     bool final,
@@ -120,16 +102,7 @@ std::unique_ptr<Window> build(
   require(h > 0 && h <= 1024, "horizon cap/range");
   require(start < s->state_count(), "invalid start");
   require(cell_cap > 0 && edge_cap > 0, "invalid graph caps");
-  require(
-      s->token_program && s->token_program->vocab->fingerprint == v->fingerprint,
-      "required cold token program missing or tokenizer mismatch; no warm compilation"
-  );
-  auto w = std::make_unique<Window>();
-  w->session = s;
-  w->token_program = s->token_program;
-  w->vocab = v;
-  w->horizon = h;
-  w->final = final;
+  auto w = std::make_unique<Window>(*s, h);
   w->states.push_back(start);
   w->distance.push_back(0);
   WindowStateIds ids(s->cap);
@@ -146,7 +119,7 @@ std::unique_ptr<Window> build(
                             : ((!final && !exact_partial) || s->complete(w->states[src]))))
       w->terminal.push_back(src);
     if (!exact_partial && w->distance[src] >= h + lookahead) continue;
-    for (auto [group, target] : s->row(w->states[src], *v)) {
+    for (auto [group, target] : s->row(w->states[src])) {
       U& known = local_id(target);
       U dst = known;
       if (dst == NONE) {
@@ -167,19 +140,11 @@ std::unique_ptr<Window> build(
 // A long structured continuation can remain productive while consuming so much
 // legal whitespace that its mandatory suffix no longer fits. Reuse exact graph
 // construction once per request on small closed topologies. Keep lengths only.
-std::unique_ptr<Window> budget_window(
-    std::shared_ptr<Session> s,
-    std::shared_ptr<Vocabulary> v,
-    U start,
-    U h,
-    U future,
-    U cells,
-    U edges
-) {
+std::unique_ptr<Window> budget_window(Session* s, U start, U h, U future, U cells, U edges) {
   if (future <= h) {
     // Every suffix that can still fit is inside this BFS. Only the current
     // window is sent to the solver, with its terminal rows filtered by suffix cost.
-    auto w = build(s, v, start, h, true, cells, edges, false, false, future);
+    auto w = build(s, start, h, true, cells, edges, false, false, future);
     const auto costs = completion_distances(*w);
     const U kept =
         std::upper_bound(w->distance.begin(), w->distance.end(), h) - w->distance.begin();
@@ -200,20 +165,18 @@ std::unique_ptr<Window> budget_window(
     for (U i = 0; i < kept; ++i) {
       if (costs[i] <= future) w->terminal.push_back(i);
     }
-    w->final = false;
     return w;
   }
   s->enable_lazy_productivity();
-  auto w = build(s, v, start, h, false, cells, edges, false, true);
+  auto w = build(s, start, h, false, cells, edges, false, true);
   if (!s->completion_tokens) {
     auto lengths = std::make_unique<std::unordered_map<U, U>>();
     constexpr U max_states = 8192, max_edges = 65536;
     if (w->states.size() <= max_states && w->edges.size() <= max_edges &&
         s->state_count() + max_states < s->cap) {
       try {
-        auto full = build(
-            s, v, start, 1, true, std::min(cells, max_states), std::min(edges, max_edges), true
-        );
+        auto full =
+            build(s, start, 1, true, std::min(cells, max_states), std::min(edges, max_edges), true);
         const auto distance = completion_distances(*full);
         lengths->reserve(distance.size());
         for (U i = 0; i < distance.size(); ++i) lengths->emplace(full->states[i], distance[i]);
@@ -241,11 +204,8 @@ std::unique_ptr<Window> budget_window(
   return w;
 }
 
-// GPU lowering exports unique edges + shared group CSR, never H-expanded
-// token edges. This is a BLOCK transfer, not part of the numerical solve.
-
-// Dynamic graph only. Members retain their immutable SCHEMA group identity;
-// protocol-guard intersections are explicitly marked request-owned instead.
+// Group IDs stay stable across windows. A covering pack may be reused even
+// when the reachable subgraph references only a subset of its groups.
 struct PackedGroups {
   std::vector<U> ids, groups;
   explicit PackedGroups(const Window& w) : ids(w.token_program->groups.values.size(), NONE) {
@@ -266,8 +226,9 @@ struct PackedGroups {
     for (U i = 0; i < groups.size(); ++i) ids[groups[i]] = i;
   }
 };
-Blob dump_packed_graph(const Window& w, const U* preferred, size_t preferred_size) {
-  if (!w.ranged) w.materialize_edges();
+// Both layouts are process-local, immutable NumPy columns. No file format,
+// Python objects per edge, or intermediate serialization buffers.
+U* graph_columns(const Window& w, const U* preferred, size_t preferred_size, size_t* count) {
   PackedGroups selected(w);
   if (preferred_size) {
     require(preferred && preferred_size <= selected.ids.size(), "preferred group shape");
@@ -287,105 +248,57 @@ Blob dump_packed_graph(const Window& w, const U* preferred, size_t preferred_siz
   }
   const auto& ids = selected.ids;
   const auto& groups = selected.groups;
+  const size_t columns = w.ranged ? 5 : 3;
+  const size_t rows = w.ranged ? w.ranges.size() : w.edges.size();
+  *count = 7 + rows * columns + w.terminal.size() + groups.size();
+  std::unique_ptr<U[]> result(new U[*count]);
+  U* dst = result.get();
+  for (U value :
+       {w.horizon,
+        U(w.states.size()),
+        w.ranged ? w.applications : U(rows),
+        U(rows),
+        U(columns),
+        U(w.terminal.size()),
+        U(groups.size())})
+    *dst++ = value;
   if (w.ranged) {
-    Writer b;
-    size_t bytes = 40 + w.ranges.size() * 20 + (w.terminal.size() + groups.size()) * 4;
-    b.b.reserve(bytes);
-    b.magic("NSRNG003");
-    for (U x :
-         {w.horizon,
-          U(w.states.size()),
-          w.applications,
-          U(w.terminal.size()),
-          U(groups.size()),
-          1u,
-          U(w.ranges.size()),
-          0u})
-      b.u(x);
-    b.b.resize(bytes);
-    uint8_t* dst = b.b.data() + 40;
-    auto put = [&](U value) {
-      dst[0] = uint8_t(value);
-      dst[1] = uint8_t(value >> 8);
-      dst[2] = uint8_t(value >> 16);
-      dst[3] = uint8_t(value >> 24);
-      dst += 4;
-    };
     for (const auto& r : w.ranges) {
-      put(r.first);
-      put(r.count);
-      put(r.source);
-      put(r.target);
-      put(ids.at(r.group));
+      *dst++ = r.first;
+      *dst++ = r.count;
+      *dst++ = r.source;
+      *dst++ = r.target;
+      *dst++ = ids[r.group];
     }
-    for (U t : w.terminal) put(t);
-    for (U g : groups) put(g);
-    return b;
+  } else {
+    for (const auto& e : w.edges) {
+      *dst++ = e.src;
+      *dst++ = ids[e.token];
+      *dst++ = e.dst;
+    }
   }
-  Writer b;
-  size_t bytes = 32 + w.edges.size() * 12 + (w.terminal.size() + groups.size()) * 4;
-  b.b.reserve(bytes);
-  b.magic("NSGRP002");
-  b.u(w.horizon);
-  b.u(w.states.size());
-  b.u(w.edges.size());
-  b.u(w.terminal.size());
-  b.u(groups.size());
-  b.u(1);
-  b.b.resize(bytes);
-  uint8_t* dst = b.b.data() + 32;
-  auto put = [&](U value) {
-    dst[0] = uint8_t(value);
-    dst[1] = uint8_t(value >> 8);
-    dst[2] = uint8_t(value >> 16);
-    dst[3] = uint8_t(value >> 24);
-    dst += 4;
-  };
-  for (auto e : w.edges) {
-    put(e.src);
-    put(ids.at(e.token));
-    put(e.dst);
-  }
-  for (U t : w.terminal) put(t);
-  for (U g : groups) put(g);
-  return b;
+  dst = std::copy(w.terminal.begin(), w.terminal.end(), dst);
+  std::copy(groups.begin(), groups.end(), dst);
+  return result.release();
 }
 
-// Materialize one immutable selected-membership pack on a cache miss. No
-// Python integer objects, concrete stacks or environments enter this pack.
-Blob dump_packed_members(const Window& w, const int64_t* model_ids, size_t count) {
-  require(model_ids && count == w.vocab->count, "model token mapping shape mismatch");
-  PackedGroups selected(w);
-  const auto& groups = selected.groups;
-  uint64_t size = 0;
-  for (U group : groups) size += w.tokens(group).size();
-  require(size <= (SIZE_MAX - 24) / 16, "packed membership size overflow");
-  Writer b;
-  b.b.reserve(24 + size * 16);
-  b.magic("NSMEM002");
-  b.u(groups.size());
-  b.u(0);
-  b.q(size);
-  // Identical little-endian bytes; reserve exact storage once, then fill it.
-  size_t offset = b.b.size();
-  b.b.resize(offset + size * 16);
-  uint8_t* dst = b.b.data() + offset;
-  auto put64 = [&](uint64_t value) {
-#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
-    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    value = __builtin_bswap64(value);
-#endif
-    std::memcpy(dst, &value, sizeof(value));
-    dst += sizeof(value);
-  };
-  for (U g : groups)
-    for (U token : w.tokens(g)) {
-      require(token < count && model_ids[token] >= 0, "invalid model token mapping");
-      put64(uint64_t(model_ids[token]));
+// Use exactly the graph's selected IDs, including a retained covering pack.
+// Never rescan the edges to rediscover them on a membership-cache miss.
+int64_t* member_columns(
+    const Window& w, const U* groups, size_t n, const int64_t* ids, size_t size, size_t* count
+) {
+  require(ids && size == w.token_program->vocab->count, "model token mapping shape mismatch");
+  size_t total = 0;
+  for (size_t i = 0; i < n; ++i) total += w.tokens(groups[i]).size();
+  require(total <= SIZE_MAX / (2 * sizeof(int64_t)), "packed membership size overflow");
+  *count = 2 * total;
+  std::unique_ptr<int64_t[]> result(new int64_t[*count]);
+  size_t k = 0;
+  for (size_t i = 0; i < n; ++i)
+    for (U token : w.tokens(groups[i])) {
+      require(token < size && ids[token] >= 0, "invalid model token mapping");
+      result[k] = ids[token];
+      result[total + k++] = i;
     }
-  for (U g = 0; g < groups.size(); ++g) {
-    const size_t n = w.tokens(groups[g]).size();
-    for (size_t i = 0; i < n; ++i) put64(g);
-  }
-  return b;
+  return result.release();
 }

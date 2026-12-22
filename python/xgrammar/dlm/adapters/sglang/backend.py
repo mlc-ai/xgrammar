@@ -14,10 +14,11 @@ from sglang.srt.constrained.base_grammar_backend import (
 from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.dllm.utils import get_block_size, load_algorithm_config
 
-from xgrammar import TokenizerInfo
-
+from ..._formats import TOOL_FORMATS
 from ...compiler import DEFAULT_SCHEMA_CACHE_SIZE, GrammarCompiler
+from ...thinking import validate_thinking_limit
 from .llada_window import _WindowGrammar, build_llada_algorithm
+from .requests import open_decoder
 
 _LOG = logging.getLogger(__name__)
 
@@ -25,60 +26,59 @@ _LOG = logging.getLogger(__name__)
 class _RequestGrammar(BaseGrammarObject, _WindowGrammar):
     def __init__(
         self,
-        grammar,
+        job,
         build=None,
         budget=256,
         *,
         window_policy,
+        executor=None,
+        thinking=False,
         cache_hit=False,
-        schema_sha256=None,
+        stop_token_id=None,
         thinking_limit=None,
     ):
         super().__init__()
         self.dlm_window_policy = window_policy
-        self.grammar = grammar
-        self._build = build
-        self._budget = budget
-        self.thinking_enabled = self.needs_thinking_prompt = bool(
-            grammar is not None and grammar.thinking
-        )
+        self.executor = executor
+        self.stop_token_id = stop_token_id
+        self.job, self._build, self._budget = job, build, budget
+        self.thinking_enabled = self.needs_thinking_prompt = thinking
         self.remaining = None
         self.prompt = ()
         self.thinking_limit = thinking_limit
-        self.decoder = (
-            grammar.new_decoder(max_thinking_tokens=thinking_limit, stop_at_eos=True)
-            if grammar is not None
-            else None
-        )
-        self._cleanup = finalize(self, self.decoder.close) if self.decoder is not None else None
+        self.decoder = self._cleanup = None
         self.terminated = False
-        self.grammar_stats = GrammarStats(is_cache_hit=cache_hit)
-        self.schema_sha256 = schema_sha256
+        self.grammar_stats = GrammarStats(
+            is_cache_hit=job.cache_hit if job is not None else cache_hit
+        )
 
     def copy(self):
         return _RequestGrammar(
-            self.grammar,
+            self.job,
             self._build,
             self._budget,
-            cache_hit=True,
-            schema_sha256=self.schema_sha256,
+            executor=self.executor,
+            stop_token_id=self.stop_token_id,
+            thinking=self.thinking_enabled,
             thinking_limit=self.thinking_limit,
             window_policy=self.dlm_window_policy,
         )
 
     def prepare(self, width, final, budget):
         if self._build is not None and budget is not None and budget != self._budget:
-            if self.decoder.cursor.revision:
-                raise RuntimeError("the request token budget changed after a committed block")
-            grammar = self._build(budget)
-            decoder = grammar.new_decoder(max_thinking_tokens=self.thinking_limit, stop_at_eos=True)
-            self._cleanup()
-            self.grammar, self.decoder, self._budget = grammar, decoder, budget
-            self._cleanup = finalize(self, decoder.close)
-        if self.needs_thinking_prompt:
-            self.decoder.prime(self.prompt)
+            if self.decoder is not None and self.decoder.cursor.revision:
+                raise ValueError("the request token budget changed after a committed block")
+            self.job, self._budget = self._build(budget), budget
+            if self._cleanup is not None:
+                self._cleanup()
+            self.decoder = None
+        if self.decoder is None:
+            self.decoder = open_decoder(
+                self.job, self.grammar_stats, self.thinking_limit, self.prompt
+            )
+            self._cleanup = finalize(self, self.decoder.close)
             self.needs_thinking_prompt, self.prompt = False, ()
-        if getattr(self.decoder, "in_thought", False) and self.decoder.opened:
+        if self.decoder.in_thought and self.decoder.opened:
             self.decoder.begin_native(width, final)
         elif self.thinking_enabled and not self.decoder.in_thought and self.remaining is not None:
             self.decoder.prepare_answer(width, self.remaining)
@@ -93,7 +93,7 @@ class _RequestGrammar(BaseGrammarObject, _WindowGrammar):
         self.terminated = True
         if self._cleanup is not None:
             self._cleanup()
-        self.decoder = self.grammar = self._build = None
+        self.decoder = self.job = self._build = None
 
     def is_terminated(self):
         return self.terminated
@@ -123,23 +123,22 @@ class _LLaDAGrammarBackend(BaseGrammarBackend):
         if self.group.rank_in_group != 0:
             return None
         server_args, tokenizer, vocab_size, eos_token_ids = self._compiler_inputs
-        stops = sorted(eos_token_ids) if eos_token_ids else None
-        info = TokenizerInfo.from_huggingface(
-            tokenizer, vocab_size=vocab_size, stop_token_ids=stops
-        )
-        controls = {t for t in (*tokenizer.all_special_ids, 156930, 156931) if 0 <= t < vocab_size}
+        mask, *edits = self.window_policy._reserved
         config = load_algorithm_config(server_args.dllm_algorithm_config)
         capacity = max(DEFAULT_SCHEMA_CACHE_SIZE, server_args.max_running_requests or 0)
-        return GrammarCompiler(
-            info,
+        return GrammarCompiler.from_huggingface(
+            tokenizer,
+            vocab_size=vocab_size,
+            stop_token_ids=sorted(eos_token_ids) if eos_token_ids else None,
+            mask_token_id=mask,
+            control_token_ids=edits,
             horizon=get_block_size(server_args),
-            control_token_ids=controls,
             property_order=config.get("property_order", "schema"),
             cache_size=config.get("grammar_cache_size", capacity),
             max_any_order_fields=config.get("max_any_order_fields"),
         )
 
-    def get_cached_or_future_value(self, key, require_reasoning):
+    def get_cached_or_future_value(self, key, require_reasoning, *, max_new_tokens=None):
         if key[0] != "json" and self._native_factory is not None:
             return self.native_fallback.get_cached_or_future_value(key, require_reasoning)
         # SGLang consumes the bool as "ready synchronously". Real cache hits
@@ -149,8 +148,12 @@ class _LLaDAGrammarBackend(BaseGrammarBackend):
         status = None
         if self.compiler is not None:
             try:
-                if require_reasoning and key[0] == "json":
-                    grammar = self.dispatch_json(key[1], thinking="llada")
+                if key[0] == "json":
+                    grammar = self.dispatch_json(
+                        key[1],
+                        thinking="llada" if require_reasoning else None,
+                        max_new_tokens=max_new_tokens,
+                    )
                 else:
                     grammar = self._init_value_dispatch(key, require_reasoning)
                 if grammar is None:
@@ -187,14 +190,14 @@ class _LLaDAGrammarBackend(BaseGrammarBackend):
             compiler.clear_cache()
 
     def close(self):
+        self.executor.shutdown(wait=True)
         self.window_policy.close()
         self._compiler_inputs = None
         compiler = self.__dict__.pop("compiler", None)
         if compiler is not None:
             compiler.close()
-        self.executor.shutdown(wait=True)
 
-    def dispatch_json(self, key_string, *, thinking=None):
+    def dispatch_json(self, key_string, *, thinking=None, max_new_tokens=None):
         schema = json.loads(key_string)
         wire, limit = "json", None
         if isinstance(schema, dict):
@@ -208,9 +211,11 @@ class _LLaDAGrammarBackend(BaseGrammarBackend):
             if requested:
                 thinking = "llada"
 
+        validate_thinking_limit(thinking, limit)
+
         def build(budget):
             try:
-                return self.compiler.compile_schema(
+                return self.compiler.prepare_schema(
                     schema, output_format=wire, native_max_new_tokens=budget, thinking=thinking
                 )
             except RuntimeError as error:
@@ -218,15 +223,20 @@ class _LLaDAGrammarBackend(BaseGrammarBackend):
                 # Only compilation failures take the request-local rejection path.
                 raise ValueError(str(error)) from error
 
-        cache = self.compiler._build_cached
-        before = cache.cache_info().hits
-        initial_budget = 2048 if thinking and wire == "kimi_tool_call" else 256
-        grammar = build(initial_budget)
+        fmt = TOOL_FORMATS.get(wire)
+        numbered = fmt is not None and fmt.numbered
+        # Numbered calls encode the output budget in their grammar. Older
+        # schedulers may only supply the actual budget at the first window.
+        initial_budget = max_new_tokens
+        if initial_budget is None:
+            initial_budget = 2048 if thinking and numbered else 256
         return _RequestGrammar(
-            grammar,
-            build if wire == "kimi_tool_call" else None,
+            build(initial_budget),
+            build if numbered else None,
             budget=initial_budget,
-            cache_hit=cache.cache_info().hits > before,
+            executor=self.executor,
+            stop_token_id=self.compiler.stops[0],
+            thinking=thinking is not None,
             thinking_limit=limit,
             window_policy=self.window_policy,
         )

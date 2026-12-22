@@ -34,3 +34,17 @@ def build_sampling_params(
     return {
         "json_schema": json.dumps(schema, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
     }
+
+
+def open_decoder(job, stats, thinking_limit=None, prompt=()):
+    """Resolve at the first generation window, before publishing any token."""
+    try:
+        grammar = job.result()
+        stats.is_cache_hit = job.cache_hit
+        stats.compilation_time = 0.0 if job.cache_hit else job.compile_seconds
+        return grammar.new_decoder(
+            prompt_token_ids=prompt, max_thinking_tokens=thinking_limit, stop_at_eos=True
+        )
+    except (KeyError, TypeError, RuntimeError, OverflowError) as exc:
+        # Both host APIs handle invalid client grammars as a per-row ValueError.
+        raise ValueError(str(exc)) from exc

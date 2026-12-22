@@ -1,11 +1,46 @@
 """Validate a final, single-window Gemma response at the host's existing output barrier."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
 
 from ..._cuda import _check_status
 from ...decoder import BlockDecoder
+
+
+@dataclass
+class TileBuffers:
+    """Borrowed vLLM storage for one sampler call, independent of the projection strategy."""
+
+    decode_slots: torch.Tensor
+    decode_idx: torch.Tensor
+    valid_canvas_len: torch.Tensor
+    canvas: torch.Tensor
+    argmax_canvas: torch.Tensor
+    step_tensor: torch.Tensor
+    encoder_phase: torch.Tensor
+    sampled: torch.Tensor
+    num_sampled: torch.Tensor
+    publish_draft: object
+    cpu_lengths: object
+    cpu_indices: object
+
+    def suppress(self, row):
+        index = int(self.cpu_indices[row]) if self.cpu_indices is not None else self.decode_idx[row]
+        self.sampled[index].zero_()
+        self.num_sampled[index].zero_()
+
+    def write(self, request, slot, result, noise):
+        width = len(result.tokens)
+        if noise is None:
+            tokens = result.tokens
+            request.commit(tokens.tolist())
+            self.argmax_canvas[slot, :width].copy_(tokens)
+        else:
+            tokens = result.apply_to(noise)
+        self.canvas[slot, :width].copy_(tokens)
+        self.publish_draft(slot, width)
 
 
 class DeviceFinalWindow:
@@ -40,23 +75,14 @@ class DeviceFinalWindow:
         if not self.window.admits_proposal([self.local[t] for t in ids], excluded):
             raise ValueError("final Gemma tool window failed grammar replay")
 
-    def submit(
-        self,
-        request,
-        scores,
-        proposed,
-        random_ids,
-        candidates,
-        denoise,
-        final,
-        argmax,
-        canvas,
-        publish_draft,
-        sampled,
-        count,
-        index,
-        reserved,
-    ):
+    def submit(self, request, output, buffers, slot, row, width, reserved):
+        _, scores, proposed, random_ids, candidates, denoise, final = output
+        scores, proposed = scores[row, :width], proposed[row, :width]
+        random_ids, candidates = random_ids[row, :width], candidates[row, :width]
+        denoise, final = denoise[row], final[row].reshape(())
+        argmax, canvas = buffers.argmax_canvas[slot, :width], buffers.canvas[slot, :width]
+        sampled, count = buffers.sampled, buffers.num_sampled
+        index = int(buffers.cpu_indices[row])
         active = denoise & ~self.sealed
         proposal = torch.where(final, argmax, proposed).long()
         mask = (candidates | final) & active
@@ -70,7 +96,7 @@ class DeviceFinalWindow:
         updated = torch.where(op.accepted, op.output, random_ids)
         argmax.copy_(torch.where(ok & active & final, op.output, argmax))
         canvas.copy_(torch.where(ok & active, updated, canvas))
-        publish_draft()
+        buffers.publish_draft(slot, width)
         sampled[index] = torch.where(ok_to_emit, sampled[index], 0)
         count[index] = torch.where(ok_to_emit, count[index], 0)
         self.emitted.logical_or_(ok_to_emit & ~denoise)

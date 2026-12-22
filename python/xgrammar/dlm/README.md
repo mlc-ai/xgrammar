@@ -16,7 +16,7 @@ This module is strictly opt-in so standard autoregressive (AR) installations pay
 
 ---
 
-## 2. Building from Source & Prewarming CUDA Extensions
+## 2. Building from Source & Prewarming the CUDA Extension
 
 ### Build & Install with DLM Enabled
 
@@ -32,12 +32,14 @@ python -m pip install --no-build-isolation -Ccmake.define.XGRAMMAR_BUILD_DLM=ON 
 # Or via environment variable (also set XGRAMMAR_BUILD_DLM=ON in CI test jobs
 # to guarantee pytest fails rather than skips if a DLM=ON editable build omits binaries)
 XGRAMMAR_BUILD_DLM=1 python -m pip install --no-build-isolation .
-XGRAMMAR_BUILD_DLM=1 pytest tests/python/test_dlm_window_backends.py
+XGRAMMAR_BUILD_DLM=1 python -m pytest tests/python/test_dlm_window_backends.py tests/python/test_dlm_prefill.py
 ```
 
 ### Prewarming CUDA Kernels for Production Containers
 
-The CPU grammar compiler and window automaton (`_parameters` + `_stack_native`) are compiled ahead of time by CMake. The CUDA window sampler builds two Torch C++/CUDA extensions (`stack_bridge.cpp` and `solver.cu`) on first GPU use and caches them under `XGRAMMAR_DLM_CACHE_DIR` (default `~/.cache/xgrammar-dlm/<abi_key>`, guarded by an OS file lock and SHA-256 manifest verification).
+The CPU grammar compiler and window automaton (`_parameters` + `_stack_native`) are compiled ahead of time by CMake. The CUDA window sampler builds one Torch CUDA extension (`solver.cu`) on first GPU use and caches it under `XGRAMMAR_DLM_CACHE_DIR` (default `~/.cache/xgrammar-dlm/<abi_key>`, guarded by an OS file lock and SHA-256 manifest verification).
+
+Rebuild the opt-in wheel when updating the native sources. Remove any `NS_NATIVE_LIBRARY` override pointing to an older stack ABI. The CUDA cache key includes the source files and target architectures.
 
 For production runtime containers that omit `nvcc`, a C++ compiler, or `ninja` (including GPU-less CI build stages), prewarm the cache in the matching `devel` image and copy the cache directory into the runtime image:
 
@@ -55,32 +57,54 @@ export XGRAMMAR_DLM_CACHE_DIR=/opt/xgrammar-dlm-cache
 
 ## 3. Direct Python API
 
-Custom diffusion samplers and research hosts can use the Python API directly without engine adapters:
+### One complete block without an inference engine
+
+This runnable CPU example constrains an integer and its end marker. The model proposes `2` when only `1` is legal. The host chooses the positions to update and keeps the rest masked. Use `decoder.solve(scores)` for a one-shot full-block MAP query.
 
 ```python
 import torch
-import xgrammar as xgr
+from xgrammar import TokenizerInfo
 from xgrammar.dlm import GrammarCompiler, ModelOutput
 
-tokenizer_info = xgr.TokenizerInfo.from_huggingface(tokenizer)
-compiler = GrammarCompiler(tokenizer_info, horizon=32)
-
+pieces = [bytes([i]) for i in range(128)] + [b"<eos>", b"<mask>"]
+eos, mask = 128, 129
+info = TokenizerInfo(pieces, stop_token_ids=[eos])
+compiler = GrammarCompiler(info, horizon=2, control_token_ids=[mask])
 try:
-    grammar = compiler.compile_json_schema(schema)  # or compiler.compile_grammar(ebnf_grammar)
-    decoder = grammar.new_decoder(stop_at_eos=True)
+    job = compiler.prepare_schema({"enum": [1]})
+    # Run prompt prefill here. Only the first constrained step needs the result.
+    decoder = job.result().new_decoder(stop_at_eos=True)
     try:
-        decoder.prepare_block(horizon=32, require_complete=False)
-        # Option A: solve an entire block from token scores [width, vocab_size]
-        tokens = decoder.solve(scores)
-        decoder.commit(tokens.tolist())
-
-        # Option B: project an iterative denoise step (scores, proposed_tokens, candidate_mask)
-        # step_result = decoder.step(ModelOutput(logits, proposed, selected), canvas, frozen_mask)
+        decoder.prepare_block(2, remaining_tokens=2)
+        canvas = torch.full((2,), mask, dtype=torch.long)
+        scores = torch.zeros(2, len(pieces))
+        scores[0, ord("2")] = scores[1, eos] = 5
+        proposal = ModelOutput(scores, scores.argmax(-1), torch.tensor([True, False]))
+        step = decoder.step(proposal, canvas, canvas != mask, reserved_token_ids=(mask,))
+        draft = step.apply_to(canvas)
+        tokens, tape, ticket = decoder.seal(scores, draft, (mask,), mask_token_id=mask)
+        assert tape == [ord("1"), eos]
+        # Publish tokens and update the host KV cache before applying the ticket.
+        ticket.apply()
     finally:
         decoder.close()
 finally:
     compiler.close()
 ```
+
+### Overlap CPU compilation with prefill
+
+Keep one compiler per tokenizer and grammar configuration. Call `prepare_schema` at admission. The explicit `submit_json_schema`, `submit_grammar`, `submit_schema` and `submit_tool_calls` methods always request background work on a miss. The corresponding `compile_*` methods are synchronous.
+
+Identical keys share a build, even with `cache_size=0`. Each request needs its own decoder. Dropping a handle leaves other waiters intact. A failed build propagates its error through `result()` and remains retryable. `clear_cache()` prevents an old in-flight build from repopulating the cache. `close()` drains outstanding CPU work before releasing resources.
+
+| Setting | Default | Scope |
+| --- | --- | --- |
+| `XGRAMMAR_DLM_PREFILL_OVERLAP` | `1` | Set to `0` to make host admission via `prepare_schema` synchronous. |
+| `XGRAMMAR_DLM_COMPILE_THREADS` | `8` | Maximum concurrent background builds per pool. Explicit `max_threads` takes precedence. The native planner has its own shared team. |
+| `XGRAMMAR_DLM_TOOL_FRONTEND` | `thread` | With overlap enabled, `process` moves Python tool grammar construction to a CPU-only child on POSIX. Token projection stays in the host. |
+
+Use the optional process only after measuring interpreter contention. It shares one worker across the pool, costs extra startup time and memory, and falls back to local compilation if the worker is unavailable. Warm up representative tool schemas before measuring steady-state latency.
 
 ---
 
@@ -94,9 +118,6 @@ from xgrammar.dlm.window_backends import resolve
 provider = resolve(engine, model_type)  # Returns adapter module, or None if unsupported
 ```
 
-Why keep the window adapters alongside the decoder while keeping engine hooks minimal?
-Diffusion window projection—certifying native insert/delete shifts, reusing conditional CUDA graphs across denoising steps, and coordinating speculative block commits—is tightly coupled to `BlockDecoder` state and device buffers, whereas inference engines frequently evolve internal scheduler classes. Exposing narrow step/block hooks in the engines and resolving the provider through `xgrammar.dlm.window_backends.resolve` minimizes engine-side surface area while keeping AR and unconstrained dLLM paths completely decoupled.
-
 If an engine runs on a default XGrammar wheel built without DLM (`ModuleNotFoundError` for `xgrammar.dlm`), unconstrained diffusion requests continue normally and constrained requests report the exact `-Ccmake.define.XGRAMMAR_BUILD_DLM=ON` build command.
 
 ### 4.1 SGLang Host Contract (`engine="sglang"`, `model_type="llada2_moe"`)
@@ -108,8 +129,9 @@ If an engine runs on a default XGrammar wheel built without DLM (`ModuleNotFound
    ```python
    provider.create_grammar_manager_backend(scheduler, native_factory)
    ```
-   which returns a `BaseGrammarBackend` (`JsonBackend`) wrapping XGrammar's `GrammarCompiler` for JSON Schema requests and delegating strict-thinking initialization when configured, while preloading the CUDA extensions on CUDA workers.
+   which returns a `BaseGrammarBackend` (`JsonBackend`) wrapping XGrammar's `GrammarCompiler` for JSON Schema requests and delegating strict-thinking initialization when configured, while preloading the CUDA extension on CUDA workers.
 2. **Queue & request binding (`dllm/mixin/scheduler.py`)**:
+   - The backend returns a request handle immediately. Prompt-only blocks advance without resolving it. The first generation window opens a private decoder. The release adapter resolves on the tensor-parallel leader in the host preparation pool.
    - `manager.grammar_backend.resume_dllm_requests(scheduler)` drains ready grammar requests onto the scheduler queue (aborting non-JSON grammar keys with a clear message).
    - `req.grammar.bind_dllm_request(req)` binds each scheduled request weakly to its `JsonWindow` cursor.
 3. **Per-step projection (`dllm/algorithm/joint_threshold_indel.py`)**:
@@ -123,7 +145,7 @@ If an engine runs on a default XGrammar wheel built without DLM (`ModuleNotFound
 4. **Block sealing (`dllm/algorithm/joint_threshold_indel.py`)**:
    Once a block finishes denoising, `done[i] = grammar.seal_dllm_block(self, states[i], forward_batch, full_logits, i, done[i])` previews/maximizes the final block against the grammar, triggers one extra forward pass if physical tokens were corrected so KV cache stays exact, and commits the cursor.
 
-*(For the standalone LLaDA release scheduler, `provider.create_release_backend(scheduler, native_factory)` provides the corresponding full-window `CanvasPublication` adapter.)*
+For the standalone LLaDA release scheduler, `provider.create_release_backend(scheduler, native_factory)` provides the full-window `CanvasPublication` adapter. Pass the effective `max_new_tokens` keyword to the release backend when admitting a JSON request. Numbered tool calls need this budget to compile the correct counter during prefill. Older hosts can still defer the budget check to the first decode window.
 
 ### 4.2 vLLM Host Contract (`engine="vllm"`, `model_type="diffusion_gemma"`)
 
@@ -139,12 +161,25 @@ If an engine runs on a default XGrammar wheel built without DLM (`ModuleNotFound
 3. **Request lifecycle (`DiffusionGemmaModelState`)**:
    When the worker loads the model, it attaches `state.window_backend = provider.create_window_backend(sampler, model_config)`:
    - `add_request` routes constrained requests through `window_backend.admit(slot, new_req_data, self._add_request)`.
+   - The first decode tile resolves only its selected slots. Preempted requests replay their emitted tokens before publishing a cursor. Removing a pending slot leaves shared builds intact.
    - `remove_request` calls `window_backend.release(req_id)` in a `finally` block.
 4. **Tile planning & native observation publishing (`DiffusionSampler`)**:
    `DiffusionGemmaWindow.from_sampler(...)` automatically adapts to both vLLM `0.28` (`_pending_logprobs` / proposal-return tuple) and latest `vllm-main` (`discard_window_logprobs` + native Triton `_sample_step_kernel` observations):
    - `window.before_prepare_inputs()` runs in `apply_staged_writes()`.
    - `plan = window.plan(slots, input_batch, wants_logprobs)` prepares the active tile before top-k/top-p mutation.
    - `window.publish(plan, grammar_logits, temp, proposed, (noise, accepted), ...)` projects constrained updates using the host's sampled tokens, random renoise draw, and entropy-bound acceptance mask, while keeping reported top-k/wide logprobs aligned with `states.argmax_canvas`.
+
+### 4.3 Adding another model
+
+| What changes | Adapter responsibility | Shared implementation |
+| --- | --- | --- |
+| Tokenizer or control IDs | Supply model vocabulary size, physical stops, optional mask and edit IDs to `GrammarCompiler.from_huggingface`. | Byte projection, compilation pool and cache |
+| Denoising schedule | Pass scores, proposals and selected positions as `ModelOutput`. Use `step.apply_to(canvas)` for masks or `step.apply_to(noise)` for renoising. | `BlockDecoder.step`, `SamplingRound` for mixed requests and `BatchDecoder` for dense batches |
+| Block publication | Pass the actual remaining token budget. After `seal`, forward corrected tokens if needed. Apply the ticket once the matching KV update succeeds. | Grammar checks, MAP repair and cursor updates |
+| Resumption | Replay each already emitted block on a fresh decoder with `decoder.replay(ids)`. | Cursor reconstruction without planning historical windows |
+| Tool syntax | Register a `ToolFormat` under `_formats/` with its wire builder, optional marker encoding and numbering requirements. | Thread and process frontends, token grouping, CPU and CUDA solvers |
+
+For a masked draft, `seal(..., mask_token_id=mask)` fixes visible positions. Omit the mask argument for a complete, replaceable proposal. Indexed tool calls also require an in-budget stop. Register an engine/model pair in `window_backends.py` only after checking its scheduling and publication hooks. A new host can use the direct API without either engine.
 
 ---
 

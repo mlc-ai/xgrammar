@@ -1,4 +1,4 @@
-"""Build or open the two Torch extensions used by the DLM CUDA sampler."""
+"""Build or open the Torch extension used by the DLM CUDA sampler."""
 
 import hashlib
 import importlib.util
@@ -17,7 +17,7 @@ from pathlib import Path
 import torch
 
 _NATIVE = Path(__file__).with_name("_native")
-_SOURCES = {"bridge": "bridge/stack_bridge.cpp", "map": "cuda/strategy/solver.cu"}
+_SOURCE = "cuda/strategy/solver.cu"
 _LOG = logging.getLogger("xgrammar.dlm.cuda")
 
 
@@ -60,45 +60,39 @@ def _cache_key():
     ]
     h = hashlib.sha256(json.dumps(abi, separators=(",", ":")).encode())
     h.update(Path(__file__).read_bytes())
-    for path in sorted(_NATIVE.rglob("*")):
-        if path.suffix in (".h", ".hpp", ".cpp", ".cu", ".cuh", ".cc"):
+    for path in [_NATIVE / "token_partition.hpp", *sorted((_NATIVE / "cuda").rglob("*"))]:
+        if path.suffix in (".hpp", ".cu", ".cuh", ".h", ".cpp", ".cc"):
             h.update(path.relative_to(_NATIVE).as_posix().encode() + b"\0")
             h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()[:32]
 
 
-def _read_modules(entry):
+def _read_module(entry):
     if not entry.exists():
         return None
     try:
         manifest = json.loads((entry / "modules.json").read_text())
         if manifest["key"] != entry.name:
             raise ValueError("incompatible key")
-        specs = []
-        for role in _SOURCES:
-            name, filename, digest = manifest["modules"][role]
-            prefix = f"xgr_dlm_{role}_{entry.name}"
-            suffix = name[len(prefix) :]
-            if (
-                not name.startswith(prefix)
-                or (suffix and not (suffix.startswith("_v") and suffix[2:].isdigit()))
-                or Path(filename).name != filename
-                or not filename.startswith(name + ".")
-            ):
-                raise ValueError("invalid extension name")
-            path = entry / filename
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise ValueError("extension checksum mismatch")
-            spec = importlib.util.spec_from_file_location(name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError(filename)
-            specs.append(spec)
-        modules = []
-        for spec in specs:
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            modules.append(module)
-        return tuple(modules)
+        name, filename, digest = manifest["module"]
+        prefix = f"xgr_dlm_{entry.name}"
+        suffix = name[len(prefix) :]
+        if (
+            not name.startswith(prefix)
+            or (suffix and not (suffix.startswith("_v") and suffix[2:].isdigit()))
+            or Path(filename).name != filename
+            or not filename.startswith(name + ".")
+        ):
+            raise ValueError("invalid extension name")
+        path = entry / filename
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError("extension checksum mismatch")
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
     except (OSError, ImportError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(
             f"Cannot load the prewarmed DLM CUDA cache at {entry}: {exc}. "
@@ -138,13 +132,12 @@ def _check_toolchain(cuda_home):
 @lru_cache(maxsize=1)
 def load_extensions():
     entry = _cache_root() / _cache_key()
-    cached = _read_modules(entry)
+    cached = _read_module(entry)
     if cached is not None:
         return cached
     from filelock import FileLock
 
-    # Torch locks individual builds. This OS lock also serializes publishing
-    # the pair, and releases on process exit even if a builder is killed.
+    # Serialize publication across build workers, even across process exits.
     try:
         entry.parent.mkdir(parents=True, exist_ok=True)
         guard = FileLock(str(entry) + ".lock").acquire()
@@ -155,7 +148,7 @@ def load_extensions():
             "or select a writable XGRAMMAR_DLM_CACHE_DIR."
         ) from exc
     with guard:
-        cached = _read_modules(entry)
+        cached = _read_module(entry)
         if cached is not None:
             return cached
         from torch.utils.cpp_extension import CUDA_HOME, load
@@ -170,38 +163,26 @@ def load_extensions():
             header = Path(torch.__file__).parent / "include/torch/csrc/api/include/torch/all.h"
             if header.is_file() and "__cplusplus < 201703L" in header.read_text():
                 cuda_flags.append("-std=c++17")
-        includes = [str(_NATIVE / d) for d in ("frontier", "bridge", "cuda")]
         with tempfile.TemporaryDirectory(prefix=".building-", dir=entry.parent) as tmp:
-            stage = Path(tmp) / "ready"
+            build = Path(tmp)
+            name = f"xgr_dlm_{entry.name}"
+            load(
+                name=name,
+                sources=[str(_NATIVE / _SOURCE)],
+                build_directory=tmp,
+                extra_include_paths=[str(_NATIVE), str(_NATIVE / "cuda")],
+                extra_cflags=["-O3"],
+                extra_cuda_cflags=cuda_flags,
+                with_cuda=True,
+                is_python_module=False,
+            )
+            (binary,) = [p for p in build.glob(name + "*") if p.suffix in (".so", ".pyd", ".dll")]
+            stage = build / "ready"
             stage.mkdir()
-            manifest = {}
-            for role, source in _SOURCES.items():
-                build = Path(tmp) / role
-                build.mkdir()
-                name = f"xgr_dlm_{role}_{entry.name}"
-                # Delay PyInit until both binaries exist. A failed second
-                # compile can then be retried in this same Python process.
-                load(
-                    name=name,
-                    sources=[str(_NATIVE / source)],
-                    build_directory=str(build),
-                    extra_include_paths=includes,
-                    extra_cflags=["-O3"],
-                    extra_cuda_cflags=cuda_flags if role == "map" else None,
-                    with_cuda=True,
-                    is_python_module=False,
-                )
-                (binary,) = [
-                    p for p in build.glob(name + "*") if p.suffix in (".so", ".pyd", ".dll")
-                ]
-                shutil.copyfile(binary, stage / binary.name)
-                manifest[role] = [
-                    binary.stem,
-                    binary.name,
-                    hashlib.sha256(binary.read_bytes()).hexdigest(),
-                ]
+            manifest = [binary.stem, binary.name, hashlib.sha256(binary.read_bytes()).hexdigest()]
+            shutil.copyfile(binary, stage / binary.name)
             (stage / "modules.json").write_text(
-                json.dumps({"key": entry.name, "modules": manifest}) + "\n"
+                json.dumps({"key": entry.name, "module": manifest}) + "\n"
             )
             stage.rename(entry)
-        return _read_modules(entry)
+        return _read_module(entry)

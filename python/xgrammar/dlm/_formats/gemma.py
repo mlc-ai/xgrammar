@@ -7,10 +7,41 @@ it does not reinterpret a native backslash escape as a JSON escape.
 import json
 import re
 
-from xgrammar.dlm._impl.dconstrain._core.grammars.json.rtn_builder import _RTNBuilder
+from .._impl.rtn import _RTNBuilder, encode_ordinary
+from ..thinking import GEMMA
+from .schema import branch_names, native_schema_rules, tool_branches
 
-from .call_envelope import branch_names, tool_branches
-from .gemma_controls import CHANNEL_MARKERS, MARKERS, SYMBOLS, native_literal
+MARKERS = ("<|tool_call>", "<tool_call|>", '<|"|>')
+CHANNEL_MARKERS = ("<|channel>", "<channel|>")
+SYMBOLS = {text: bytes([0xF5 + i]) for i, text in enumerate(MARKERS + CHANNEL_MARKERS)}
+
+
+def native_literal(value):
+    quote = SYMBOLS[MARKERS[2]]
+    if isinstance(value, str):
+        data = quote + value.encode("utf8") + quote
+        return data, (0,) * len(data)
+    if isinstance(value, (list, dict)):
+        opening, closing = (b"[", b"]") if isinstance(value, list) else (b"{", b"}")
+        parts = [(opening, (1,))]
+        for index, item in enumerate(value.items() if isinstance(value, dict) else value):
+            if index:
+                parts.append((b",", (0,)))
+            if isinstance(value, dict):
+                key, item = item
+                parts.extend((native_literal(key), (b":", (0,))))
+            parts.append(native_literal(item))
+        parts.append((closing, (-1,)))
+        return b"".join(data for data, _ in parts), tuple(d for _, deltas in parts for d in deltas)
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    return data, (0,) * len(data)
+
+
+def encode(pieces, markers, stops):
+    # Only physical tokens may produce the reserved byte symbols.
+    encoded = {t: encode_ordinary(p) for t, p in pieces.items() if max(p) < 0xF5}
+    encoded.update({t: encode_ordinary(SYMBOLS[s]) for s, t in markers.items()})
+    return encoded
 
 
 class NativeBuilder(_RTNBuilder):
@@ -22,22 +53,9 @@ class NativeBuilder(_RTNBuilder):
         self.literal(source, raw, target, container_deltas=deltas)
 
 
-def build_tools_rtn(
-    schema, profile, *, semantic_loss=False, native_marker_ids=None, implicit_end=False
-):
-    """Native Gemma transport; each arguments schema retains its own $ref root."""
-    if semantic_loss:
-        raise ValueError("Current physical Gemma frontend is MAP-only")
-    if not isinstance(native_marker_ids, dict) or set(native_marker_ids) not in (
-        set(MARKERS),
-        set(MARKERS + CHANNEL_MARKERS),
-    ):
-        raise ValueError(
-            "Gemma native transport requires physical tool controls and optional paired channel controls"
-        )
-    empty_channel = set(CHANNEL_MARKERS).issubset(native_marker_ids)
-    from xgrammar.dlm._schema_program import native_schema_rules
-
+def build(schema, profile, markers, start, budget, thinking):
+    """Each argument schema retains its own $ref root."""
+    empty_channel = CHANNEL_MARKERS[0] in markers
     if schema.get("minItems", 0) not in (0, 1) or "maxItems" in schema:
         raise ValueError(
             "Native tool transport supports only an unbounded call list with minItems 0 or 1"
@@ -80,7 +98,7 @@ def build_tools_rtn(
             for byte in b" \t\r\n":
                 builder.byte(end, byte, end)
             builder.literal(end, SYMBOLS[MARKERS[1]], after_call)
-    if implicit_end:
+    if thinking == GEMMA:
         # vLLM also ends an open reasoning channel at the first physical tool opener.
         # This entry can neither accept an empty tool list nor consume whitespace.
         builder.thought_tool_entry = builder.state()
@@ -88,4 +106,4 @@ def build_tools_rtn(
         builder.byte_edges[builder.thought_tool_entry][byte] = builder.byte_edges[call_start][
             byte
         ].copy()
-    return builder, root, tuple(n for names in names_by_branch for n in names), []
+    return builder, root

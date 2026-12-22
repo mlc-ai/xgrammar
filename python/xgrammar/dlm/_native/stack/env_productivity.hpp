@@ -3,11 +3,7 @@
 // This search owns scratch stacks/envs: it neither adds token rows beyond H nor
 // pollutes a request's concrete configuration registry with speculative nodes.
 std::unordered_map<Thread, bool, ThreadHash> env_completion_cache;
-ObservationCount env_completion_queries = 0, env_completion_hits = 0, env_completion_work = 0;
-uint64_t env_completion_peak = 0;
 bool environment_productive(const Thread& seed) {
-  NS_PROF(8);
-  ++env_completion_queries;
   if (seed[0] < 0) return seed == Thread{-1, 0, 0, 0};
   require(
       token_program->productivity.phase.at(seed[0]) == 0,
@@ -21,19 +17,16 @@ bool environment_productive(const Thread& seed) {
   if (shared_head && U(seed[1]) < head_stacks && U(seed[3]) < head_envs) {
     auto found = shared_head->env_completion_cache.find(seed);
     if (found != shared_head->env_completion_cache.end()) {
-      ++env_completion_hits;
       return found->second;
     }
   }
   auto found = env_completion_cache.find(seed);
   if (found != env_completion_cache.end()) {
-    ++env_completion_hits;
     return found->second;
   }
   std::vector<Return> returns{{0, 0, true}};
   std::unordered_map<uint64_t, U> return_ids;
-  std::vector<Env> frames{{0, 0, {}}};
-  std::unordered_map<std::vector<uint64_t>, U, VecHash<uint64_t>> frame_ids;
+  Environments frames(envs.size() + cap, &envs);
   auto push_return = [&](U parent, U pc) {
     uint64_t key = (uint64_t(parent) << 32) | pc;
     auto it = return_ids.find(key);
@@ -44,28 +37,11 @@ bool environment_productive(const Thread& seed) {
     return_ids.emplace(key, id);
     return id;
   };
-  auto push_env = [&](U parent, U spec, std::vector<uint64_t> mask) {
-    std::vector<uint64_t> key{parent, spec};
-    key.insert(key.end(), mask.begin(), mask.end());
-    auto it = frame_ids.find(key);
-    if (it != frame_ids.end()) return it->second;
-    require(frames.size() < cap, "env witness environment cap");
-    U id = frames.size();
-    frames.push_back({parent, spec, std::move(mask)});
-    frame_ids.emplace(std::move(key), id);
-    return id;
-  };
   std::vector<U> path;
   for (U id = seed[1]; id; id = stack_at(id).parent) path.push_back(id);
   U stack = 0;
   for (auto i = path.rbegin(); i != path.rend(); ++i) stack = push_return(stack, stack_at(*i).pc);
-  path.clear();
-  for (U id = seed[3]; id; id = env_at(id).parent) path.push_back(id);
-  U env = 0;
-  for (auto i = path.rbegin(); i != path.rend(); ++i) {
-    const auto& f = env_at(*i);
-    env = push_env(env, f.spec, f.mask);
-  }
+  U env = seed[3];
   struct Trace {
     U parent;
     Op op;
@@ -74,7 +50,7 @@ bool environment_productive(const Thread& seed) {
     Thread thread;
     U trace;
   };
-  std::vector<Trace> trace{{0, {4, 0, -1}}};
+  std::vector<Trace> trace{{0, {Op::Semantic, 0, -1}}};
   bool recording = true;
   U accepted_trace = 0;
   std::vector<Job> work{{{seed[0], I(stack), seed[2], I(env)}, 0}};
@@ -118,19 +94,17 @@ bool environment_productive(const Thread& seed) {
     // optional-first witnesses encode many irrelevant seen-mask exclusions
     // and exhaust the small reusable-program cache on any-order schemas.
     auto priority = [&](const Op& op) {
-      if (op.kind == 3) return 2;
-      if (op.kind == 1 || op.kind == 2) {
+      if (op.kind == Op::Close) return 2;
+      if (op.is_selection()) {
         const auto& required = p->specs[op.spec].required;
-        if ((required[U(op.field) / 64] >> (U(op.field) % 64)) & 1) return 1;
+        if ((required >> U(op.field)) & 1) return 1;
       }
       return 0;
     };
     for (int level = 0; level < 3; ++level)
       for (auto it = node.choices.rbegin(); it != node.choices.rend(); ++it) {
         if (priority(it->second) != level) continue;
-        U next = apply_environment_op(
-            *p, t[3], it->second, [&](U id) -> const Env& { return frames.at(id); }, push_env
-        );
+        U next = frames.apply(*p, t[3], it->second);
         if (next != NONE) {
           U next_trace = job.trace;
           if (recording) {
@@ -155,7 +129,6 @@ bool environment_productive(const Thread& seed) {
       }
     }
   }
-  env_completion_work += visits;
   if (result && recording) {
     std::vector<Op> ops;
     for (U cursor = accepted_trace; cursor; cursor = trace[cursor].parent)

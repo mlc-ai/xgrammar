@@ -6,9 +6,10 @@
 struct PosteriorView {
   int h, c, a, g, k, v, tiles, norm_tiles, row_bytes;
   const int *meta, *src, *dst, *label, *target_off, *target_perm, *source_off, *source_perm;
-  const int *class_off, *class_perm, *tile_off, *tile_begin, *tile_end;
-  const int *token_off, *token_perm, *token_classes, *support_off, *support_id;
-  const uint32_t *token_ids, *support_bits, *predicates;
+  const int *tile_off, *tile_begin, *tile_end;
+  const int *lookup, *support_off, *support_id;
+  const int* token_ids;
+  const uint32_t* support_bits;
   const uint8_t* rows;
   const bool *terminal, *fixed_mask;
   const int64_t* fixed;
@@ -18,8 +19,7 @@ struct PosteriorView {
   int* status;
   const int* prepared;
   const int* map_status;
-  bool map_query, frozen_fast;
-  const int64_t* source_pointer = nullptr;
+  bool frozen_fast;
 };
 __device__ float posterior_score(PosteriorView v, int p, int t) {
   if (t == v.meta[6] || t == v.meta[7] || t == v.meta[8]) return -INFINITY;
@@ -36,13 +36,8 @@ __device__ float posterior_work_norm(float norm) {
   return fabsf(norm) > CommonScoreLimit ? 0.f : norm;
 }
 __device__ int posterior_membership(PosteriorView v, int token, int group) {
-  unsigned pred = v.predicates[group];
-  int count = 0;
-  for (int j = v.token_off[token]; j < v.token_off[token + 1]; ++j) {
-    int cl = v.token_classes[v.token_perm[j]];
-    count += bool(v.rows[int64_t(cl) * v.row_bytes + pred / 8] & (1u << (pred % 8)));
-  }
-  return count;
+  int cl = v.lookup[token];
+  return cl >= 0 && (v.rows[int64_t(cl) * v.row_bytes + group / 8] & (1u << (group % 8)));
 }
 template <int Width>
 __device__ float posterior_max(float x, unsigned members = 0xffffffffu) {
@@ -65,15 +60,14 @@ __global__ void posterior_initialize(PosteriorView v) {
 // Full-vocabulary validation + tiled LSE, without an HxV probability tensor.
 template <bool ValidateQueries = true>
 __global__ void posterior_norm_tiles(PosteriorView v) {
-  if (v.source_pointer) v.input = reinterpret_cast<const float*>(v.source_pointer[0]);
   int p = blockIdx.y, tile = blockIdx.x, begin = tile * 4096, end = min(v.v, begin + 4096);
   using Reduce = cub::BlockReduce<float, 256>;
   __shared__ typename Reduce::TempStorage temp;
   __shared__ float maximum;
   float m = -INFINITY;
-  if (!threadIdx.x && ((v.fixed_mask[p] && (v.fixed[p] < 0 || v.fixed[p] >= v.v)) ||
-                       (ValidateQueries && (!v.map_query || v.map_status[0] == 1) &&
-                        (v.queries[p] < 0 || v.queries[p] >= v.v))))
+  if (!threadIdx.x &&
+      ((v.fixed_mask[p] && (v.fixed[p] < 0 || v.fixed[p] >= v.v)) ||
+       (ValidateQueries && v.map_status[0] == 1 && (v.queries[p] < 0 || v.queries[p] >= v.v))))
     atomicExch(v.status, -3);
   if (v.frozen_fast && v.fixed_mask[p]) {
     if (!threadIdx.x)
@@ -113,16 +107,15 @@ __global__ void posterior_norm_merge(PosteriorView v) {
   }
 }
 __global__ void posterior_class_tiles(PosteriorView v) {
-  if (v.source_pointer) v.input = reinterpret_cast<const float*>(v.source_pointer[0]);
   int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32, p = blockIdx.y, lane = threadIdx.x % 32;
   if (tile >= v.tiles || (v.frozen_fast && v.fixed_mask[p])) return;
   float m = -INFINITY, sum = 0;
   for (int j = v.tile_begin[tile] + lane; j < v.tile_end[tile]; j += 32)
-    m = fmaxf(m, posterior_score(v, p, v.token_ids[v.class_perm[j]]));
+    m = fmaxf(m, posterior_score(v, p, v.token_ids[j]));
   m = posterior_max<32>(m);
   if (isfinite(m))
     for (int j = v.tile_begin[tile] + lane; j < v.tile_end[tile]; j += 32)
-      sum += expf(posterior_score(v, p, v.token_ids[v.class_perm[j]]) - m);
+      sum += expf(posterior_score(v, p, v.token_ids[j]) - m);
   sum = posterior_sum<32>(sum);
   if (!lane) v.tile_mass[int64_t(p) * v.tiles + tile] = sum > 0 ? m + logf(sum) : -INFINITY;
 }
@@ -130,18 +123,8 @@ __global__ void posterior_class_merge(PosteriorView v) {
   int cl = (blockIdx.x * blockDim.x + threadIdx.x) / 32, p = blockIdx.y, lane = threadIdx.x % 32;
   if (cl >= v.k) return;
   float m = -INFINITY, sum = 0;
-  if (v.frozen_fast && v.fixed_mask[p]) {
-    if (!lane) {
-      int count = 0;
-      if (posterior_known(v, p)) {
-        int token = int(v.fixed[p]);
-        for (int j = v.token_off[token]; j < v.token_off[token + 1]; ++j)
-          count += v.token_classes[v.token_perm[j]] == cl;
-      }
-      v.class_mass[int64_t(p) * v.k + cl] = count ? logf(float(count)) : -INFINITY;
-    }
-    return;
-  }
+  // Frozen rows are handled directly by posterior_groups.
+  if (v.frozen_fast && v.fixed_mask[p]) return;
   for (int j = v.tile_off[cl] + lane; j < v.tile_off[cl + 1]; j += 32)
     m = fmaxf(m, v.tile_mass[int64_t(p) * v.tiles + j]);
   m = posterior_max<32>(m);
@@ -332,161 +315,145 @@ __global__ void posterior_partition(PosteriorView v) {
     if (!(r > 0)) atomicCAS(v.status, 1, -1);
   }
 }
-__global__ void posterior_queries(PosteriorView v) {
-  if (v.source_pointer) v.input = reinterpret_cast<const float*>(v.source_pointer[0]);
-  int p = blockIdx.x, token = int(v.queries[p]);
+constexpr int PosteriorQueryTile = 4096;
+
+__device__ void store_marginal(float numerator, float denominator, float* dst, int p, int* status) {
+  float q = denominator > 0 ? numerator / denominator : 0;
+  if (!isfinite(q) || q < 0 || q > 1.001f) atomicExch(status, -3);
+  dst[p] = fminf(1.f, fmaxf(0.f, q));
+}
+
+// Both queried tapes traverse the same edges and have the same denominator.
+// A DELETE adds one epsilon self-loop per cell, after all ordinary edges.
+template <bool Weighted, bool Tiled>
+__global__ void posterior_queries(
+    PosteriorView v,
+    const int64_t* extra,
+    float* output,
+    int tiles,
+    float* partial,
+    const float* raw,
+    const bool* allowed,
+    int del
+) {
+  int p = blockIdx.y, count = v.meta[2], size = count + (Weighted ? v.meta[1] : 0);
+  int begin = blockIdx.x * PosteriorQueryTile;
+  int end = Tiled ? min(size, begin + PosteriorQueryTile) : size;
+  int tokens[2] = {int(v.queries[p]), int(extra[p])};
   using Reduce = cub::BlockReduce<float, 256>;
   __shared__ typename Reduce::TempStorage temp;
   __shared__ float maximum, denominator;
-  float m = -INFINITY, den = 0, num = 0;
-  for (int e = threadIdx.x; e < v.meta[2]; e += 256)
-    m = fmaxf(
-        m,
-        v.alpha[int64_t(p) * v.c + v.src[e]] + v.beta[int64_t(p + 1) * v.c + v.dst[e]] +
-            v.group_mass[int64_t(p) * v.g + v.label[e]]
-    );
-  float r = Reduce(temp).Reduce(m, ScoreMaximum{});
-  if (!threadIdx.x) maximum = r;
-  __syncthreads();
-  float token_score = token >= 0 && token < v.v
-                          ? posterior_score(v, p, token) - posterior_work_norm(v.norm[p])
-                          : -INFINITY;
-  if (isfinite(maximum))
-    for (int e = threadIdx.x; e < v.meta[2]; e += 256) {
-      int g = v.label[e];
-      float group = v.group_mass[int64_t(p) * v.g + g];
-      float base =
-          v.alpha[int64_t(p) * v.c + v.src[e]] + v.beta[int64_t(p + 1) * v.c + v.dst[e]] + group;
-      if (!isfinite(base)) continue;
-      float weight = expf(base - maximum);
-      den += weight;
-      if (isfinite(token_score)) {
-        int count = posterior_membership(v, token, g);
-        if (count) num += weight * (count * expf(token_score - group));
-      }
-    }
-  r = Reduce(temp).Sum(den);
-  if (!threadIdx.x) denominator = r;
-  __syncthreads();
-  r = Reduce(temp).Sum(num);
-  if (!threadIdx.x) {
-    float q = denominator > 0 ? r / denominator : 0;
-    if (!isfinite(q) || q < 0 || q > 1.001f) atomicExch(v.status, -3);
-    v.values[p] = fminf(1.f, fmaxf(0.f, q));
+  float m = -INFINITY, den = 0, num[2] = {0, 0};
+  float deletion = -INFINITY;
+  if constexpr (Weighted) {
+    if (allowed[p]) deletion = raw[int64_t(p) * v.v + del] - v.norm[p];
   }
-}
-constexpr int PosteriorQueryTile = 4096;
-// Both queried tapes share alpha/beta, edge gathers and the denominator.
-// Local maxima keep each partial stable; merging follows a fixed tile order.
-template <int Queries>
-__global__ void posterior_query_tiles(
-    PosteriorView v, const int64_t* extra_queries, int tiles, float* partial
-) {
-  if (v.source_pointer) v.input = reinterpret_cast<const float*>(v.source_pointer[0]);
-  int tile = blockIdx.x, p = blockIdx.y, begin = tile * PosteriorQueryTile,
-      end = min(v.meta[2], begin + PosteriorQueryTile);
-  int token = int(v.queries[p]), other = Queries == 2 ? int(extra_queries[p]) : 0;
-  using Reduce = cub::BlockReduce<float, 256>;
-  __shared__ typename Reduce::TempStorage temp;
-  __shared__ float maximum;
-  float m = -INFINITY, den = 0, num = 0, num2 = 0;
-  for (int e = begin + threadIdx.x; e < end; e += 256)
-    m = fmaxf(
-        m,
-        v.alpha[int64_t(p) * v.c + v.src[e]] + v.beta[int64_t(p + 1) * v.c + v.dst[e]] +
-            v.group_mass[int64_t(p) * v.g + v.label[e]]
-    );
-  float r = Reduce(temp).Reduce(m, ScoreMaximum{});
-  if (!threadIdx.x) maximum = r;
+  for (int e = begin + threadIdx.x; e < end; e += 256) {
+    bool eps = Weighted && e >= count;
+    int s = eps ? e - count : v.src[e], t = eps ? s : v.dst[e];
+    float weight = eps ? deletion : v.group_mass[int64_t(p) * v.g + v.label[e]];
+    m = fmaxf(m, v.alpha[int64_t(p) * v.c + s] + v.beta[int64_t(p + 1) * v.c + t] + weight);
+  }
+  float value = Reduce(temp).Reduce(m, ScoreMaximum{});
+  if (!threadIdx.x) maximum = value;
   __syncthreads();
-  float score = token >= 0 && token < v.v
-                    ? posterior_score(v, p, token) - posterior_work_norm(v.norm[p])
-                    : -INFINITY;
-  float score2 = Queries == 2 && other >= 0 && other < v.v
-                     ? posterior_score(v, p, other) - posterior_work_norm(v.norm[p])
-                     : -INFINITY;
-  if (isfinite(maximum))
+  float scores[2];
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    int token = tokens[q];
+    scores[q] =
+        token >= 0 && token < v.v && (!Weighted || token != del)
+            ? posterior_score(v, p, token) - (Weighted ? v.norm[p] : posterior_work_norm(v.norm[p]))
+            : -INFINITY;
+  }
+  if (isfinite(maximum)) {
     for (int e = begin + threadIdx.x; e < end; e += 256) {
-      int g = v.label[e];
-      float group = v.group_mass[int64_t(p) * v.g + g];
-      float base =
-          v.alpha[int64_t(p) * v.c + v.src[e]] + v.beta[int64_t(p + 1) * v.c + v.dst[e]] + group;
+      bool eps = Weighted && e >= count;
+      int s = eps ? e - count : v.src[e], t = eps ? s : v.dst[e], g = eps ? 0 : v.label[e];
+      float weight = eps ? deletion : v.group_mass[int64_t(p) * v.g + g];
+      float base = v.alpha[int64_t(p) * v.c + s] + v.beta[int64_t(p + 1) * v.c + t] + weight;
       if (!isfinite(base)) continue;
-      float weight = expf(base - maximum);
-      den += weight;
-      float contribution = 0;
-      if (isfinite(score)) {
-        int count = posterior_membership(v, token, g);
-        if (count) contribution = weight * (count * expf(score - group));
-      }
-      num += contribution;
-      if constexpr (Queries == 2) {
-        if (other == token)
-          num2 += contribution;
-        else if (isfinite(score2)) {
-          int count = posterior_membership(v, other, g);
-          if (count) num2 += weight * (count * expf(score2 - group));
+      float mass = expf(base - maximum);
+      den += mass;
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        if (q == 1 && tokens[0] == tokens[1]) continue;
+        if (eps) {
+          if (tokens[q] == del) num[q] += mass;
+        } else if (isfinite(scores[q])) {
+          int n = posterior_membership(v, tokens[q], g);
+          if (n) {
+            float x = expf(scores[q] - weight);
+            // The tiled MAP marginal reuses one rounded contribution for
+            // both tapes on a tie. Do not fuse its product with the sum.
+            if constexpr (Weighted)
+              num[q] += mass * n * x;
+            else if (Tiled && q == 0)
+              num[q] += __fmul_rn(mass, n * x);
+            else
+              num[q] += mass * (n * x);
+          }
         }
       }
     }
-  int64_t offset = (int64_t(p) * tiles + tile) * 4;
-  r = Reduce(temp).Sum(den);
-  if (!threadIdx.x) {
-    partial[offset] = maximum;
-    partial[offset + 1] = r;
   }
-  __syncthreads();
-  r = Reduce(temp).Sum(num);
-  if (!threadIdx.x) partial[offset + 2] = r;
-  __syncthreads();
-  if constexpr (Queries == 2) {
-    r = Reduce(temp).Sum(num2);
-    if (!threadIdx.x) partial[offset + 3] = r;
+  if (tokens[0] == tokens[1]) num[1] = num[0];
+  int64_t offset = (int64_t(p) * tiles + blockIdx.x) * 4;
+  value = Reduce(temp).Sum(den);
+  if (!threadIdx.x) {
+    if constexpr (Tiled) {
+      partial[offset] = maximum;
+      partial[offset + 1] = value;
+    } else
+      denominator = value;
+  }
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    __syncthreads();
+    value = Reduce(temp).Sum(num[q]);
+    if (!threadIdx.x) {
+      if constexpr (Tiled)
+        partial[offset + 2 + q] = value;
+      else
+        store_marginal(value, denominator, q ? output : v.values, p, v.status);
+    }
   }
 }
-template <int Queries>
+
 __global__ void posterior_query_merge(
-    PosteriorView v, int tiles, const float* partial, float* extra_values
+    PosteriorView v, int tiles, const float* partial, float* extra
 ) {
   int p = blockIdx.x;
   using Reduce = cub::BlockReduce<float, 256>;
   __shared__ typename Reduce::TempStorage temp;
   __shared__ float maximum, denominator;
-  float m = -INFINITY, den = 0, num = 0, num2 = 0;
+  float m = -INFINITY, den = 0, num[2] = {0, 0};
   for (int t = threadIdx.x; t < tiles; t += 256)
     m = fmaxf(m, partial[(int64_t(p) * tiles + t) * 4]);
-  float r = Reduce(temp).Reduce(m, ScoreMaximum{});
-  if (!threadIdx.x) maximum = r;
+  float value = Reduce(temp).Reduce(m, ScoreMaximum{});
+  if (!threadIdx.x) maximum = value;
   __syncthreads();
-  if (isfinite(maximum))
+  if (isfinite(maximum)) {
     for (int t = threadIdx.x; t < tiles; t += 256) {
       int64_t offset = (int64_t(p) * tiles + t) * 4;
       float x = partial[offset];
       if (!isfinite(x)) continue;
       float scale = expf(x - maximum);
       den += partial[offset + 1] * scale;
-      num += partial[offset + 2] * scale;
-      if constexpr (Queries == 2) num2 += partial[offset + 3] * scale;
+      num[0] += partial[offset + 2] * scale;
+      num[1] += partial[offset + 3] * scale;
     }
-  r = Reduce(temp).Sum(den);
-  if (!threadIdx.x) denominator = r;
-  __syncthreads();
-  r = Reduce(temp).Sum(num);
-  if (!threadIdx.x) {
-    float q = denominator > 0 ? r / denominator : 0;
-    if (!isfinite(q) || q < 0 || q > 1.001f) atomicExch(v.status, -3);
-    v.values[p] = fminf(1.f, fmaxf(0.f, q));
   }
-  __syncthreads();
-  if constexpr (Queries == 2) {
-    r = Reduce(temp).Sum(num2);
-    if (!threadIdx.x) {
-      float q = denominator > 0 ? r / denominator : 0;
-      if (!isfinite(q) || q < 0 || q > 1.001f) atomicExch(v.status, -3);
-      extra_values[p] = fminf(1.f, fmaxf(0.f, q));
-    }
+  value = Reduce(temp).Sum(den);
+  if (!threadIdx.x) denominator = value;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    __syncthreads();
+    value = Reduce(temp).Sum(num[q]);
+    if (!threadIdx.x) store_marginal(value, denominator, q ? extra : v.values, p, v.status);
   }
 }
+
 __global__ void posterior_publish_joint(PosteriorView v, const int* invalid) {
   bool bad = false;
   for (int p = threadIdx.x; p < v.h; p += 256) bad |= invalid[p] != 0;
@@ -502,10 +469,8 @@ __global__ void posterior_publish_joint(PosteriorView v, const int* invalid) {
 class PosteriorContext {
  public:
   std::shared_ptr<Workspace> owner;
-  uint64_t bound_epoch = 0, binds = 0;
-  Tensor queries, values, log_partition, status;
-  Tensor source_off, source_perm, source_columns, source_temp, token_off, token_perm, token_columns,
-      token_temp;
+  uint64_t bound_epoch = 0;
+  Tensor values, log_partition, status;
   Tensor norm_parts, norm, tile_mass, class_mass, group_mass, alpha, beta, alpha_partial,
       query_partial;
   bool small = false, frozen_fast = true, segmented = false, tiled_query = false;
@@ -515,7 +480,6 @@ class PosteriorContext {
     lease->check();
     auto& w = *owner;
     c10::cuda::CUDAGuard guard(w.input.device());
-    queries = w.empty({w.h}, torch::kInt64);
     values = w.empty({w.h}, torch::kFloat32);
     log_partition = w.empty({}, torch::kFloat32);
     status = w.empty({}, torch::kInt32);
@@ -526,52 +490,18 @@ class PosteriorContext {
     group_mass = w.empty({w.h, w.g}, torch::kFloat32);
     alpha = w.empty({int64_t(w.h) + 1, w.c}, torch::kFloat32);
     beta = w.empty({int64_t(w.h) + 1, w.c}, torch::kFloat32);
-    w.reserve_csr(w.a, w.c, source_off, source_perm, source_columns, source_temp);
-    // Multiple memberships are retained, even if a fixture repeats a token ID.
-    w.reserve_csr(w.t, w.vocab, token_off, token_perm, token_columns, token_temp);
+    w.certificate();
+    bound_epoch = lease->epoch;
     small = w.c <= 128 && w.a <= 8192;
     const char* setting = std::getenv("DCONSTRAIN_POSTERIOR_SEGMENTED");
     segmented = w.edge_mode() && !(setting && std::string(setting) == "0");
     if (segmented) alpha_partial = w.empty({w.job_capacity}, torch::kFloat32);
     const char* query_setting = std::getenv("DCONSTRAIN_POSTERIOR_TILED_QUERY");
-    tiled_query = w.a >= 65536 && !(query_setting && std::string(query_setting) == "0");
-    query_tiles = (w.a + PosteriorQueryTile - 1) / PosteriorQueryTile;
+    // A weighted edit graph includes one DELETE self-loop for each cell.
+    tiled_query =
+        !frozen || (w.a >= 65536 && !(query_setting && std::string(query_setting) == "0"));
+    query_tiles = (w.a + (frozen ? 0 : w.c) + PosteriorQueryTile - 1) / PosteriorQueryTile;
     if (tiled_query) query_partial = w.empty({w.h, query_tiles, 4}, torch::kFloat32);
-    bind(lease);
-  }
-  void bind(std::shared_ptr<LeaseOwner> lease) {
-    lease->check();
-    TORCH_CHECK(lease->owner == owner, "posterior bind owner changed");
-    auto& w = *owner;
-    c10::cuda::CUDAGuard guard(w.input.device());
-    auto stream = at::cuda::getCurrentCUDAStream(w.input.get_device()).stream();
-    TORCH_CHECK(stream == w.last_stream, "posterior bind stream changed");
-    if (bound_epoch != lease->epoch) {
-      w.build_csr(
-          w.sources,
-          w.actual_a,
-          w.actual_c,
-          w.c,
-          source_off,
-          source_perm,
-          source_columns,
-          source_temp,
-          stream
-      );
-      w.build_csr(
-          w.owned_tokens.data_ptr<int>(),
-          w.actual_t,
-          w.vocab,
-          w.vocab,
-          token_off,
-          token_perm,
-          token_columns,
-          token_temp,
-          stream
-      );
-      bound_epoch = lease->epoch;
-      ++binds;
-    }
   }
   PosteriorView view(Tensor input) {
     auto& w = *owner;
@@ -591,27 +521,22 @@ class PosteriorContext {
         w.labels,
         w.offsets.data_ptr<int>(),
         w.permutation.data_ptr<int>(),
-        source_off.data_ptr<int>(),
-        source_perm.data_ptr<int>(),
-        w.classes_offsets.data_ptr<int>(),
-        w.classes_perm.data_ptr<int>(),
-        w.tile_offsets.data_ptr<int>(),
-        w.tile_begin.data_ptr<int>(),
-        w.tile_end.data_ptr<int>(),
-        token_off.data_ptr<int>(),
-        token_perm.data_ptr<int>(),
-        w.owned_classes.data_ptr<int>(),
-        w.support_offset.data_ptr<int>(),
-        w.support_id.data_ptr<int>(),
+        w.source_offsets.data_ptr<int>(),
+        w.source_permutation.data_ptr<int>(),
+        w.members.tile_offsets,
+        w.members.begin,
+        w.members.end,
+        w.token_class.data_ptr<int>(),
+        w.members.offsets,
+        w.members.ids,
         w.token_ids,
-        reinterpret_cast<const uint32_t*>(w.support_bits.data_ptr<int>()),
-        w.predicates,
+        w.members.bits,
         w.rows,
         w.terminal,
         w.fixed_mask.data_ptr<bool>(),
         w.fixed.data_ptr<int64_t>(),
         input.data_ptr<float>(),
-        queries.data_ptr<int64_t>(),
+        w.out.data_ptr<int64_t>(),
         norm_parts.data_ptr<float>(),
         norm.data_ptr<float>(),
         tile_mass.data_ptr<float>(),
@@ -624,48 +549,36 @@ class PosteriorContext {
         status.data_ptr<int>(),
         w.prepared.data_ptr<int>(),
         w.valid.data_ptr<int>(),
-        false,
         frozen_fast
     };
   }
+  void aggregate(PosteriorView v, cudaStream_t stream) {
+    posterior_class_tiles<<<dim3((v.tiles + 7) / 8, v.h), 256, 0, stream>>>(v);
+    posterior_class_merge<<<dim3((v.k + 7) / 8, v.h), 256, 0, stream>>>(v);
+    posterior_groups<<<dim3((v.g + 7) / 8, v.h), 256, 0, stream>>>(v);
+  }
+  template <bool Weighted>
   void dispatch_queries(
       PosteriorView v,
       cudaStream_t stream,
-      c10::optional<Tensor> extra = c10::nullopt,
-      c10::optional<Tensor> extra_output = c10::nullopt
+      const Tensor& extra,
+      const Tensor& output,
+      const float* raw = nullptr,
+      const bool* allowed = nullptr,
+      int del = -1
   ) {
+    auto ids = extra.data_ptr<int64_t>();
+    auto dst = output.data_ptr<float>();
     if (tiled_query) {
-      if (extra) {
-        posterior_query_tiles<2><<<dim3(query_tiles, v.h), 256, 0, stream>>>(
-            v, extra->data_ptr<int64_t>(), query_tiles, query_partial.data_ptr<float>()
-        );
-        posterior_query_merge<2><<<v.h, 256, 0, stream>>>(
-            v, query_tiles, query_partial.data_ptr<float>(), extra_output->data_ptr<float>()
-        );
-      } else {
-        posterior_query_tiles<1><<<dim3(query_tiles, v.h), 256, 0, stream>>>(
-            v, nullptr, query_tiles, query_partial.data_ptr<float>()
-        );
-        posterior_query_merge<1>
-            <<<v.h, 256, 0, stream>>>(v, query_tiles, query_partial.data_ptr<float>(), nullptr);
-      }
+      auto scratch = query_partial.data_ptr<float>();
+      posterior_queries<Weighted, true><<<dim3(query_tiles, v.h), 256, 0, stream>>>(
+          v, ids, dst, query_tiles, scratch, raw, allowed, del
+      );
+      posterior_query_merge<<<v.h, 256, 0, stream>>>(v, query_tiles, scratch, dst);
     } else {
-      posterior_queries<<<v.h, 256, 0, stream>>>(v);
-      if (extra) {
-        v.queries = extra->data_ptr<int64_t>();
-        v.values = extra_output->data_ptr<float>();
-        posterior_queries<<<v.h, 256, 0, stream>>>(v);
-      }
+      posterior_queries<false, false>
+          <<<dim3(1, v.h), 256, 0, stream>>>(v, ids, dst, 1, nullptr, nullptr, nullptr, -1);
     }
-  }
-  void launch(
-      std::shared_ptr<LeaseOwner> lease,
-      Tensor input,
-      bool map_query = false,
-      c10::optional<Tensor> invalid = c10::nullopt,
-      bool borrowed_source = false
-  ) {
-    launch_impl(lease, input, map_query, invalid, borrowed_source, c10::nullopt, c10::nullopt);
   }
   void launch_paired(
       std::shared_ptr<LeaseOwner> lease,
@@ -682,17 +595,6 @@ class PosteriorContext {
             extra_output.numel() == owner->h,
         "paired posterior query vectors changed"
     );
-    launch_impl(lease, input, true, invalid, false, extra, extra_output);
-  }
-  void launch_impl(
-      std::shared_ptr<LeaseOwner> lease,
-      Tensor input,
-      bool map_query,
-      c10::optional<Tensor> invalid,
-      bool borrowed_source,
-      c10::optional<Tensor> extra,
-      c10::optional<Tensor> extra_output
-  ) {
     lease->check();
     TORCH_CHECK(
         lease->owner == owner && lease->epoch == bound_epoch, "posterior lost current bound epoch"
@@ -712,23 +614,15 @@ class PosteriorContext {
         "posterior launch stream changed"
     );
     auto v = view(input);
-    v.map_query = map_query;
-    if (borrowed_source) v.source_pointer = w.source_pointer.data_ptr<int64_t>();
-    if (map_query) {
-      TORCH_CHECK(
-          invalid.has_value() && invalid->device() == w.input.device() &&
-              invalid->scalar_type() == torch::kInt32 && invalid->is_contiguous() &&
-              invalid->numel() == w.h,
-          "joint posterior invalid rows changed"
-      );
-      v.queries = w.out.data_ptr<int64_t>();
-    }
+    TORCH_CHECK(
+        invalid.device() == w.input.device() && invalid.scalar_type() == torch::kInt32 &&
+            invalid.is_contiguous() && invalid.numel() == w.h,
+        "joint posterior invalid rows changed"
+    );
     posterior_initialize<<<(w.c + 255) / 256, 256, 0, stream>>>(v);
     posterior_norm_tiles<<<dim3(v.norm_tiles, w.h), 256, 0, stream>>>(v);
     posterior_norm_merge<<<w.h, 32, 0, stream>>>(v);
-    posterior_class_tiles<<<dim3((w.tiles + 7) / 8, w.h), 256, 0, stream>>>(v);
-    posterior_class_merge<<<dim3((w.k + 7) / 8, w.h), 256, 0, stream>>>(v);
-    posterior_groups<<<dim3((w.g + 7) / 8, w.h), 256, 0, stream>>>(v);
+    aggregate(v, stream);
     if (small)
       posterior_small_dp<<<1, 256, 0, stream>>>(v);
     else {
@@ -759,40 +653,8 @@ class PosteriorContext {
         posterior_dp<true, 8><<<(w.c + 31) / 32, 256, 0, stream>>>(v, p);
     }
     posterior_partition<<<1, 256, 0, stream>>>(v);
-    dispatch_queries(v, stream, extra, extra_output);
-    if (map_query) posterior_publish_joint<<<1, 256, 0, stream>>>(v, invalid->data_ptr<int>());
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-  }
-  void query(std::shared_ptr<LeaseOwner> lease, Tensor input, Tensor tokens, Tensor output) {
-    lease->check();
-    auto& w = *owner;
-    TORCH_CHECK(
-        lease->owner == owner && lease->epoch == bound_epoch, "posterior query lost bound epoch"
-    );
-    TORCH_CHECK(
-        input.device() == w.input.device() && input.scalar_type() == torch::kFloat32 &&
-            input.is_contiguous() && input.sizes() == w.input.sizes(),
-        "posterior query input changed"
-    );
-    TORCH_CHECK(
-        tokens.device() == input.device() && tokens.scalar_type() == torch::kInt64 &&
-            tokens.is_contiguous() && tokens.numel() == w.h && output.device() == input.device() &&
-            output.scalar_type() == torch::kFloat32 && output.is_contiguous() &&
-            output.numel() == w.h,
-        "posterior query vectors changed"
-    );
-    c10::cuda::CUDAGuard guard(input.device());
-    auto stream = at::cuda::getCurrentCUDAStream(input.get_device()).stream();
-    cudaStreamCaptureStatus capture;
-    C10_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-    TORCH_CHECK(
-        capture == cudaStreamCaptureStatusActive || stream == w.last_stream,
-        "posterior query stream changed"
-    );
-    auto v = view(input);
-    v.queries = tokens.data_ptr<int64_t>();
-    v.values = output.data_ptr<float>();
-    dispatch_queries(v, stream);
+    dispatch_queries<false>(v, stream, extra, extra_output);
+    posterior_publish_joint<<<1, 256, 0, stream>>>(v, invalid.data_ptr<int>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 };

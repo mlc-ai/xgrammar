@@ -1,151 +1,115 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
-#include <set>
-#include <stdexcept>
 #include <tuple>
 #include <vector>
 
-// Shared verbatim normalization from the default symbolic compiler.
 namespace dconstrain::symbolic_choice {
+// The wire format, parser, completion proofs and symbolic planner all use
+// the same instruction. Only the symbolic ordering of Close differs.
 struct ChoiceOp {
-  // Numeric order deliberately matches Python string order:
-  // close < push < select_first < select_next < semantic.
-  std::uint8_t kind = 0;
-  std::uint32_t spec = 0;
-  std::int32_t field = -1;
+  enum : std::uint32_t { Push, First, Next, Close, Semantic };
+  std::uint32_t kind, spec;
+  std::int32_t field;
 
+  bool is_selection() const { return kind == First || kind == Next; }
+  auto symbolic_key() const { return std::make_tuple(kind != Close, kind, spec, field); }
   auto Key() const { return std::tie(kind, spec, field); }
   bool operator<(const ChoiceOp& other) const { return Key() < other.Key(); }
   bool operator==(const ChoiceOp& other) const { return Key() == other.Key(); }
 };
 
-struct SymbolicAtom {
+struct SymbolicPair {
   std::int32_t pc = 0, depth = 0;
   std::vector<ChoiceOp> ops;
-  auto Key() const { return std::tie(pc, depth, ops); }
-  bool operator<(const SymbolicAtom& other) const { return Key() < other.Key(); }
-  bool operator==(const SymbolicAtom& other) const { return Key() == other.Key(); }
-};
-
-struct SymbolicPair {
-  SymbolicAtom atom;
   std::uint32_t stack = 0;
   bool operator<(const SymbolicPair& other) const {
-    if (atom < other.atom) return true;
-    if (other.atom < atom) return false;
-    return stack < other.stack;
+    if (pc != other.pc) return pc < other.pc;
+    if (depth != other.depth) return depth < other.depth;
+    // Preserve close < push < first < next, including the original tie order.
+    auto mismatch = std::mismatch(ops.begin(), ops.end(), other.ops.begin(), other.ops.end());
+    if (mismatch.first == ops.end() || mismatch.second == other.ops.end())
+      return ops.size() == other.ops.size() ? stack < other.stack : ops.size() < other.ops.size();
+    return mismatch.first->symbolic_key() < mismatch.second->symbolic_key();
   }
   bool operator==(const SymbolicPair& other) const {
-    return atom == other.atom && stack == other.stack;
+    return pc == other.pc && depth == other.depth && stack == other.stack && ops == other.ops;
   }
 };
-
-inline void IntersectChoicePrefix(std::vector<ChoiceOp>& common, const std::vector<ChoiceOp>& ops) {
-  const auto limit = std::min(common.size(), ops.size());
-  std::size_t size = 0;
-  while (size < limit && common[size] == ops[size]) ++size;
-  common.resize(size);
-}
 
 inline void CanonicalizePendingSelections(std::vector<ChoiceOp>& ops) {
   // Selection guards on one frame commute: their conjunction requires every
   // selected field to be absent initially and leaves the same final seen set.
   // Keep first/next at its original first position, preserve all other ops.
-  // Provenance-carrying programs are intentionally outside this MAP rewrite.
-  if (std::any_of(ops.begin(), ops.end(), [](const ChoiceOp& op) { return op.kind == 4; })) return;
   for (std::size_t i = 0; i < ops.size();) {
-    if (ops[i].kind != 2 && ops[i].kind != 3) {
+    if (!ops[i].is_selection()) {
       ++i;
       continue;
     }
     auto j = i + 1;
-    while (j < ops.size() && ops[j].spec == ops[i].spec && ops[j].kind == 3) ++j;
+    while (j < ops.size() && ops[j].spec == ops[i].spec && ops[j].kind == ChoiceOp::Next) ++j;
     const auto first_kind = ops[i].kind;
     std::sort(ops.begin() + i, ops.begin() + j, [](const ChoiceOp& a, const ChoiceOp& b) {
       return a.field < b.field;
     });
-    for (auto k = i; k < j; ++k) ops[k].kind = k == i ? first_kind : 3;
+    for (auto k = i; k < j; ++k) ops[k].kind = k == i ? first_kind : ChoiceOp::Next;
     i = j;
   }
 }
 
+// Conservative precheck of the known suffix. The exact guard checks the
+// unknown input prefix and required fields. The reader bounds fields to 30.
 inline bool SymbolicPendingCanApply(const std::vector<ChoiceOp>& ops) {
   struct Frame {
-    std::uint32_t spec;
+    std::uint32_t spec, selected;
     bool initially_empty;
-    std::set<std::int32_t> selected;
   };
   std::vector<Frame> frames;
   for (const auto& op : ops) {
-    if (op.kind == 4) continue;  // semantic provenance is an environment identity.
-    if (op.kind == 1) {
-      frames.push_back({op.spec, true, {}});
+    if (op.kind == ChoiceOp::Push) {
+      frames.push_back({op.spec, 0, true});
       continue;
     }
-    // The unknown input may have an arbitrarily deep stack. Once a known
-    // suffix is popped, conservatively admit a matching unknown parent.
-    if (frames.empty()) frames.push_back({op.spec, false, {}});
+    if (frames.empty()) frames.push_back({op.spec, 0, false});
     auto& frame = frames.back();
     if (frame.spec != op.spec) return false;
-    if (op.kind == 0) {
-      // Required-field validation remains with the original exact guard;
-      // this conservative precheck needs no schema-specific required masks.
+    if (op.kind == ChoiceOp::Close) {
       frames.pop_back();
-    } else if (op.kind == 2 || op.kind == 3) {
-      if (op.kind == 2 && !frame.selected.empty()) return false;
-      if (op.kind == 3 && frame.initially_empty && frame.selected.empty()) return false;
-      if (!frame.selected.insert(op.field).second) return false;
-    } else {
-      throw std::invalid_argument("invalid pending choice operation kind");
+    } else if (op.is_selection()) {
+      if (op.kind == ChoiceOp::First && frame.selected) return false;
+      if (op.kind == ChoiceOp::Next && frame.initially_empty && !frame.selected) return false;
+      const auto bit = std::uint32_t(1) << op.field;
+      if (frame.selected & bit) return false;
+      frame.selected |= bit;
     }
   }
   return true;
 }
 
-inline std::vector<ChoiceOp> CanonicalizeSymbolicReady(std::set<SymbolicPair>& ready) {
+inline std::vector<ChoiceOp> TakeCommonPrefix(std::vector<SymbolicPair>& ready) {
   if (ready.empty()) return {};
-  auto common = ready.begin()->atom.ops;
-  for (const auto& pair : ready) IntersectChoicePrefix(common, pair.atom.ops);
-  if (!SymbolicPendingCanApply(common)) {
-    ready.clear();
-    return {};
+  auto prefix = ready.front().ops;
+  for (const auto& pair : ready) {
+    if (prefix.empty()) return {};
+    auto end = std::mismatch(prefix.begin(), prefix.end(), pair.ops.begin(), pair.ops.end());
+    prefix.erase(end.first, prefix.end());
   }
-  const bool semantic_prefix =
-      std::any_of(common.begin(), common.end(), [](const ChoiceOp& op) { return op.kind == 4; });
-  std::set<SymbolicPair> canonical;
-  while (!ready.empty()) {
-    // Extract before mutating a tree key; reuse its node and operation buffer.
-    auto node = ready.extract(ready.begin());
-    auto& ops = node.value().atom.ops;
-    ops.erase(ops.begin(), ops.begin() + common.size());
-    if (!SymbolicPendingCanApply(ops)) continue;
-    if (!semantic_prefix) CanonicalizePendingSelections(ops);
-    canonical.insert(std::move(node));
-  }
-  ready.swap(canonical);
-  if (ready.empty()) return {};
-  auto suffix = ready.begin()->atom.ops;
-  for (const auto& pair : ready) IntersectChoicePrefix(suffix, pair.atom.ops);
+  for (auto& pair : ready) pair.ops.erase(pair.ops.begin(), pair.ops.begin() + prefix.size());
+  return prefix;
+}
+
+// Work directly in the row's destination vector. Reordering commuting
+// fields may expose a second common prefix or merge equivalent guards.
+inline std::vector<ChoiceOp> CanonicalizeSymbolicReady(std::vector<SymbolicPair>& ready) {
+  auto common = TakeCommonPrefix(ready);
+  auto dead = [](const SymbolicPair& pair) { return !SymbolicPendingCanApply(pair.ops); };
+  ready.erase(std::remove_if(ready.begin(), ready.end(), dead), ready.end());
+  for (auto& pair : ready) CanonicalizePendingSelections(pair.ops);
+  std::sort(ready.begin(), ready.end());
+  ready.erase(std::unique(ready.begin(), ready.end()), ready.end());
+  auto suffix = TakeCommonPrefix(ready);
   common.insert(common.end(), suffix.begin(), suffix.end());
-  if (!suffix.empty() && !SymbolicPendingCanApply(common)) {
-    ready.clear();
-    return {};
-  }
-  if (!suffix.empty()) {
-    // A shared prefix removal preserves order and cannot merge two distinct
-    // (atom, stack) keys. Reuse the tree nodes and op buffers themselves;
-    // never mutate a key while it is still owned by the ordered container.
-    std::vector<std::set<SymbolicPair>::node_type> nodes;
-    nodes.reserve(ready.size());
-    while (!ready.empty()) {
-      auto node = ready.extract(ready.begin());
-      auto& ops = node.value().atom.ops;
-      ops.erase(ops.begin(), ops.begin() + suffix.size());
-      nodes.push_back(std::move(node));
-    }
-    for (auto& node : nodes) ready.insert(ready.end(), std::move(node));
-  }
+  if (!SymbolicPendingCanApply(common)) ready.clear();
   return common;
 }
 }  // namespace dconstrain::symbolic_choice

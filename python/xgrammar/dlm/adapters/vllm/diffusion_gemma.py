@@ -2,26 +2,31 @@
 
 from __future__ import annotations
 
-import json
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache, partial
 from weakref import proxy
 
 import torch
 
-from xgrammar import TokenizerInfo
-
+from ..._compilation import CompilationPool
 from ..._device_resources import DeviceResources
-from ..._impl.dconstrain._api.frontends.gemma_controls import CHANNEL_MARKERS, MARKERS
+from ..._formats.gemma import CHANNEL_MARKERS, MARKERS
 from ...algorithm.retention import RetentionWindow
 from ...compiler import GrammarCompiler
-from ...contracts import ModelOutput
+from ...contracts import ModelOutput, NativeStepResult
 from ...decoder import BlockDecoder
 from ...runtime import SamplingRound
-from ...thinking_decoder import ThinkingDecoder
+from ...thinking import validate_thinking_limit
 from .native_sampling import observed_step, sampler_call
-from .requests import REQUEST_KEY, require_retention_tool, thinking_enabled, thinking_header
+from .output import TileBuffers
+from .requests import (
+    REQUEST_KEY,
+    request_options,
+    require_retention_tool,
+    thinking_enabled,
+    thinking_header,
+)
 
 
 @dataclass
@@ -37,6 +42,24 @@ class _Request:
     thought_rounds: int | None = 0
     committed_windows: int = 0
     emitted_windows: int = 0
+    pending: object = None
+
+    def resolve(self):
+        """Publish only after successfully replaying a preempted request."""
+        job, prompt, limit, emitted, width = self.pending
+        decoder = job.result().new_decoder(prompt_token_ids=prompt, max_thinking_tokens=limit)
+        try:
+            active = replace(self, decoder=decoder, pending=None)
+            active.resume(emitted, width)
+            return active
+        except BaseException:
+            decoder.close()
+            raise
+
+    def close(self):
+        self.pending = None
+        if self.decoder is not None:
+            self.decoder.close()
 
     def prepare(self, real_width, *, native=False):
         width = min(self.remaining, real_width)
@@ -45,7 +68,7 @@ class _Request:
         if self.block_width == 0:
             if native:
                 self.decoder.begin_native(width, width == self.remaining)
-            elif getattr(self.decoder, "in_thought", None) is False:
+            elif self.decoder.grammar.thinking is not None and not self.decoder.in_thought:
                 self.decoder.prepare_answer(width, self.remaining)
             else:
                 self.decoder.prepare_block(width, require_complete=width == self.remaining)
@@ -67,20 +90,18 @@ class _Request:
 
     def resume(self, emitted, width):
         """Reconstruct the cursor from tokens vLLM already emitted before preemption."""
-        if len(emitted) >= self.remaining:
-            raise ValueError("Gemma resumed a request after exhausting its output budget")
         for start in range(0, len(emitted), width):
             part = emitted[start : start + width]
-            self.prepare(len(part))
-            self.commit(part)
+            self.decoder.replay(part)
+            self.remaining -= len(part)
+            self.committed_windows += 1
             self.emitted_windows += 1
         if emitted:
             self.thought_rounds = None
 
     def provisional_thought(self, first_possible):
         return (
-            isinstance(self.decoder, ThinkingDecoder)
-            and self.decoder.in_thought
+            self.decoder.in_thought
             and not self.decoder.complete
             and self.remaining > 0
             and self.thought_rounds is not None
@@ -143,17 +164,26 @@ class DiffusionGemmaWindowPolicy:
                 if t is not None
             )
         )
-        self.markers = {}
-        for name in MARKERS + CHANNEL_MARKERS:
-            ids = tokenizer.encode(name, add_special_tokens=False)
-            if len(ids) != 1 or tokenizer.convert_ids_to_tokens(ids[0]) != name:
-                raise ValueError(f"DiffusionGemma requires physical marker {name!r}")
-            self.markers[name] = ids[0]
-        self.thinking_prompt = thinking_header(tokenizer)
         self.by_slot = {}
         self.slots = {}
         self._device_resources = DeviceResources()
+        self._pool = CompilationPool()
         self.compiler = lru_cache(maxsize=8)(partial(type(self)._make_compiler, proxy(self)))
+
+    @cached_property
+    def markers(self):
+        # Plain JSON requests do not require a tokenizer with this tool protocol.
+        result = {}
+        for name in MARKERS + CHANNEL_MARKERS:
+            ids = self.tokenizer.encode(name, add_special_tokens=False)
+            if len(ids) != 1 or self.tokenizer.convert_ids_to_tokens(ids[0]) != name:
+                raise ValueError(f"DiffusionGemma requires physical marker {name!r}")
+            result[name] = ids[0]
+        return result
+
+    @cached_property
+    def thinking_prompt(self):
+        return thinking_header(self.tokenizer)
 
     @property
     def active(self):
@@ -219,16 +249,14 @@ class DiffusionGemmaWindowPolicy:
             publish_draft(width)
 
     def _make_compiler(self, order, stops):
-        info = TokenizerInfo.from_huggingface(
-            self.tokenizer, vocab_size=self.vocab_size, stop_token_ids=list(stops)
-        )
-        return GrammarCompiler(
-            info,
+        return GrammarCompiler.from_huggingface(
+            self.tokenizer,
+            vocab_size=self.vocab_size,
+            stop_token_ids=stops,
             property_order=order,
-            depth=4,
             horizon=self.width,
-            control_token_ids=self.tokenizer.all_special_ids,
             _device_resources=self._device_resources,
+            _compilation_pool=self._pool,
         )
 
     def _new_request(
@@ -257,35 +285,50 @@ class DiffusionGemmaWindowPolicy:
             raise ValueError("the Gemma request requires at least one valid token stop")
         prompt = data.prompt_token_ids
         enable_thinking = thinking_enabled(
-            prompt, enable_thinking, self.tokenizer.bos_token_id, self.thinking_prompt
+            prompt,
+            enable_thinking,
+            self.tokenizer.bos_token_id,
+            self.thinking_prompt if enable_thinking is None else (),
         )
         thinking = "gemma" if enable_thinking else None
+        validate_thinking_limit(thinking, max_thinking_tokens)
         if self.constraint_sampler == "fast_max_legal_commit":
             require_retention_tool(protocol, property_order, thinking)
             if not self.supports_retention:
                 raise ValueError("This Gemma sampler cannot expose native retention proposals")
-        compiler = self.compiler(property_order, tuple(sorted(stops)))
+        markers = None
         if protocol == "gemma":
             keys = MARKERS + CHANNEL_MARKERS if allow_empty_thought_header else MARKERS
-            grammar = compiler.compile_schema(
-                schema,
-                output_format="tool_call",
-                native_marker_ids={s: self.markers[s] for s in keys},
-                thinking=thinking,
-            )
-        elif protocol in ("json", "json_calls"):
-            grammar = compiler.compile_schema(schema, output_format=protocol, thinking=thinking)
-        else:
+            markers = {s: self.markers[s] for s in keys}
+            protocol = "tool_call"
+        elif protocol not in ("json", "json_calls"):
             raise ValueError(f"unknown Gemma constraint protocol {protocol!r}")
         budget = max_model_len - len(prompt)
         if p.max_tokens is not None:
             budget = min(budget, p.max_tokens)
         if budget < 1:
             raise ValueError("Gemma prompt leaves no output budget")
-        decoder = grammar.new_decoder(
-            prompt_token_ids=prompt, max_thinking_tokens=max_thinking_tokens
+        emitted = tuple((data.prefill_token_ids or ())[len(prompt) :])
+        if len(emitted) >= budget:
+            raise ValueError("Gemma resumed a request after exhausting its output budget")
+        args = p.extra_args or {}
+        width = self.width
+        if self.per_request_canvas:
+            width = args.get("diffusion_canvas_length") or width
+        compiler = self.compiler(property_order, tuple(sorted(stops)))
+        job = compiler.prepare_schema(
+            schema, output_format=protocol, native_marker_ids=markers, thinking=thinking
         )
-        return _Request(decoder, budget, data.req_id, schema_order=property_order == "schema")
+        request = _Request(
+            None,
+            budget,
+            data.req_id,
+            schema_order=property_order == "schema",
+            pending=(job, tuple(prompt) if thinking else (), max_thinking_tokens, emitted, width),
+        )
+        if self.per_request_canvas:
+            request.step_limit = args.get("diffusion_max_steps")
+        return request if compiler.prefill_overlap else request.resolve()
 
     def admit(self, slot, data, max_model_len, add_native):
         params = getattr(data, "sampling_params", None)
@@ -294,19 +337,10 @@ class DiffusionGemmaWindowPolicy:
             return add_native(slot, data)
         if slot in self.by_slot or data.req_id in self.slots:
             raise RuntimeError("Gemma slot or request was re-admitted before removal")
-        spec = args[REQUEST_KEY]
-        if isinstance(spec, str):
-            spec = json.loads(spec)
-        if "request_tag" in spec and not isinstance(spec["request_tag"], str):
-            raise ValueError("xgrammar_dlm request_tag must be a string")
+        spec = request_options(args[REQUEST_KEY])
         request = self._new_request(data, max_model_len=max_model_len, **spec)
-        width = self.width
-        if self.per_request_canvas:
-            request.step_limit = args.get("diffusion_max_steps")
-            width = args.get("diffusion_canvas_length") or width
         with ExitStack() as rollback:
-            rollback.callback(request.decoder.close)
-            request.resume((data.prefill_token_ids or ())[len(data.prompt_token_ids) :], width)
+            rollback.callback(request.close)
             result = add_native(slot, data)
             self.by_slot[slot] = request
             self.slots[data.req_id] = slot
@@ -321,13 +355,22 @@ class DiffusionGemmaWindowPolicy:
                 self.pending_thought = None
                 self.thought_event.synchronize()
             self.discard_logprobs(slot)
-            request.decoder.close()
+            request.close()
 
     def plan_tile(self, cpu_slots, *, first_possible=None, can_defer_thought=False, indexed=True):
         if not self.by_slot:
             return None
         slots = cpu_slots.tolist()
-        active = [self.by_slot[slot] for slot in slots if slot in self.by_slot]
+        active = []
+        for slot in slots:
+            request = self.by_slot.get(slot)
+            if request is None:
+                continue
+            if request.pending is not None:
+                # Failure leaves the slot pending until the host removes it. Retrying
+                # a failed row must never silently switch it to unconstrained decoding.
+                request = self.by_slot[slot] = request.resolve()
+            active.append(request)
         if not active:
             return None
         retention = self.constraint_sampler == "fast_max_legal_commit"
@@ -335,13 +378,13 @@ class DiffusionGemmaWindowPolicy:
             self.output_checks is not None
             and indexed
             and len(slots) == 1
-            and isinstance(active[0].decoder, ThinkingDecoder)
+            and active[0].decoder.grammar.thinking is not None
         )
         if (retiring or retention) and all(
             req.committed_windows > req.emitted_windows or req.decoder.complete for req in active
         ):
             mode = "retire"
-        elif all(getattr(req.decoder, "in_thought", False) for req in active):
+        elif all(req.decoder.in_thought for req in active):
             if first_possible is not None and all(
                 req.committed_windows > req.emitted_windows
                 or req.provisional_thought(first_possible)
@@ -362,148 +405,95 @@ class DiffusionGemmaWindowPolicy:
         self._in_flight = _GemmaTile(self, slots, mode)
         return self._in_flight
 
-    def _finish_tile(
-        self,
-        slots,
-        mode,
-        output,
-        decode_slots,
-        decode_idx,
-        valid_canvas_len,
-        canvas,
-        argmax_canvas,
-        step_tensor,
-        encoder_phase,
-        sampled,
-        num_sampled,
-        publish_draft,
-        cpu_lengths,
-        cpu_indices,
-    ):
+    def _finish_tile(self, slots, mode, output, buffers):
         retention = self.constraint_sampler == "fast_max_legal_commit"
-        try:
-            if mode == "retire":
-                for row, slot in enumerate(slots):
-                    request = self.by_slot.get(slot)
-                    if request is None:
-                        continue
-                    if request.committed_windows > request.emitted_windows:
-                        request.emitted_windows += 1
-                    else:
-                        index = (
-                            int(cpu_indices[row]) if cpu_indices is not None else decode_idx[row]
-                        )
-                        sampled[index].zero_()
-                        num_sampled[index].zero_()
-                return output
-            if mode == "early_thought":
-                for slot in slots:
-                    req = self.by_slot.get(slot)
-                    if req is not None:
-                        if req.committed_windows > req.emitted_windows:
-                            req.emitted_windows += 1
-                        else:
-                            req.thought_rounds += 1
-                return output
-            if mode == "deferred_thought":
-                slot = slots[0]
-                if self.thought_flag is None:
-                    self.thought_flag = torch.empty((), dtype=torch.bool, pin_memory=True)
-                    self.thought_event = torch.cuda.Event()
-                self.thought_flag.copy_(encoder_phase[slot], non_blocking=True)
-                self.thought_event.record(torch.cuda.current_stream(encoder_phase.device))
-                self.pending_thought = (
-                    self.by_slot[slot],
-                    int(cpu_lengths[0]),
-                    output[0],
-                    argmax_canvas[slot],
-                    canvas[slot],
-                    partial(publish_draft, slot),
-                )
-                return output
-            native_thought = mode == "thought"
-            if native_thought:
-                scaled = scores = output
-                denoise = step_tensor[decode_slots] != 0
-                converged = encoder_phase[decode_slots]
-                proposed = random_ids = candidates = None
-            else:
-                scaled, scores, proposed, random_ids, candidates, denoise, converged = output
-            handled = set()
-            if (
-                self.output_checks is not None
-                and cpu_lengths is not None
-                and cpu_indices is not None
-            ):
-                from .output import DeviceFinalWindow
+        if mode in ("retire", "early_thought"):
+            for row, slot in enumerate(slots):
+                request = self.by_slot.get(slot)
+                if request is None:
+                    continue
+                if request.committed_windows > request.emitted_windows:
+                    request.emitted_windows += 1
+                elif mode == "retire":
+                    buffers.suppress(row)
+                else:
+                    request.thought_rounds += 1
+            return output
+        if mode == "deferred_thought":
+            slot = slots[0]
+            if self.thought_flag is None:
+                self.thought_flag = torch.empty((), dtype=torch.bool, pin_memory=True)
+                self.thought_event = torch.cuda.Event()
+            self.thought_flag.copy_(buffers.encoder_phase[slot], non_blocking=True)
+            self.thought_event.record(torch.cuda.current_stream(buffers.encoder_phase.device))
+            self.pending_thought = (
+                self.by_slot[slot],
+                int(buffers.cpu_lengths[0]),
+                output[0],
+                buffers.argmax_canvas[slot],
+                buffers.canvas[slot],
+                partial(buffers.publish_draft, slot),
+            )
+            return output
+        native_thought = mode == "thought"
+        if native_thought:
+            scaled = scores = output
+            denoise = buffers.step_tensor[buffers.decode_slots] != 0
+            converged = buffers.encoder_phase[buffers.decode_slots]
+            proposed = random_ids = candidates = None
+        else:
+            scaled, scores, proposed, random_ids, candidates, denoise, converged = output
+        handled = set()
+        if (
+            self.output_checks is not None
+            and buffers.cpu_lengths is not None
+            and buffers.cpu_indices is not None
+        ):
+            from .output import DeviceFinalWindow
 
-                for row, slot in enumerate(slots):
-                    request = self.by_slot.get(slot)
-                    width = int(cpu_lengths[row])
-                    if not DeviceFinalWindow.eligible(request, width):
-                        continue
-                    if request.device_final is None:
-                        request.prepare(width)
-                        request.device_final = DeviceFinalWindow(request, width, scores.device)
-                    check = request.device_final.submit(
-                        request,
-                        scores[row, :width],
-                        proposed[row, :width],
-                        random_ids[row, :width],
-                        candidates[row, :width],
-                        denoise[row],
-                        converged[row].reshape(()),
-                        argmax_canvas[slot, :width],
-                        canvas[slot, :width],
-                        partial(publish_draft, slot, width),
-                        sampled,
-                        num_sampled,
-                        int(cpu_indices[row]),
-                        self.reserved,
-                    )
-                    self.output_checks.append(check)
-                    handled.add(slot)
-                if all(slot in handled or slot not in self.by_slot for slot in slots):
-                    return scaled
-            flags = torch.stack(
-                (valid_canvas_len, denoise.long(), converged.flatten().long()), dim=1
-            )
-            if retention:
-                # Native log_softmax propagates a NaN or +inf input to every entry in that row.
-                # Preserve the checked solver path for invalid rows within the physical window.
-                columns = torch.arange(scores.shape[1], device=scores.device)
-                invalid = (
-                    (scores[:, :, 0].isnan() | scores[:, :, 0].isposinf())
-                    & (columns < valid_canvas_len[:, None])
-                ).any(dim=1)
-                tape = torch.where(
-                    converged.reshape(-1, 1),
-                    argmax_canvas[decode_slots],
-                    torch.where(candidates, proposed, -1),
+            for row, slot in enumerate(slots):
+                request = self.by_slot.get(slot)
+                width = int(buffers.cpu_lengths[row])
+                if not DeviceFinalWindow.eligible(request, width):
+                    continue
+                if request.device_final is None:
+                    request.prepare(width)
+                    request.device_final = DeviceFinalWindow(request, width, scores.device)
+                check = request.device_final.submit(
+                    request, output, buffers, slot, row, width, self.reserved
                 )
-                flags = torch.cat((flags, invalid[:, None].long(), tape.long()), dim=1)
-            flags = flags.tolist()
-            self._apply(
-                slots,
-                flags,
-                scores,
-                proposed,
-                random_ids,
-                candidates,
-                argmax_canvas,
-                canvas,
-                publish_draft,
-                decode_idx,
-                sampled,
-                num_sampled,
-                native_scores=native_thought,
-                handled=handled,
+                self.output_checks.append(check)
+                handled.add(slot)
+            if all(slot in handled or slot not in self.by_slot for slot in slots):
+                return scaled
+        flags = torch.stack(
+            (buffers.valid_canvas_len, denoise.long(), converged.flatten().long()), dim=1
+        )
+        if retention:
+            # Native log_softmax propagates a NaN or +inf input to every entry in that row.
+            # Preserve the checked solver path for invalid rows within the physical window.
+            columns = torch.arange(scores.shape[1], device=scores.device)
+            invalid = (
+                (scores[:, :, 0].isnan() | scores[:, :, 0].isposinf())
+                & (columns < buffers.valid_canvas_len[:, None])
+            ).any(dim=1)
+            tape = torch.where(
+                converged.reshape(-1, 1),
+                buffers.argmax_canvas[buffers.decode_slots],
+                torch.where(candidates, proposed, -1),
             )
-        except BaseException:
-            for slot in slots:
-                if slot in self.by_slot:
-                    self.release(self.by_slot[slot].rid)
-            raise
+            flags = torch.cat((flags, invalid[:, None].long(), tape.long()), dim=1)
+        self._apply(
+            slots,
+            flags.tolist(),
+            scores,
+            proposed,
+            random_ids,
+            candidates,
+            buffers,
+            native_thought,
+            handled,
+        )
         return scaled
 
     def _apply(
@@ -514,18 +504,10 @@ class DiffusionGemmaWindowPolicy:
         proposed,
         random_ids,
         candidates,
-        argmax_canvas,
-        canvas,
-        publish_draft,
-        decode_idx,
-        sampled,
-        num_sampled,
-        *,
-        native_scores=False,
-        handled=(),
+        buffers,
+        native_scores,
+        handled,
     ):
-        if isinstance(publish_draft, torch.Tensor):
-            publish_draft = partial(_copy_draft, canvas, publish_draft)
         sampling = SamplingRound(
             (
                 "fast_map"
@@ -549,14 +531,12 @@ class DiffusionGemmaWindowPolicy:
                 and (request.remaining == 0 or request.decoder.complete)
             ):
                 if not is_denoise:
-                    index = decode_idx[row]
-                    sampled[index].zero_()
-                    num_sampled[index].zero_()
+                    buffers.suppress(row)
                 continue
             if not is_denoise:
                 request.emitted_windows += 1
                 continue
-            if getattr(request.decoder, "in_thought", False):
+            if request.decoder.in_thought:
                 # The native sampler already updated this provisional tile. Only a
                 # converged physical canvas can advance the shared grammar cursor.
                 if not is_final:
@@ -567,9 +547,9 @@ class DiffusionGemmaWindowPolicy:
                     request,
                     length,
                     scores[row],
-                    argmax_canvas[slot],
-                    canvas[slot],
-                    partial(publish_draft, slot),
+                    buffers.argmax_canvas[slot],
+                    buffers.canvas[slot],
+                    partial(buffers.publish_draft, slot),
                     native_scores,
                 )
                 continue
@@ -581,7 +561,7 @@ class DiffusionGemmaWindowPolicy:
                         request.commit(claims)
                     continue
             if is_final:
-                proposal = argmax_canvas[slot, :width].long()
+                proposal = buffers.argmax_canvas[slot, :width].long()
                 mask = torch.ones_like(proposal, dtype=torch.bool)
             else:
                 proposal = proposed[row, :width]
@@ -593,14 +573,12 @@ class DiffusionGemmaWindowPolicy:
                     )
                 claims = status[4 : 4 + width]
                 witness = request.retention.solve(scores[row, :width], claims)
-                if is_final:
-                    request.commit(witness.tolist())
-                    argmax_canvas[slot, :width].copy_(witness)
-                    updated = witness
-                else:
-                    updated = torch.where(mask, witness, random_ids[row, :width])
-                canvas[slot, :width].copy_(updated)
-                publish_draft(slot, width)
+                buffers.write(
+                    request,
+                    slot,
+                    NativeStepResult(witness, mask),
+                    None if is_final else random_ids[row, :width],
+                )
                 continue
             output = ModelOutput(scores[row, :width], proposal, mask, temperature_applied=True)
             sampling.submit(
@@ -612,21 +590,14 @@ class DiffusionGemmaWindowPolicy:
             )
 
         for (row, slot, width, is_final), selected in sampling.finish():
-            request = self.by_slot[slot]
-            if is_final:
-                request.commit(selected.tokens.tolist())
-                argmax_canvas[slot, :width].copy_(selected.tokens)
-                updated = selected.tokens
-            else:
-                updated = torch.where(
-                    selected.accepted_mask, selected.tokens, random_ids[row, :width]
-                )
-            canvas[slot, :width].copy_(updated)
-            publish_draft(slot, width)
+            buffers.write(
+                self.by_slot[slot], slot, selected, None if is_final else random_ids[row, :width]
+            )
 
     def close(self):
         for rid in tuple(self.slots):
             self.release(rid)
+        self._pool.close()
         self.compiler.cache_clear()
         self.thought_flag = self.pending_thought = None
         self.thought_event = None
@@ -675,15 +646,28 @@ class DiffusionGemmaWindow(DiffusionGemmaWindowPolicy):
             ),
         )
 
-    def publish(self, plan, scores, slots, rows, lengths, sampled, counts, cpu_lengths, cpu_rows):
+    def publish(
+        self,
+        plan,
+        scores,
+        slots,
+        rows,
+        lengths,
+        sampled,
+        counts,
+        cpu_lengths,
+        cpu_rows,
+        *,
+        width=None,
+    ):
         s = self.states
         return plan.finish(
             scores,
             slots,
             rows,
             lengths,
-            s.canvas,
-            s.argmax_canvas,
+            s.canvas if width is None else s.canvas[:, :width],
+            s.argmax_canvas if width is None else s.argmax_canvas[:, :width],
             s.step,
             s.is_encoder_phase,
             sampled,
@@ -734,20 +718,8 @@ class _ObservedDiffusionGemmaWindow(DiffusionGemmaWindow):
                     states.step[slots] != 0,
                     states.is_encoder_phase[slots],
                 )
-        return plan.finish(
-            output,
-            slots,
-            rows,
-            lengths,
-            states.canvas[:, :width],
-            states.argmax_canvas[:, :width],
-            states.step,
-            states.is_encoder_phase,
-            sampled,
-            counts,
-            self.copy_draft,
-            cpu_lengths,
-            cpu_rows,
+        return super().publish(
+            plan, output, slots, rows, lengths, sampled, counts, cpu_lengths, cpu_rows, width=width
         )
 
 
@@ -761,40 +733,14 @@ class _GemmaTile:
     def needs_proposal(self):
         return self.mode == "proposal"
 
-    def finish(
-        self,
-        output,
-        decode_slots,
-        decode_idx,
-        valid_canvas_len,
-        canvas,
-        argmax_canvas,
-        step_tensor,
-        encoder_phase,
-        sampled,
-        num_sampled,
-        publish_draft,
-        cpu_lengths,
-        cpu_indices,
-    ):
+    def finish(self, output, *args, **kwargs):
         try:
             return self.policy._finish_tile(
-                self.slots,
-                self.mode,
-                output,
-                decode_slots,
-                decode_idx,
-                valid_canvas_len,
-                canvas,
-                argmax_canvas,
-                step_tensor,
-                encoder_phase,
-                sampled,
-                num_sampled,
-                publish_draft,
-                cpu_lengths,
-                cpu_indices,
+                self.slots, self.mode, output, TileBuffers(*args, **kwargs)
             )
+        except BaseException:
+            self.abort()
+            raise
         finally:
             self.policy._in_flight = None
 
@@ -808,11 +754,6 @@ class _GemmaTile:
 
 class DiffusionGemmaHost(DiffusionGemmaWindowPolicy):
     """Compatibility layer for the explicitly selected standalone custom worker."""
-
-    _release = DiffusionGemmaWindowPolicy.release
-
-    def release(self, req_id):
-        self._release(req_id)
 
     def __init__(
         self,
@@ -857,13 +798,8 @@ class DiffusionGemmaHost(DiffusionGemmaWindowPolicy):
             return self.proposal_step
         return observed_step(self.native_step, self._compile_fn)
 
-    def _new_request(self, data, *, max_model_len=None, **spec):
-        if max_model_len is None:
-            max_model_len = self.runner.max_model_len
-        return super()._new_request(data, max_model_len=max_model_len, **spec)
-
     def add_request(self, slot, data):
-        return self.admit(slot, data, None, self.add_native)
+        return self.admit(slot, data, self.runner.max_model_len, self.add_native)
 
     def remove_request(self, req_id):
         try:
@@ -962,7 +898,6 @@ class DiffusionGemmaHost(DiffusionGemmaWindowPolicy):
     def close(self):
         if not self.engine_owned:
             self.runner.sampler = self.native_sampler
-        if not self.engine_owned:
             self.state.add_request = self.add_native
             self.state.remove_request = self.remove_native
             self.wrapper = None

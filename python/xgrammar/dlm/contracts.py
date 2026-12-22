@@ -53,20 +53,13 @@ class ModelOutput:
 
 
 @dataclass(frozen=True)
-class NativeStepResult:
-    """Write only accepted_mask positions to the model canvas.
-
-    With FastMap, a certified proposal has no witness or confidences. A miss returns its MAP
-    completion and two vectors of token marginals on that same conditioned graph,
-    one for the MAP tape and one for the input canvas. All tensors are owned.
-    """
-
+class _StepTokens:
     tokens: torch.Tensor
     accepted_mask: torch.Tensor
-    witness: torch.Tensor | None = None
-    selected_confidence: torch.Tensor | None = None
-    current_confidence: torch.Tensor | None = None
-    selected_delete: bool = False
+
+    def apply_to(self, fallback):
+        """Write accepted IDs. A host supplies the previous canvas or newly sampled noise."""
+        return torch.where(self.accepted_mask, self.tokens, fallback)
 
     @property
     def accepted_count(self):
@@ -74,8 +67,21 @@ class NativeStepResult:
 
 
 @dataclass(frozen=True)
-class BatchStepResult:
-    tokens: torch.Tensor
-    accepted_mask: torch.Tensor
+class NativeStepResult(_StepTokens):
+    """Write only accepted_mask positions to the model canvas.
+
+    With FastMap, a certified proposal has no witness or confidences. A miss returns its MAP
+    completion and two vectors of token marginals on that same conditioned graph,
+    one for the MAP tape and one for the input canvas. All tensors are owned.
+    """
+
+    witness: torch.Tensor | None = None
+    selected_confidence: torch.Tensor | None = None
+    current_confidence: torch.Tensor | None = None
+    selected_delete: bool = False
+
+
+@dataclass(frozen=True)
+class BatchStepResult(_StepTokens):
     witnesses: tuple[torch.Tensor | None, ...]
     rows: tuple[NativeStepResult, ...]

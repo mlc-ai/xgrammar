@@ -12,6 +12,7 @@ _EXPORTS = {
     "NativeStepResult": "contracts",
     "BatchStepResult": "contracts",
     "GrammarCompiler": "compiler",
+    "Compilation": "_compilation",
     "CompiledGrammar": "compiler",
     "BlockDecoder": "decoder",
     "BatchDecoder": "decoder",

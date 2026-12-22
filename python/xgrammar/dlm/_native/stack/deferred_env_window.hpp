@@ -2,20 +2,8 @@
 // cold token templates and runtime RETURN stacks. No cross-request graph cache.
 #include "factored_environment.hpp"
 namespace symbolic_choice = dconstrain::symbolic_choice;
-using DelayedOp = symbolic_choice::ChoiceOp;
 using DelayedPair = symbolic_choice::SymbolicPair;
 using DelayedState = std::vector<DelayedPair>;
-DelayedOp delayed_op(const Op& op) {
-  static const uint8_t kinds[] = {1, 2, 3, 0, 4};
-  return {kinds[op.kind], op.spec, op.field};
-}
-std::vector<Op> native_ops(const std::vector<DelayedOp>& ops) {
-  static const U kinds[] = {3, 0, 1, 2, 4};
-  std::vector<Op> out;
-  out.reserve(ops.size());
-  for (const auto& op : ops) out.push_back({kinds[op.kind], op.spec, op.field});
-  return out;
-}
 struct OperandCellIds {
   static constexpr U width = 256;
   using Page = std::array<U, width>;
@@ -36,7 +24,8 @@ struct DelayedRow {
     U group, target;
     I effect;
   };
-  DelayedState shape;
+  explicit DelayedRow(const DelayedState& shape) : shape(shape) {}
+  const DelayedState& shape;
   bool built = false, terminal_only = false;
   std::vector<I> pending;
   std::vector<U> witnesses, complete_witnesses;
@@ -46,7 +35,7 @@ struct DelayedRow {
 };
 // Adjacent applications may share a range if both endpoints advance together.
 void append_application_range(
-    std::vector<FaDecodeApplicationRangeV1>& ranges, U offset, U source, U target, U length, U group
+    std::vector<ApplicationRange>& ranges, U offset, U source, U target, U length, U group
 ) {
   if (!ranges.empty()) {
     auto& tail = ranges.back();
@@ -62,12 +51,12 @@ void append_application_range(
 struct DelayedBuilder {
   static constexpr size_t topology_budget = 2048;
   Session& s;
-  Vocabulary& vocab;
   FactoredEnvironments env;
   Window& w;
   U cell_cap, edge_cap;
-  std::deque<DelayedRow> rows;
+  // Rows borrow stable map keys for their entire lifetime.
   std::map<DelayedState, U> row_ids;
+  std::deque<DelayedRow> rows;
   std::vector<std::pair<U, U>> cells;
   struct Witness {
     CompletionGuard guard;
@@ -89,7 +78,7 @@ struct DelayedBuilder {
     auto& proof = witnesses[id];
     if (word >= proof.known.size()) {
       size_t n = 4;
-      while (n < choice::RegistryWordCount(env.count)) n *= 2;
+      while (n < choice::RegistryWordCount(env.size())) n *= 2;
       size_t added = (n - proof.known.size()) * 16;
       if (added <= size_t(16 * 1024 * 1024) - witness_bytes) {
         witness_bytes += added;
@@ -103,8 +92,7 @@ struct DelayedBuilder {
     while (pending) {
       U bit = choice::LeastBit(pending);
       pending &= pending - 1;
-      if (proof.guard.accepts(U(word * 64 + bit), env.specs, env.masks, env.parents))
-        accepted |= uint64_t(1) << bit;
+      if (proof.guard.accepts(U(word * 64 + bit), env.table)) accepted |= uint64_t(1) << bit;
     }
     if (word < proof.known.size()) {
       proof.known[word] |= candidates;
@@ -115,25 +103,21 @@ struct DelayedBuilder {
   bool accepts_witness(U id, U environment) {
     return witness_bits(id, environment / 64, uint64_t(1) << (environment % 64)) != 0;
   }
-  uint64_t structural_jobs = 0, template_uses = 0;
-  double structure_ms = 0, productivity_ms = 0, edges_ms = 0;
-  uint64_t bulk_cells = 0;
-  DelayedBuilder(Session& s, Vocabulary& v, Window& w, U cc, U ec)
-      : s(s), vocab(v), env(s), w(w), cell_cap(cc), edge_cap(ec) {}
+  uint64_t structural_jobs = 0;
+  DelayedBuilder(Session& s, Window& w, U cc, U ec)
+      : s(s), env(s), w(w), cell_cap(cc), edge_cap(ec) {}
   U intern(DelayedState shape) {
     require(!shape.empty(), "empty delayed state");
-    auto old = row_ids.find(shape);
-    if (old != row_ids.end()) return old->second;
-    require(rows.size() < s.cap, "factored structural row cap");
     U id = rows.size();
-    row_ids.emplace(shape, id);
-    rows.emplace_back();
+    auto [key, inserted] = row_ids.try_emplace(std::move(shape), id);
+    if (!inserted) return key->second;
+    require(rows.size() < s.cap, "factored structural row cap");
+    rows.emplace_back(key->first);
     auto& row = rows.back();
-    row.shape = std::move(shape);
     row.terminal_only = true;
     for (const auto& p : row.shape) {
-      row.pending.push_back(env.programs.intern(native_ops(p.atom.ops)));
-      row.terminal_only &= p.atom.pc < 0;
+      row.pending.push_back(env.programs.transition(p.ops));
+      row.terminal_only &= p.pc < 0;
     }
     return id;
   }
@@ -148,18 +132,18 @@ struct DelayedBuilder {
     w.distance.push_back(distance);
     return id;
   }
-  std::pair<U, I> normalize(std::set<DelayedPair> ready) {
+  std::pair<U, I> normalize(DelayedState ready) {
     auto common = symbolic_choice::CanonicalizeSymbolicReady(ready);
     if (ready.empty()) return {NONE, -1};
     std::vector<std::vector<Op>> guards;
-    for (const auto& p : ready) guards.push_back(native_ops(p.atom.ops));
-    I effect = env.programs.transition(native_ops(common), std::move(guards));
-    return {intern(DelayedState(ready.begin(), ready.end())), effect};
+    for (const auto& p : ready) guards.push_back(p.ops);
+    I effect = env.programs.transition(common, std::move(guards));
+    return {intern(std::move(ready)), effect};
   }
   void start(U state) {
-    std::set<DelayedPair> ready;
+    DelayedState ready;
     // Keep already-seen common fields in the env operand, not in every
-    // atom's pending program. Replaying full masks from zero embeds prefix
+    // thread's pending program. Replaying full masks from zero embeds prefix
     // history into structural keys and causes a second combinatorial closure.
     const auto& input = s.state_at(state);
     std::vector<std::vector<U>> paths;
@@ -173,46 +157,46 @@ struct DelayedBuilder {
     }
     U base = 0;
     size_t common = 0;
-    uint64_t base_mask = 0;
+    U base_mask = 0;
     for (size_t level = 0; level < shared_depth; ++level) {
       const auto& first = s.env_at(paths[0][level]);
       U spec = first.spec;
-      uint64_t mask = first.mask.empty() ? 0 : first.mask[0];
+      U mask = first.mask;
       bool same_spec = true;
       for (const auto& path : paths) {
         const auto& frame = s.env_at(path[level]);
         same_spec &= frame.spec == spec;
-        mask &= frame.mask.empty() ? 0 : frame.mask[0];
+        mask &= frame.mask;
       }
       if (!same_spec) break;
-      base = env.intern(spec, U(mask), base);
+      base = env.table.intern(base, spec, mask);
       base_mask = mask;
       ++common;
       bool equal = true;
       for (const auto& path : paths) {
         const auto& frame = s.env_at(path[level]);
-        equal &= (frame.mask.empty() ? 0 : frame.mask[0]) == mask;
+        equal &= frame.mask == mask;
       }
       if (!equal) break;
     }
     for (size_t index = 0; index < input.size(); ++index) {
       auto t = input[index];
-      DelayedPair p{{t[0], t[2], {}}, U(t[1])};
-      auto select = [&](const Env& frame, uint64_t seen) {
-        uint64_t mask = frame.mask.empty() ? 0 : frame.mask[0];
+      DelayedPair p{t[0], t[2], {}, U(t[1])};
+      auto select = [&](const Env& frame, U seen) {
+        U mask = frame.mask;
         for (U field = 0; field < s.p->specs[frame.spec].fields; ++field)
-          if ((mask & ~seen) & (uint64_t(1) << field)) {
-            p.atom.ops.push_back({uint8_t(seen ? 3 : 2), frame.spec, I(field)});
-            seen |= uint64_t(1) << field;
+          if ((mask & ~seen) & (U(1) << field)) {
+            p.ops.push_back({seen ? Op::Next : Op::First, frame.spec, I(field)});
+            seen |= U(1) << field;
           }
       };
       if (common) select(s.env_at(paths[index][common - 1]), base_mask);
       for (size_t level = common; level < paths[index].size(); ++level) {
         const auto& frame = s.env_at(paths[index][level]);
-        p.atom.ops.push_back({1, frame.spec, -1});
+        p.ops.push_back({Op::Push, frame.spec, -1});
         select(frame, 0);
       }
-      ready.insert(std::move(p));
+      ready.push_back(std::move(p));
     }
     auto [row, effect] = normalize(std::move(ready));
     require(row != NONE, "invalid delayed initial state");
@@ -230,21 +214,20 @@ struct DelayedBuilder {
     }
   };
   bool compose(const DelayedPair& source, const Symbol& symbol, DelayedPair& out) {
-    if (int64_t(source.atom.depth) + symbol.minimum < 0) return false;
-    int64_t depth = int64_t(source.atom.depth) + symbol.delta;
+    if (int64_t(source.depth) + symbol.minimum < 0) return false;
+    int64_t depth = int64_t(source.depth) + symbol.delta;
     require(depth >= 0 && depth <= INT32_MAX, "factored depth overflow");
     U stack = source.stack;
     for (U ret : symbol.push) stack = s.push(stack, ret);
     if (symbol.pc >= 0 && (s.p->minimum[symbol.pc] == INF || !s.stack_at(stack).live)) return false;
-    out = {{symbol.pc, I(depth), source.atom.ops}, stack};
-    for (const auto& op : symbol.ops) out.atom.ops.push_back(delayed_op(op));
-    require(out.atom.ops.size() <= 4096, "factored pending instruction cap");
-    return symbolic_choice::SymbolicPendingCanApply(out.atom.ops);
+    out = {symbol.pc, I(depth), source.ops, stack};
+    out.ops.insert(out.ops.end(), symbol.ops.begin(), symbol.ops.end());
+    require(out.ops.size() <= 4096, "factored pending instruction cap");
+    return symbolic_choice::SymbolicPendingCanApply(out.ops);
   }
   void build_row(U id) {
     auto& row = rows[id];
     if (row.built) return;
-    auto begin = xgrammar::dlm::ObservationTime();
     std::map<U, std::set<DelayedPair>> contributions;
     std::vector<Job> work;
     std::set<Job> seen;
@@ -254,16 +237,16 @@ struct DelayedBuilder {
     auto residual = [&](DelayedPair target, U trie, U terminal) {
       if (target.stack) {
         auto frame = s.stack_at(target.stack);
-        target.atom.pc = frame.pc;
+        target.pc = frame.pc;
         target.stack = frame.parent;
         work.push_back({std::move(target), s.token_program->find(frame.pc, trie)});
-      } else if (target.atom.depth == 0) {
-        target.atom.pc = -1;
+      } else if (target.depth == 0) {
+        target.pc = -1;
         emit(terminal, std::move(target));
       }
     };
     for (const auto& pair : row.shape) {
-      if (pair.atom.pc < 0) {
+      if (pair.pc < 0) {
         emit(s.token_program->pad_group, pair);
         emit(s.token_program->empty_piece_group, pair);
         continue;
@@ -271,14 +254,13 @@ struct DelayedBuilder {
       const TemplateNode* pattern = nullptr;
       auto source = pair;
       if (s.templates) {
-        U node = s.templates->singleton_nodes[pair.atom.pc];
-        if (node != NONE) pattern = s.return_variant(node, source.stack, false);
+        U node = s.templates->singleton_nodes[pair.pc];
+        if (node != NONE) pattern = s.return_variant(node, source.stack);
       }
       if (!pattern) {
-        work.push_back({pair, s.token_program->find(pair.atom.pc, 0)});
+        work.push_back({pair, s.token_program->find(pair.pc, 0)});
         continue;
       }
-      ++template_uses;
       for (const auto& emission : pattern->emit)
         for (const auto& symbol : emission.effects) {
           DelayedPair target;
@@ -317,8 +299,9 @@ struct DelayedBuilder {
     auto plan = s.recipe(groups);
     std::vector<std::pair<U, I>> targets;
     for (const auto& owners : plan->owners) {
-      std::set<DelayedPair> ready;
-      for (U owner : owners) ready.insert(emissions[owner]->begin(), emissions[owner]->end());
+      DelayedState ready;
+      for (U owner : owners)
+        ready.insert(ready.end(), emissions[owner]->begin(), emissions[owner]->end());
       targets.push_back(normalize(std::move(ready)));
     }
     for (const auto& part : plan->parts) {
@@ -326,13 +309,12 @@ struct DelayedBuilder {
       if (target.first != NONE) row.edges.push_back({part.group, target.first, target.second});
     }
     row.built = true;
-    structure_ms += ms(begin);
   }
   bool complete(U row_id, U environment) {
     const auto& row = rows[row_id];
     for (size_t i = 0; i < row.shape.size(); ++i) {
       const auto& pair = row.shape[i];
-      if (pair.atom.pc == -1 && pair.atom.depth == 0 && !pair.stack &&
+      if (pair.pc == -1 && pair.depth == 0 && !pair.stack &&
           env.apply(environment, row.pending[i]) == 0)
         return true;
     }
@@ -343,7 +325,7 @@ struct DelayedBuilder {
     if (row.proofs_ready && !refresh) return;
     auto remember =
         [&](const DelayedPair& pair, const std::vector<Op>& suffix, bool completed = false) {
-          auto ops = native_ops(pair.atom.ops);
+          auto ops = pair.ops;
           ops.insert(ops.end(), suffix.begin(), suffix.end());
           CompletionGuard guard(*s.p, ops);
           if (!guard.possible) return;
@@ -356,12 +338,12 @@ struct DelayedBuilder {
             row.complete_witnesses.push_back(id);
         };
     for (const auto& pair : row.shape) {
-      Thread key{pair.atom.pc, I(pair.stack), pair.atom.depth, 0};
+      Thread key{pair.pc, I(pair.stack), pair.depth, 0};
       if (!row.proofs_ready) {
-        if (pair.atom.pc < 0) {
-          if (!pair.stack && !pair.atom.depth) remember(pair, {}, true);
+        if (pair.pc < 0) {
+          if (!pair.stack && !pair.depth) remember(pair, {}, true);
         } else {
-          int64_t depth = pair.atom.depth;
+          int64_t depth = pair.depth;
           std::vector<Op> proof;
           auto append = [&](U pc) {
             const auto& p = s.token_program->productivity.env_completion->pc[pc];
@@ -370,7 +352,7 @@ struct DelayedBuilder {
             proof.insert(proof.end(), p.ops.begin(), p.ops.end());
             return true;
           };
-          bool known = append(U(pair.atom.pc));
+          bool known = append(U(pair.pc));
           for (U stack = pair.stack; known && stack;) {
             auto frame = s.stack_at(stack);
             known = append(frame.pc);
@@ -401,7 +383,7 @@ struct DelayedBuilder {
       const auto& pair = row.shape[i];
       U e = env.apply(environment, row.pending[i]);
       if (e == NONE) continue;
-      Thread t{pair.atom.pc, I(pair.stack), pair.atom.depth, I(env.export_env(e))};
+      Thread t{pair.pc, I(pair.stack), pair.depth, I(env.export_env(e))};
       if (s.p->specs.empty()) {
         if (s.productive(s.intern({t}))) return true;
       } else if (s.environment_productive(t)) {
@@ -415,7 +397,7 @@ struct DelayedBuilder {
     start(initial);
     // Bulk setup pays only for a substantial live env registry. Small
     // requests stay truly on-demand; no speculative grammar closure is needed.
-    if (horizon >= 16 && env.count >= 1024 && run_bulk(horizon, final)) return true;
+    if (horizon >= 16 && env.size() >= 1024 && run_bulk(horizon, final)) return true;
     for (U src = 0; src < cells.size(); ++src) {
       // The scalar factored walk interns residual programs into the shape.
       // On a branching prefix that shape space itself can grow much faster
@@ -457,51 +439,22 @@ struct DelayedBuilder {
           queue.push_back(edge.target);
         }
     }
-    std::vector<U> offsets{0}, targets;
-    std::vector<I> effects;
-    for (U row = 0; row < rows.size(); ++row) {
-      for (const auto& edge : rows[row].edges) {
-        targets.push_back(edge.target);
-        effects.push_back(edge.effect);
-      }
-      offsets.push_back(targets.size());
-    }
-    auto view = env.programs.view();
-    view.row_offsets = span(offsets);
-    view.transition_targets = span(targets);
-    view.transition_effects = span(effects);
-    view.registry_specs = {env.specs.data(), env.count};
-    view.registry_masks = {env.masks.data(), env.count};
-    view.registry_parents = {env.parents.data(), env.count};
-    view.registry_depths = {env.depths.data(), env.count};
-    require(
-        choice::ValidateRerootableTopology(view) == choice::Status::kOk,
-        "factored default topology validation"
-    );
+    // A failed bulk trial must not consume capacity or publish partial rows.
     choice::FrontierResult storage;
-    size_t capacity = std::min<size_t>(s.cap, std::max<size_t>(64, env.count * 2));
-    for (;;) {
-      auto status =
-          choice::MaterializeFrontier(view, {start_row, start_env, horizon}, capacity, storage);
-      if (status == choice::Status::kWorkspaceLimit) return false;
-      if (status == choice::Status::kOk) break;
-      require(
-          status == choice::Status::kInsufficientOutput, "factored default topology materialization"
-      );
-      if (capacity == s.cap) return false;
-      capacity = std::min<size_t>(s.cap, capacity * 2);
+    Environments saved = env.table;
+    env.memo.entries.resize(1 << 18);
+    bool built = false;
+    try {
+      built = choice::MaterializeFrontier(rows, start_row, start_env, horizon, env, storage);
+    } catch (const EnvLimit&) {
+    }  // The scalar walk might need fewer intermediate frames.
+    if (!built) {
+      env.table = std::move(saved);
+      env.memo.entries.assign(256, {});
+      return false;
     }
-    const size_t closed = storage.registry_count, stride = storage.word_stride,
-                 active = storage.active.size();
-    env.specs.swap(storage.specs);
-    env.masks.swap(storage.masks);
-    env.parents.swap(storage.parents);
-    env.depths.swap(storage.depths);
-    env.count = closed;
-    env.reindex();
-    env.memo = std::move(storage.memo);
+    const size_t closed = env.size(), stride = storage.word_stride, active = storage.active.size();
     std::vector<U> lookup(rows.size(), NONE);
-    auto phase = xgrammar::dlm::ObservationTime();
     // Only the completion witnesses determine which reachable cells can finish.
     std::vector<uint64_t> productive_words(active * stride);
     for (U index = 0; index < active; ++index) {
@@ -539,7 +492,6 @@ struct DelayedBuilder {
         }
       }
     }
-    productivity_ms += ms(phase);
     // Default planner's fused cell layout: offsets/ranks from bitmap words,
     // then only env IDs and terminal flags. No Nx3 int64 coordinate table.
     std::vector<size_t> row_offsets(active + 1);
@@ -576,7 +528,6 @@ struct DelayedBuilder {
     w.terminal.reserve(count);
     std::vector<U> cell_env(count);
     w.ranged = true;
-    w.adjacency_ready = false;
     w.applications = 0;
     const size_t start_at = size_t(lookup[start_row]) * stride + start_env / 64;
     if (productive_words[start_at] & (uint64_t(1) << (start_env % 64))) w.terminal.push_back(0);
@@ -602,7 +553,6 @@ struct DelayedBuilder {
         }
       }
     require(cursor == count, "factored cell count mismatch");
-    phase = xgrammar::dlm::ObservationTime();
     auto emit_piece = [&](U source, U target, U length, U group) {
       require(length <= edge_cap - w.applications, "native compact graph edge cap");
       if (w.ranged) {
@@ -637,40 +587,22 @@ struct DelayedBuilder {
     // rows; each worker owns its speculative tail and memo. Joining rows in
     // source order preserves deterministic application order and multiplicity.
     struct BoundRow {
-      std::vector<FaDecodeApplicationRangeV1> ranges;
+      std::vector<ApplicationRange> ranges;
       U count = 0;
-      uint64_t effects = 0;
     };
     std::vector<BoundRow> bound(active);
-    const auto topology = env.programs.view();
-    const auto registry = env.view();
     auto process = [&](size_t begin, size_t end) {
-      std::vector<U> scratch(4 * 64);
-      std::vector<choice::EffectMemoEntry> local_memo(1 << 15);
+      Environments scratch(env.size() + s.cap, &env.table);
+      EffectMemo local(1 << 15);
       auto resolve = [&](U source, I effect) -> U {
-        const auto key = choice::EffectMemoEntry::Key(effect, source);
-        const auto& warm =
-            env.memo.effects[choice::EffectMemoEntry::Slot(key, env.memo.effects.size())];
-        if (warm.key == key) return warm.valid ? warm.target : NONE;
-        auto& memo = local_memo[choice::EffectMemoEntry::Slot(key, local_memo.size())];
-        if (memo.key == key) return memo.valid ? memo.target : NONE;
-        bool valid = false;
-        U target = NONE;
-        for (;;) {
-          auto status = choice::EvaluateChoiceEffectReadOnlyTrusted(
-              topology, registry, mutable_span(scratch), source, effect, &valid, &target
-          );
-          if (status == choice::Status::kInsufficientOutput) {
-            require(scratch.size() / 4 < s.cap, "range binding scratch cap");
-            scratch.resize(4 * std::min<size_t>(s.cap, scratch.size() / 2));
-            continue;
-          }
-          require(status == choice::Status::kOk, "range choice binding");
-          break;
-        }
-        valid = valid && target < closed;
-        memo = {key, valid ? target : 0, valid};
-        return valid ? target : NONE;
+        const auto key = EffectMemo::key(source, effect);
+        const auto& warm = env.memo.entries[env.memo.slot(key)];
+        if (warm.key == key) return warm.target;
+        return local.get(key, [&] {
+          scratch.reset();
+          U target = env.programs.run(*s.p, scratch, source, effect);
+          return target < closed ? target : NONE;
+        });
       };
       for (size_t index = begin; index < end; ++index) {
         U row = storage.active[index];
@@ -696,7 +628,6 @@ struct DelayedBuilder {
               );
             }
           } else {
-            out.effects += row_offsets[index + 1] - row_offsets[index];
             for (U src = row_offsets[index]; src < row_offsets[index + 1]; ++src) {
               U e = cell_env[src];
               U target_env = resolve(e, edge.effect);
@@ -726,51 +657,41 @@ struct DelayedBuilder {
     require(total <= edge_cap, "native compact graph edge cap");
     // Geometry is already known at the join. Early first-row admission can
     // wrongly reject a later highly compressible suffix.
-    w.ranged = reserve * sizeof(FaDecodeApplicationRangeV1) < total * 8;
+    w.ranged = reserve * sizeof(ApplicationRange) < total * 8;
     if (w.ranged)
       w.ranges.reserve(reserve + 16);
     else
       w.edges.reserve(total);
     for (const auto& row : bound) {
-      env.applications += row.effects;
       for (const auto& r : row.ranges) emit(r.source, r.target, r.count, r.group);
     }
-    edges_ms += ms(phase);
-    bulk_cells = count;
+    // Canonicalize once before publication. All consumers then see immutable
+    // adjacency (including concurrent readers of the same prepared window).
+    if (!w.ranged)
+      std::stable_sort(w.edges.begin(), w.edges.end(), [](const Edge& a, const Edge& b) {
+        return a.src < b.src;
+      });
     return true;
   }
 };
 std::unique_ptr<Window> build_factored(
-    std::shared_ptr<Session> s,
-    std::shared_ptr<Vocabulary> v,
-    U start,
-    U h,
-    bool final,
-    U cells,
-    U edges,
-    bool adaptive = false
+    Session* s, U start, U h, bool final, U cells, U edges, bool adaptive = false
 ) {
   require(
       h > 0 && h <= 1024 && start < s->state_count() && cells > 0 && edges > 0,
       "factored window arguments"
   );
-  require(
-      s->lazy_productivity && s->token_program &&
-          s->token_program->vocab->fingerprint == v->fingerprint,
-      "factored window token authority"
-  );
-  if (s->state_at(start).empty()) return build(s, v, start, h, final, cells, edges, false, true);
-  for (const auto& spec : s->p->specs)
-    if (spec.fields > 30) return build(s, v, start, h, final, cells, edges, false, true);
+  require(s->lazy_productivity && s->token_program, "factored window token authority");
+  if (s->state_at(start).empty()) return build(s, start, h, final, cells, edges, false, true);
   // Small env grammars are cheaper in the existing template/stack builder.
   // Bound that exact trial so a nested combination cannot reintroduce the
   // old exponential case. A cap retry keeps the authoritative prefix intact.
   bool small = true;
   for (const auto& spec : s->p->specs) small &= spec.fields <= 8;
-  if (adaptive && small && s->env_count() < 1024) {
+  if (adaptive && small && s->envs.size() < 1024) {
     const U trial_cells = std::min<U>(cells, 65536), trial_edges = std::min<U>(edges, 262144);
     try {
-      return build(s, v, start, h, final, trial_cells, trial_edges, false, true);
+      return build(s, start, h, final, trial_cells, trial_edges, false, true);
     } catch (const std::runtime_error& error) {
       const std::string message = error.what();
       if (!((trial_cells < cells && message == "native compact graph cell cap") ||
@@ -779,18 +700,13 @@ std::unique_ptr<Window> build_factored(
     }
   }
   {
-    auto w = std::make_unique<Window>();
-    w->session = s;
-    w->token_program = s->token_program;
-    w->vocab = v;
-    w->horizon = h;
-    w->final = final;
-    DelayedBuilder b(*s, *v, *w, cells, edges);
+    auto w = std::make_unique<Window>(*s, h);
+    DelayedBuilder b(*s, *w, cells, edges);
     if (b.run(start, h, final, adaptive)) {
       return w;
     }
   }
   // The immutable prefix, property-order semantics and public caps are shared
   // by both builders. Release the partial symbolic geometry before retrying.
-  return build(s, v, start, h, final, cells, edges, false, true);
+  return build(s, start, h, final, cells, edges, false, true);
 }

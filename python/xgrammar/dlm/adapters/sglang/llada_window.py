@@ -1,6 +1,6 @@
 """Model-specific window operations loaded by an explicitly enabled SGLang DLM engine."""
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import wait
 from contextlib import contextmanager
 
 import torch
@@ -44,9 +44,7 @@ def _prompt_tails(batch, ids, mask_id):
 class _Row:
     def prepare(self, final, budget, pack_cuda):
         self.handle.prepare(self.width, final, budget)
-        self.native_thought = bool(
-            getattr(self.decoder, "in_thought", False) and self.decoder.opened
-        )
+        self.native_thought = bool(self.decoder.in_thought and self.decoder.opened)
         if pack_cuda is not None and not self.native_thought:
             grammar = self.decoder.grammar
             window = self.decoder.prepared
@@ -277,7 +275,7 @@ class LLaDAWindow(CanvasPublication):
         for i, step in sampling.finish():
             span = rows[i].span
             row = rows[i]
-            tape = torch.where(step.accepted_mask, step.tokens, ids[i, span])
+            tape = step.apply_to(ids[i, span])
             if step.selected_delete:
                 model, frozen = row.fallback_inputs
                 compacted = algorithm._certify_edit(
@@ -297,7 +295,7 @@ class LLaDAWindow(CanvasPublication):
                     except NoAcceptingPathError as error:
                         reject(i, error)
                         continue
-                    tape = torch.where(retry.accepted_mask, retry.tokens, ids[i, span])
+                    tape = retry.apply_to(ids[i, span])
                 else:
                     tape = compacted
             wire[i, :h][span].copy_(tape)
@@ -321,44 +319,14 @@ class LLaDAWindow(CanvasPublication):
                 continue
             if row.decoder is not None and row.width:
                 try:
-                    if getattr(row.decoder, "in_thought", False):
-                        resolved, tape, commit = row.decoder.seal(
-                            logits[i, row.span], tokens, algorithm._reserved
-                        )
+                    resolved, tape, commit = row.decoder.seal(
+                        logits[i, row.span],
+                        tokens,
+                        algorithm._reserved,
+                        mask_token_id=algorithm.mask_id,
+                    )
+                    if resolved is not tokens:
                         tokens.copy_(resolved)
-                    else:
-                        physical = row.decoder.grammar
-                        if (
-                            row.decoder.final
-                            and physical.output_format == "kimi_tool_call"
-                            and not getattr(row.decoder, "in_thought", False)
-                            and not (tokens == physical.stop_token_ids[0]).any()
-                        ):
-                            # The prefix is committed. This last canvas is still mutable.
-                            # Choose a complete path with a real, in-budget stop.
-                            pinned = tokens.clone()
-                            pinned[-1] = physical.stop_token_ids[0]
-                            fixed = torch.zeros_like(tokens, dtype=torch.bool)
-                            fixed[-1] = True
-                            tokens.copy_(
-                                row.decoder.maximize(
-                                    logits[i, row.span],
-                                    algorithm._reserved,
-                                    fixed_tokens=pinned,
-                                    fixed_mask=fixed,
-                                )
-                            )
-                        elif (tokens == algorithm.mask_id).any():
-                            tokens.copy_(
-                                row.decoder.maximize(
-                                    logits[i, row.span],
-                                    algorithm._reserved,
-                                    fixed_tokens=tokens,
-                                    fixed_mask=tokens != algorithm.mask_id,
-                                )
-                            )
-                        tape = tokens.tolist()
-                        commit = row.decoder.preview_commit(tape)
                 except NoAcceptingPathError:
                     if not requests:
                         raise
@@ -376,9 +344,8 @@ class LLaDAWindow(CanvasPublication):
             start = row.tail if failed[i] else row.tail + row.width
             if row.handle is not None and start < h:
                 padding = wire[i, start:h]
-                padding.masked_fill_(
-                    padding == algorithm.mask_id, row.decoder.grammar.stop_token_ids[0]
-                )
+                # A failed asynchronous compile has no decoder to ask for EOS.
+                padding.masked_fill_(padding == algorithm.mask_id, row.handle.stop_token_id)
         wire[:, -1].copy_((wire[:, :h] != ids).any(dim=1))
 
 
@@ -409,14 +376,9 @@ def build_llada_algorithm(base, sample_logits=None, *, sampler="fast_map"):
             )
             if self.structural and self.constraint_sampler != "fast_map":
                 raise ValueError("certified structural edits require the fast_map policy")
-            self._workers = None
             self._logit_buffers = None
 
         def close(self):
-            """Release this scheduler's structured-window worker pool."""
-            if self._workers is not None:
-                self._workers.shutdown(wait=True)
-                self._workers = None
             self._logit_buffers = None
 
         def _window_proposal(self, i, logits, window):
@@ -496,7 +458,7 @@ def build_llada_algorithm(base, sample_logits=None, *, sampler="fast_map"):
             if leader and ids.is_cuda:
                 from ..._cuda import _extensions, pack_canvas
 
-                _extensions()  # Initialize the shared bridge before dispatching to worker threads.
+                _extensions()  # Load the sampler before dispatching to worker threads.
                 pack_cuda = pack_canvas
             before = ids.clone()
             old_steps = list(batch.dllm_steps) if batch.return_step_maps else None
@@ -542,11 +504,7 @@ def build_llada_algorithm(base, sample_logits=None, *, sampler="fast_map"):
                             if getattr(grammar, "needs_thinking_prompt", False):
                                 grammar.prompt = requests[i].origin_input_ids
                         # Send job failures through the first round's leader receipt.
-                        if self._workers is None:
-                            self._workers = ThreadPoolExecutor(
-                                max_workers=32, thread_name_prefix="xgr-window"
-                            )
-                        row.future = self._workers.submit(row.prepare, final, budget, pack_cuda)
+                        row.future = grammar.executor.submit(row.prepare, final, budget, pack_cuda)
                 if self._logit_buffers is None:
                     self._logit_buffers = {}
                 active = ActiveRows.for_graph(

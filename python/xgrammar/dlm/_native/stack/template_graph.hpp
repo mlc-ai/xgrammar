@@ -35,7 +35,6 @@ struct TemplateGraph {
   uint64_t jobs = 0, parts = 0, holes = 0, max_local_push = 0, stored_symbols = 0;
   uint64_t return_variants = 0, caller_visits = 0;
   uint64_t skipped_unaligned_seeds = 0;
-  double cold_ms = 0;
   explicit TemplateGraph(std::shared_ptr<const TokenProgram> t, U cap)
       : tokens(std::move(t)), node_cap(cap) {}
   TemplateLink intern(Symbols shape) {
@@ -240,7 +239,6 @@ std::shared_ptr<const TemplateGraph> compile_templates(
     std::shared_ptr<const TokenProgram> tokens, U cap
 ) {
   require(cap >= 1 && cap <= 100000, "template node cap range");
-  auto begin = xgrammar::dlm::ObservationTime();
   auto graph = std::make_shared<TemplateGraph>(tokens, cap);
   require(tokens->caller_scopes.complete(), "template budget: caller-scope cap");
   graph->caller_visits = tokens->caller_scopes.visits;
@@ -256,9 +254,7 @@ std::shared_ptr<const TemplateGraph> compile_templates(
     }
     graph->intern({Symbol{I(pc), 0, 0, {}, {}}});
   }
-  uint64_t work = 0;
-  auto initial =
-      symbol_close(*tokens->program, {Symbol{I(tokens->program->root), 0, 0, {}, {}}}, work);
+  auto initial = symbol_close(*tokens->program, {Symbol{I(tokens->program->root), 0, 0, {}, {}}});
   for (auto& symbol : initial) symbol.ops.clear();
   if (!initial.empty() &&
       std::all_of(initial.begin(), initial.end(), [](const auto& s) { return s.pc >= 0; }))
@@ -270,7 +266,6 @@ std::shared_ptr<const TemplateGraph> compile_templates(
     auto found = graph->ids.find(Symbols{Symbol{I(pc), 0, 0, {}, {}}});
     if (found != graph->ids.end()) graph->singleton_nodes[pc] = found->second;
   }
-  graph->cold_ms = ms(begin);
   return graph;
 }
 struct TemplateBinding {

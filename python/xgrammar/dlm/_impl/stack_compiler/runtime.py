@@ -1,43 +1,168 @@
-"""Private request cursor over mutable sessions or immutable schema rows."""
+"""Bind one immutable native schema, one private cursor per request, and owned column views."""
+
+import ctypes as C
+import os
+import struct
+from types import MappingProxyType
+from weakref import finalize
+
+import numpy as np
+
+from .assets import PreparedCanvas, SchemaCpuAssets
+
+
+class NativeError(RuntimeError):
+    pass
+
+
+class _LazyLibrary:
+    def __getattr__(self, name):
+        # Python's module import lock serializes CDLL loading and signature setup.
+        global LIB
+        from .native_v3._bindings import library
+
+        LIB = library
+        return getattr(library, name)
+
+
+LIB = _LazyLibrary()
+P, U = C.c_void_p, C.c_uint32
+
+
+def check(value):
+    if not value:
+        raise NativeError(LIB.ns_error().decode())
+    return value
+
+
+def _columns(fn, dtype, release, *args):
+    """The NumPy base owns the native array independently of the cursor."""
+    count = C.c_size_t()
+    ptr = check(fn(*args, C.byref(count)))
+    try:
+        storage = (dtype * count.value).from_address(ptr)
+        finalize(storage, release, ptr).atexit = False
+    except BaseException:
+        release(ptr)
+        raise
+    return np.frombuffer(memoryview(storage).toreadonly(), dtype=dtype)
+
+
+class Vocabulary:
+    def __init__(self, pieces):
+        ordered = sorted(pieces)
+        if not ordered or any(type(t) is not int or t < 0 for t in ordered):
+            raise ValueError("model token IDs must be distinct nonnegative integers")
+        self.model_ids = np.asarray(ordered, dtype=np.int64)
+        self.model_ids.flags.writeable = False
+        self.local_ids = MappingProxyType({t: i for i, t in enumerate(ordered)})
+        data = bytearray(b"NSVOC001" + struct.pack("<I", len(ordered)))
+        for token in ordered:
+            piece = pieces[token]
+            data.extend(struct.pack("<i", -1 if piece is None else len(piece)))
+            if piece is not None:
+                data.extend(piece)
+        self.handle = check(LIB.ns_vocab(bytes(data), len(data)))
+        finalize(self, LIB.ns_vocab_delete, self.handle)
+
+
+class Window:
+    def __init__(self, handle):
+        self.handle = check(handle)
+        finalize(self, LIB.ns_window_delete, handle)
+
+    def graph(self, preferred):
+        ids, n = (None, 0) if preferred is None else (preferred.ctypes.data, len(preferred))
+        return _columns(LIB.ns_graph_columns, U, LIB.ns_graph_delete, self.handle, ids, n)
+
+    def members(self, groups, tokens):
+        return _columns(
+            LIB.ns_member_columns,
+            C.c_int64,
+            LIB.ns_members_delete,
+            self.handle,
+            groups.ctypes.data,
+            len(groups),
+            tokens.ctypes.data,
+            len(tokens),
+        )
+
+    def admits_proposal(self, token_ids, reserved):
+        tape = (U * len(token_ids))(*token_ids)
+        exclude = (U * len(reserved))(*reserved)
+        result = LIB.ns_window_admits_proposal(self.handle, tape, len(tape), exclude, len(exclude))
+        if result < 0:
+            raise NativeError(LIB.ns_error().decode())
+        return bool(result)
+
+
+class StackSchema:
+    def __init__(self, raw, vocabulary, profile, horizon):
+        self.vocabulary = vocabulary
+        self.any_order = profile.property_order == "any"
+        self.horizon = horizon
+        first = P()
+        self.handle = check(
+            LIB.ns_compile_stack(
+                raw, len(raw), vocabulary.handle, horizon, self.any_order, C.byref(first)
+            )
+        )
+        finalize(self, LIB.ns_schema_delete, self.handle)
+        self.cpu_assets = SchemaCpuAssets(vocabulary.model_ids)
+        self.cached_head = Window(first.value) if first.value else None
+        self.published = None
+        if self.cached_head is not None:
+            self.cached_head_graph, self.cached_head_members = self.cpu_assets.prepare(
+                self.cached_head
+            )
+            if self.cached_head_members.nbytes > self.cpu_assets.byte_limit:
+                self.published = self.cached_head_graph.group_ids, self.cached_head_members
 
 
 class StackRequest:
     def __init__(self, schema):
         self.schema = schema
-        self.session = schema.new_session()
-        self.state = self.session.start
-        self.local_ids = schema.mapping.local_ids
+        self.local_ids = schema.vocabulary.local_ids
+        start = U()
+        self.handle = check(LIB.ns_request(schema.handle, C.byref(start)))
+        self._release = finalize(self, LIB.ns_session_delete, self.handle)
+        self.start = self.state = start.value
         self.revision = 0
-        self.closed = False
 
     def _check(self):
-        if self.closed:
+        if not self._release.alive:
             raise RuntimeError("stack request is closed")
 
-    def preview(self, token_ids):
-        """Replay from this revision without publishing the stack state."""
+    def productive(self, state):
         self._check()
-        state = self.state
-        for token in token_ids:
-            if type(token) is not int or token not in self.local_ids:
-                raise ValueError("unknown token in authoritative replay")
-            local = self.local_ids[token]
-            state = self.session.token_target(self.schema.vocabulary, state, local)
-            if not state:
-                raise ValueError("token sequence rejected by native stack replay")
-        return state
+        result = LIB.ns_state_productive(self.handle, state)
+        if result < 0:
+            raise NativeError(LIB.ns_error().decode())
+        return bool(result)
+
+    def replay(self, state, tokens):
+        self._check()
+        tape = (U * len(tokens))(*tokens)
+        target = LIB.ns_replay(self.handle, state, tape, len(tape))
+        if target == 0xFFFFFFFF:
+            raise NativeError(LIB.ns_error().decode())
+        return target
+
+    def preview(self, token_ids):
+        """Read the whole tape under one GIL release without advancing the cursor."""
+        try:
+            local = [self.local_ids[t] for t in token_ids]
+        except KeyError as exc:
+            raise ValueError("unknown token in authoritative replay") from exc
+        target = self.replay(self.state, local)
+        if not target:
+            raise ValueError("token sequence rejected by native stack replay")
+        return target
 
     def advance(self, token_ids):
-        """Validate the complete commit before changing authoritative state."""
-        tokens = tuple(token_ids)
-        state = self.preview(tokens)
-        if tokens:
-            self.state = state
+        if token_ids:
+            self.state = self.preview(token_ids)
             self.revision += 1
-
-    def window(self, horizon, *, final=True):
-        self._check_window(horizon, final)
-        return self._window(horizon, final)
 
     def _check_window(self, horizon, final):
         self._check()
@@ -46,75 +171,36 @@ class StackRequest:
         if type(final) is not bool:
             raise TypeError("final must be bool")
 
-    def _window(self, horizon, final):
-        if self.schema.lazy_windows:
-            import os
-
-            mode = os.environ.get("STACK_FACTORED_ENV_ROWS")
-            if mode == "1" or (mode is None and self.schema.profile.property_order == "any"):
-                return self.session.adaptive_window(
-                    self.schema.vocabulary, horizon, start=self.state, final=final
-                )
-            return self.session.lazy_window(
-                self.schema.vocabulary, horizon, start=self.state, final=final
-            )
-        if not final:
-            from .native_v3.native_api import LIB, Window, check
-
-            p = check(
-                LIB.ns_exact_partial_window(
-                    self.session.handle,
-                    self.schema.vocabulary.handle,
-                    self.state,
-                    horizon,
-                    100_000,
-                    5_000_000,
-                )
-            )
-            return Window(p, self.schema.vocabulary.count)
-        return self.session.window(self.schema.vocabulary, horizon, start=self.state, final=final)
-
     def prepare_cpu(self, horizon, *, final=True, future=None):
-        from .assets import PreparedCanvas
-
         self._check_window(horizon, final)
-        head = self.schema.cached_head
+        s = self.schema
         if (
-            future is None
-            and head is not None
-            and self.session.cached_head_owner is head
-            and self.state == head.start
-            and horizon == head.horizon
-            and final == head.final
+            s.cached_head is not None
+            and self.state == self.start
+            and horizon == s.horizon
+            and not final
+            and future is None
         ):
             return PreparedCanvas(
-                self,
-                self.revision,
-                head.window,
-                self.schema.cached_head_graph,
-                self.schema.cached_head_members,
+                self, self.revision, s.cached_head, s.cached_head_graph, s.cached_head_members
             )
-        window = (
-            self.session.budget_window(self.schema.vocabulary, horizon, self.state, future)
-            if future is not None and (future <= horizon or self.schema.lazy_windows)
-            else self._window(horizon, final)
+        mode = os.environ.get("STACK_FACTORED_ENV_ROWS")
+        adaptive = mode == "1" or (mode is None and s.any_order)
+        window = Window(
+            LIB.ns_prepare_window(
+                self.handle,
+                s.handle,
+                self.state,
+                horizon,
+                final,
+                -1 if future is None else future,
+                adaptive,
+            )
         )
-        assets = self.schema.cpu_assets
-        published = None
-        if head is not None and self.schema.cached_head_members.nbytes > assets.byte_limit:
-            published = self.schema.cached_head_graph.group_ids, self.schema.cached_head_members
-        graph, memberships = assets.prepare(window, published=published)
-        return PreparedCanvas(self, self.revision, window, graph, memberships)
+        graph, members = s.cpu_assets.prepare(window, published=s.published)
+        return PreparedCanvas(self, self.revision, window, graph, members)
 
     def close(self):
-        self.closed = True
+        self._release()
         self.revision += 1
-        self.session = None
         self.state = None
-
-    def __enter__(self):
-        self._check()
-        return self
-
-    def __exit__(self, *exc):
-        self.close()

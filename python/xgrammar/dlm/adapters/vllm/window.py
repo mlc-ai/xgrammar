@@ -1,12 +1,12 @@
 """vLLM window grammar provider for the standard DiffusionGemma sampler."""
 
-import json
 from functools import lru_cache, wraps
 
 from .backend import DiffusionGemmaWindowBackend
 from .requests import (
     REQUEST_KEY,
     adapt_json_sampling_params,
+    request_options,
     require_retention_tool,
     thinking_enabled,
     thinking_header,
@@ -64,11 +64,7 @@ def bind_request_processor(processor):
         request = process(request_id, prompt, params, *args, **kwargs)
         if max_legal:
             try:
-                options = extra[REQUEST_KEY]
-                if isinstance(options, str):
-                    options = json.loads(options)
-                if not isinstance(options, dict):
-                    raise ValueError("Expected an object for xgrammar_dlm options")
+                options = request_options(extra[REQUEST_KEY])
                 tokenizer = processor.get_tokenizer()
                 thinking = thinking_enabled(
                     request.prompt_token_ids or (),
