@@ -652,6 +652,37 @@ def test_stop_token_as_grammar_terminal():
         assert probe.is_completed()
 
 
+@pytest.mark.parametrize("enable_dynamic_compilation", [False, True])
+@pytest.mark.parametrize(
+    "regex,prefix", [(".+", ""), (r"[^\n]{8,}", "Hi"), (r"[\s\S]{10,200}", "Hi"), ("<[^>]+>", "<a")]
+)
+def test_stop_token_text_does_not_match_character_class(
+    regex: str, prefix: str, enable_dynamic_compilation: bool
+):
+    # The text of the stop token is not output, so it cannot supply the missing characters.
+    tokenizer_info = xgr.TokenizerInfo(
+        ["<|im_end|>", "Hi", "<a", "bcdefghijk>"], stop_token_ids=[0]
+    )
+    compiler = xgr.GrammarCompiler(
+        tokenizer_info, enable_dynamic_compilation=enable_dynamic_compilation
+    )
+    matcher = xgr.GrammarMatcher(compiler.compile_regex(regex))
+    bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+    assert matcher.accept_string(prefix)
+    assert not matcher.is_completed()
+    matcher.fill_next_token_bitmask(bitmask)
+    assert 0 in _get_masked_tokens_from_bitmask(bitmask, tokenizer_info.vocab_size)
+    assert not matcher.accept_token(0)
+
+    # Once the output itself matches, the stop token is allowed.
+    assert matcher.accept_token(3)
+    assert matcher.is_completed()
+    matcher.fill_next_token_bitmask(bitmask)
+    assert 0 not in _get_masked_tokens_from_bitmask(bitmask, tokenizer_info.vocab_size)
+    assert matcher.accept_token(0)
+    assert matcher.is_terminated()
+
+
 @pytest.mark.parametrize(
     "grammar,without_stop",
     [('root ::= "ok" Token(1)', True), ('root ::= "ok" (Token(1) "tail" | "STOP")', False)],

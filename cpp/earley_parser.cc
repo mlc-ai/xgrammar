@@ -349,6 +349,9 @@ void EarleyParser::Scan(const ParserState& state, const uint8_t ch) {
   if (state.rule_id == -1) {
     const auto& cur_rule = grammar_->GetGrammarExpr(state.sequence_id);
     const auto& element_expr = grammar_->GetGrammarExpr(cur_rule[state.element_id]);
+    if (scan_literal_bytes_only_ && element_expr.type != GrammarExprType::kByteString) {
+      return;
+    }
     // The element is a rule reference, we do not need to scan it.
     switch (element_expr.type) {
       case (GrammarExprType::kByteString): {
@@ -1153,6 +1156,9 @@ void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
   const auto& current_fsm = grammar_->per_rule_fsms[state.rule_id].value();
   for (const auto& edge : current_fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {
     if ((!edge.IsCharRange()) || ch < edge.min || ch > edge.max) {
+      continue;
+    }
+    if (scan_literal_bytes_only_ && edge.min != edge.max) {
       continue;
     }
     auto new_state = state;
