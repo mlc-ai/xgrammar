@@ -1,0 +1,384 @@
+#include <set>
+// Copyright (c) 2026 by Contributors
+#include <array>
+#include <queue>
+
+#include "parameter_grammar.h"
+#include "support/encoding.h"
+#include "xgrammar/exception.h"
+
+namespace xgrammar::dlm {
+int32_t Parameters::Mark(GrammarBuilder& builder, SymbolKind kind, int32_t operand, int32_t field) {
+  int32_t index = symbols.size();
+  symbols.push_back({kind, operand, field});
+  return builder.AddTokenSet({index});
+}
+
+namespace {
+// Gemma's physical quote is a token outside UTF-8. Inside it, raw bytes
+// represent the content of a JSON string, including literal backslashes.
+FSMWithStartEnd ToGemmaString(const FSMWithStartEnd& json) {
+  const auto& fsm = json.GetFsm();
+  auto step = [&](int state, uint8_t byte) {
+    if (state >= 0) {
+      for (auto e : fsm.GetEdges(state)) {
+        if (e.min <= byte && byte <= e.max) return int(e.target);
+      }
+    }
+    return -1;
+  };
+  std::array<std::string, 245> encodings;
+  for (int b = 0; b < int(encodings.size()); ++b) {
+    if (b < 32 || b == '"' || b == '\\') {
+      // picojson may escape '/', but physical input always has a literal slash.
+      static constexpr char digits[] = "0123456789abcdef";
+      switch (b) {
+        case 8:
+          encodings[b] = "\\b";
+          break;
+        case 9:
+          encodings[b] = "\\t";
+          break;
+        case 10:
+          encodings[b] = "\\n";
+          break;
+        case 12:
+          encodings[b] = "\\f";
+          break;
+        case 13:
+          encodings[b] = "\\r";
+          break;
+        case '"':
+          encodings[b] = "\\\"";
+          break;
+        case '\\':
+          encodings[b] = "\\\\";
+          break;
+        default:
+          encodings[b] = std::string("\\u00") + digits[b >> 4] + digits[b & 15];
+      }
+    } else {
+      encodings[b] = std::string(1, static_cast<char>(b));
+    }
+  }
+  FSM out(2);
+  std::vector<int> mapped(fsm.NumStates(), -1);
+  std::queue<int> work;
+  auto intern = [&](int s) {
+    if (mapped[s] < 0) {
+      mapped[s] = out.AddState();
+      work.push(s);
+    }
+    return mapped[s];
+  };
+  const auto first = step(json.GetStart(), '"');
+  if (first >= 0) out.AddEdge(0, intern(first), 0xf7, 0xf7);
+  const auto& ends = json.GetEnds();
+  while (!work.empty()) {
+    const int s = work.front();
+    work.pop();
+    int last = -1, start = 0;
+    for (int b = 0; b <= int(encodings.size()); ++b) {
+      int dest = -1;
+      if (b < int(encodings.size())) {
+        dest = s;
+        for (uint8_t c : encodings[b]) dest = step(dest, c);
+      }
+      if (dest != last) {
+        if (last >= 0) out.AddEdge(mapped[s], intern(last), start, b - 1);
+        last = dest;
+        start = b;
+      }
+    }
+    int close = step(s, '"');
+    if (std::find(ends.begin(), ends.end(), close) != ends.end()) {
+      out.AddEdge(mapped[s], 1, 0xf7, 0xf7);
+    }
+  }
+  return FSMWithStartEnd(std::move(out), 0, {1});
+}
+// The stock additional-key trie excludes literal spellings. Strict any-order
+// must also keep escaped spellings of a declared key out of wildcard members.
+FSMWithStartEnd KeySpellings(const std::vector<std::string>& names) {
+  FSM fsm(2);
+  auto word = [&](int from, const std::string& text, int to, bool hex = false) {
+    for (size_t i = 0; i < text.size(); ++i) {
+      auto byte = static_cast<uint8_t>(text[i]);
+      int next = i + 1 == text.size() ? to : fsm.AddState();
+      fsm.AddEdge(from, next, byte, byte);
+      if (hex && byte >= 'a' && byte <= 'f') fsm.AddEdge(from, next, byte - 32, byte - 32);
+      from = next;
+    }
+  };
+  for (const auto& key : names) {
+    int state = fsm.AddState();
+    word(0, "\"", state);
+    for (size_t pos = 0; pos < key.size();) {
+      auto [cp, length] = ParseNextUTF8(key.c_str() + pos);
+      if (cp < 0 || length <= 0) throw XGrammarError("Invalid UTF-8 in property name");
+      int next = fsm.AddState();
+      auto raw = key.substr(pos, length);
+      if (cp >= 32 && cp != '"' && cp != '\\') word(state, raw, next);
+      std::string escaped = picojson::value(raw).serialize();
+      word(state, escaped.substr(1, escaped.size() - 2), next);
+      if (cp == '/') word(state, "\\/", next);
+      char unicode[16];
+      if (cp <= 0xffff)
+        std::snprintf(unicode, sizeof(unicode), "\\u%04x", unsigned(cp));
+      else {
+        unsigned value = cp - 0x10000;
+        std::snprintf(
+            unicode,
+            sizeof(unicode),
+            "\\u%04x\\u%04x",
+            0xd800 + (value >> 10),
+            0xdc00 + (value & 1023)
+        );
+      }
+      word(state, unicode, next, true);
+      state = next;
+      pos += length;
+    }
+    word(state, "\"", 1);
+  }
+  return FSMWithStartEnd(std::move(fsm), 0, {1});
+}
+}  // namespace
+
+FSMWithStartEnd RegularValue(Grammar grammar, bool physical) {
+  auto optimized = GrammarOptimizer::Apply(GrammarNormalizer::Apply(grammar));
+  // Context hints generated by XGrammar apply at the caller, outside this lexical rule.
+  for (int i = 0; i < optimized->NumRules(); ++i) optimized->GetRule(i).lookahead_assertion_id = -1;
+  auto value = GrammarFSMBuilder::FromRegularGrammar(optimized).Unwrap().MinimizeDFA().Unwrap();
+  return physical ? ToGemmaString(value) : value;
+}
+
+int32_t Parameters::CommonValue(const std::string& type, bool physical) {
+  auto [slot, added] = common.try_emplace({type, physical}, values.size());
+  if (added) {
+    auto build = [](const std::string& t, bool wire) {
+      return RegularValue(Grammar::FromJSONSchema("{\"type\":\"" + t + "\"}"), wire);
+    };
+    if (type == "string" && physical) {
+      static const auto value = build("string", true);
+      values.push_back(value);
+    } else if (type == "string") {
+      static const auto value = build("string", false);
+      values.push_back(value);
+    } else if (type == "integer") {
+      static const auto value = build("integer", false);
+      values.push_back(value);
+    } else {
+      static const auto value = build("number", false);
+      values.push_back(value);
+    }
+  }
+  return slot->second;
+}
+
+ParameterGrammar::ParameterGrammar(
+    Parameters& ports,
+    RefResolver resolve,
+    bool any_order,
+    bool gemma,
+    bool whitespace,
+    int32_t max_fields,
+    int32_t argument_count
+)
+    : JSONSchemaConverter(
+          std::nullopt,
+          std::make_pair(",", ":"),
+          whitespace,
+          std::nullopt,
+          std::move(resolve),
+          any_order
+      ),
+      ports_(ports),
+      gemma_(gemma),
+      max_fields_(max_fields),
+      argument_count_(argument_count) {}
+
+Grammar ParameterGrammar::Build(const SchemaSpecPtr& spec) {
+  auto grammar = Convert(spec);
+  const auto root = grammar->GetRootRuleId();
+  // Derive every physical string from its original upstream byte grammar before
+  // installing any physical terminals. Property-name rules can share string rules.
+  std::vector<std::pair<int32_t, int32_t>> replacements;
+  std::map<int32_t, FSMWithStartEnd> other_keys;
+  for (auto [rule, exclude] : strings_) {
+    replacements.emplace_back(rule, ports_.values.size());
+    auto value = RegularValue(builder_.Get(rule), false);
+    if (exclude >= 0) {
+      auto it = other_keys.find(exclude);
+      if (it == other_keys.end())
+        it = other_keys.emplace(exclude, KeySpellings(names_.at(exclude)).Not().Unwrap()).first;
+      value = FSMWithStartEnd::Intersect(value, it->second).Unwrap().MinimizeDFA().Unwrap();
+    }
+    ports_.values.push_back(gemma_ ? ToGemmaString(value) : value);
+  }
+  for (auto [rule, index] : replacements) {
+    builder_.UpdateRuleBody(rule, ports_.Mark(builder_, SymbolKind::Value, index));
+  }
+  BindBasicValues(builder_, ports_, gemma_);
+  return builder_.Get(root);
+}
+
+void ParameterGrammar::BindBasicValues(
+    GrammarBuilder& builder, Parameters& ports, bool physical_string
+) {
+  for (const auto& [name, type] :
+       {std::make_pair(kBasicString, "string"), {kBasicInteger, "integer"}, {kBasicNumber, "number"}
+       }) {
+    const int32_t id = builder.GetRuleId(name);
+    if (id >= 0) {
+      const int32_t value = ports.CommonValue(type, physical_string && name == kBasicString);
+      builder.UpdateRuleBody(id, ports.Mark(builder, SymbolKind::Value, value));
+    }
+  }
+}
+
+int32_t ParameterGrammar::GenerateObject(
+    const ObjectSpec& object, const std::string& name, bool braces
+) {
+  const int32_t outer = active_object_;
+  active_object_ = -1;
+  if (any_order_ && !object.required.empty() && object.properties.empty())
+    throw XGrammarError("any-order required fields must be declared in properties");
+  if (any_order_ && !object.properties.empty()) {
+    int32_t n = object.properties.size();
+    if (n > max_fields_) throw XGrammarError("DLM object exceeds max_any_order_properties");
+    std::vector<int32_t> required;
+    for (int i = 0; i < n; ++i) {
+      if (object.required.count(object.properties[i].name)) required.push_back(i);
+    }
+    if (required.size() != object.required.size())
+      throw XGrammarError("any-order required fields must be declared in properties");
+    active_object_ = ports_.required.size();
+    ports_.required.emplace_back(n, std::move(required));
+    for (const auto& p : object.properties) names_[active_object_].push_back(p.name);
+    if (braces && !object.allow_additional_properties && !object.allow_unevaluated_properties &&
+        !object.property_names && object.pattern_properties.empty() && object.min_properties == 0 &&
+        object.max_properties == -1) {
+      auto result = ClosedObject(object, name, active_object_);
+      active_object_ = outer;
+      return result;
+    }
+  }
+  auto body = JSONSchemaConverter::GenerateObject(object, name, braces);
+  if (active_object_ >= 0) {
+    body = Sequence(
+        {ports_.Mark(builder_, SymbolKind::Push, active_object_),
+         body,
+         ports_.Mark(builder_, SymbolKind::Close, active_object_)}
+    );
+  }
+  active_object_ = outer;
+  return body;
+}
+
+// Guard the comma before committing another member. All branches share one
+// continuation and the upstream key, colon, whitespace and value rules.
+int32_t ParameterGrammar::ClosedObject(
+    const ObjectSpec& obj, const std::string& name, int32_t spec
+) {
+  int32_t ws = any_whitespace_ ? WhitespaceExpression() : Empty();
+  auto after = builder_.AddEmptyRuleWithHint(name + "_after_member");
+  auto close = Sequence({ports_.Mark(builder_, SymbolKind::Close, spec), ByteString("}")});
+  std::vector<int32_t> first{close}, next{close};
+  for (size_t i = 0; i < obj.properties.size(); ++i) {
+    const auto& p = obj.properties[i];
+    auto hint = name + "_field_" + std::to_string(i);
+    auto value = CreateRule(p.schema, hint);
+    auto member = RuleRef(builder_.AddRuleWithHint(
+        hint, JSONSchemaConverter::FormatProperty(p.name, value, name, i, p.schema)
+    ));
+    first.push_back(
+        Sequence({ports_.Mark(builder_, SymbolKind::First, spec, i), member, RuleRef(after)})
+    );
+    next.push_back(Sequence(
+        {ports_.Mark(builder_, SymbolKind::Next, spec, i),
+         ByteString(","),
+         ws,
+         member,
+         RuleRef(after)}
+    ));
+  }
+  builder_.UpdateRuleBody(after, Sequence({ws, Choice(next)}));
+  return Sequence(
+      {ByteString("{"), ports_.Mark(builder_, SymbolKind::Push, spec), ws, Choice(first)}
+  );
+}
+
+int32_t ParameterGrammar::FormatProperty(
+    const std::string& key,
+    int32_t value,
+    const std::string& name,
+    int64_t index,
+    const SchemaSpecPtr& schema
+) {
+  auto member = JSONSchemaConverter::FormatProperty(key, value, name, index, schema);
+  if (active_object_ < 0) return member;
+  return Sequence(
+      {Choice(
+           {ports_.Mark(builder_, SymbolKind::First, active_object_, index),
+            ports_.Mark(builder_, SymbolKind::Next, active_object_, index)}
+       ),
+       member}
+  );
+}
+
+int32_t ParameterGrammar::Wire(const std::string& kind, const std::string& literal) {
+  int32_t index = ports_.wires.size();
+  ports_.wires.emplace_back(kind, literal);
+  return ports_.Mark(builder_, SymbolKind::Wire, index);
+}
+
+int32_t ParameterGrammar::StringPort(int32_t expression, int32_t exclude) {
+  auto rule = builder_.AddRuleWithHint("dlm_wire_string", expression);
+  strings_.emplace_back(rule, exclude);
+  return RuleRef(rule);
+}
+
+int32_t ParameterGrammar::FormatPropertyKey(const std::string& key, const SchemaSpecPtr& schema) {
+  return gemma_ ? Wire("property_name", picojson::value(key).serialize())
+                : JSONSchemaConverter::FormatPropertyKey(key, schema);
+}
+int32_t ParameterGrammar::FormatOtherProperty(
+    int32_t key,
+    int32_t value,
+    const std::string& name,
+    const std::string& suffix,
+    const SchemaSpecPtr& schema
+) {
+  return JSONSchemaConverter::FormatOtherProperty(
+      (gemma_ || active_object_ >= 0) ? StringPort(key, active_object_) : key,
+      value,
+      name,
+      suffix,
+      schema
+  );
+}
+int32_t ParameterGrammar::GenerateString(const StringSpec& spec, const std::string& name) {
+  auto expression = JSONSchemaConverter::GenerateString(spec, name);
+  return gemma_ ? StringPort(expression) : expression;
+}
+int32_t ParameterGrammar::GenerateConst(const ConstSpec& spec, const std::string& name) {
+  return gemma_ ? Wire("literal", spec.json_value) : JSONSchemaConverter::GenerateConst(spec, name);
+}
+int32_t ParameterGrammar::GenerateEnum(const EnumSpec& spec, const std::string& name) {
+  if (!gemma_) return JSONSchemaConverter::GenerateEnum(spec, name);
+  std::vector<int32_t> alternatives;
+  for (auto& value : spec.json_values) alternatives.push_back(Wire("literal", value));
+  return Choice(alternatives);
+}
+
+int32_t ParameterGrammar::GenerateRef(const RefSpec& spec, const std::string& name) {
+  constexpr std::string_view prefix = "urn:dlm:tool-parameter:";
+  if (argument_count_ && spec.uri.compare(0, prefix.size(), prefix) == 0) {
+    int32_t id = std::stoi(spec.uri.substr(prefix.size()));
+    if (id < 0 || id >= argument_count_) throw XGrammarError("Invalid argument port");
+    return ports_.Mark(builder_, SymbolKind::DocumentRef, id);
+  }
+  return JSONSchemaConverter::GenerateRef(spec, name);
+}
+}  // namespace xgrammar::dlm

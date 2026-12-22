@@ -69,6 +69,9 @@ build.verbose = true
 # CMake configuration
 cmake.version = "CMakeLists.txt"
 cmake.args = []
+# Reset the option even when a wheel build reuses a previous CMake cache.
+# An explicit -Ccmake.define.XGRAMMAR_BUILD_DLM takes precedence.
+cmake.define.XGRAMMAR_BUILD_DLM = { env = "XGRAMMAR_BUILD_DLM", default = "OFF" }
 # Use Release for wheels: debug info would multiply the binary size by >10x, and no error
 # reporting path needs it. Error messages carry file:line via __FILE__/__LINE__ macros,
 # which are preserved in any build type.
@@ -81,41 +84,37 @@ logging.level = "INFO"
 wheel.packages = ["python/xgrammar"]
 wheel.install-dir = "xgrammar"
 
-# Source distribution configuration
-sdist.include = [
-  # Build files
-  "/CMakeLists.txt",
-  "/pyproject.toml",
-  "/cmake/**/*",
-  "/cpp/**/CMakeLists.txt",
-
-  # Source code
-  "/cpp/**/*.cc",
-  "/cpp/**/*.cpp",
-  "/cpp/**/*.h",
-  "/include/**/*",
-  "/python/xgrammar/**/*.py",
-  "/python/xgrammar/_version.py",
-  "/python/xgrammar/py.typed",
-
-  # Third party files
-  "/3rdparty/**/*",
-
-  # Documentation and metadata
-  "/docs/**/*",
-  "/LICENSE",
-  "/README.md",
-  "/NOTICE",
-
-  # Tests
-  "/tests/**/*",
+# Source discovery is also used when copying Python files into a wheel.
+# These generated AR files are ignored by git and must still be packaged.
+sdist.include = ["/python/xgrammar/_version.py", "/python/xgrammar/tvm_ffi_binding/**/*.py"]
+sdist.exclude = [
+  "**/.git",
+  "**/.github",
+  "**/__pycache__",
+  "**/*.pyc",
+  "build",
+  "dist",
+  ".ci",
+  "**/.pytest_cache",
+  "**/.ruff_cache",
+  "**/.cache",
+  "**/_build",
+  "**/*.tmp",
+  "**/*.o",
+  "**/.DS_Store",
 ]
-
-sdist.exclude = ["**/.git", "**/.github", "**/__pycache__", "**/*.pyc", "build", "dist"]
 
 # Editable install settings
 editable.rebuild = true
 editable.verbose = true
+
+# During wheel builds these source filters apply only to automatic package
+# copying. CMake alone installs the optional files when the option is enabled.
+# wheel.exclude would also remove the files that CMake just installed.
+[[tool.scikit-build.overrides]]
+if.state = "^(wheel|editable)$"
+inherit.sdist.exclude = "append"
+sdist.exclude = ["/python/xgrammar/dlm/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
