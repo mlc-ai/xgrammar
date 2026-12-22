@@ -483,3 +483,21 @@ TEST(XGrammarLexerTest, LexerErrorCases) {
     );
   }
 }
+
+TEST(XGrammarParserTest, RepetitionBoundOverflow) {
+  for (const auto* range : {"{2147483648}", "{2147483648,}", "{2147483648,-1}", "{1,4294967295}"}) {
+    SCOPED_TRACE(range);
+    XGRAMMAR_EXPECT_THROW(
+        Grammar::FromEBNF(std::string("root ::= [a]") + range),
+        std::exception,
+        "Repetition bound exceeds 2147483647"
+    );
+  }
+}
+
+TEST(XGrammarParserTest, MaximumRepetitionBound) {
+  for (const auto* range : {"{2147483647}", "{2147483647,}", "{2147483647,-1}", "{1,2147483647}"}) {
+    SCOPED_TRACE(range);
+    EXPECT_NO_THROW(Grammar::FromEBNF(std::string("root ::= [a]") + range));
+  }
+}

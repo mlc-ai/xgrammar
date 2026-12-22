@@ -946,6 +946,10 @@ int64_t EBNFParser::ParseInteger() {
     ReportParseError("Expect integer, but got " + Peek().lexeme);
   }
   int64_t num = std::any_cast<int64_t>(Peek().value);
+  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+  if (num > kMaxInt32) {
+    ReportParseError("Repetition bound exceeds " + std::to_string(kMaxInt32));
+  }
   Consume();
   return num;
 }
