@@ -971,18 +971,16 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
 Result<IntegerSpec, SchemaError> SchemaParser::ParseInteger(const picojson::object& schema) {
   IntegerSpec spec;
 
-  auto checkAndConvertIntegerBound = [](const picojson::value& value
-                                     ) -> Result<int64_t, SchemaError> {
+  // Bounds are JSON numbers and may be fractional. `round_up` picks the rounding that keeps the set
+  // of accepted integers unchanged.
+  auto checkAndConvertIntegerBound = [](const picojson::value& value,
+                                        bool round_up) -> Result<int64_t, SchemaError> {
     if (!value.is<int64_t>() && !value.is<double>()) {
       return ResultErr<SchemaError>(SchemaErrorType::kInvalidSchema, "Value must be a number");
     }
     if (value.is<int64_t>()) return ResultOk<int64_t>(value.get<int64_t>());
     double val = value.get<double>();
-    if (val != std::floor(val)) {
-      return ResultErr<SchemaError>(
-          SchemaErrorType::kInvalidSchema, "Integer constraint must be a whole number"
-      );
-    }
+    val = round_up ? std::ceil(val) : std::floor(val);
     static const double PROBLEMATIC_MIN = -9223372036854776000.0;
     static const double PROBLEMATIC_MAX = 9223372036854776000.0;
     if (val == PROBLEMATIC_MIN) {
@@ -1044,17 +1042,17 @@ Result<IntegerSpec, SchemaError> SchemaParser::ParseInteger(const picojson::obje
     }
   }
   if (schema.count("minimum")) {
-    auto result = checkAndConvertIntegerBound(schema.at("minimum"));
+    auto result = checkAndConvertIntegerBound(schema.at("minimum"), true);
     if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
     spec.minimum = std::move(result).Unwrap();
   }
   if (schema.count("maximum")) {
-    auto result = checkAndConvertIntegerBound(schema.at("maximum"));
+    auto result = checkAndConvertIntegerBound(schema.at("maximum"), false);
     if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
     spec.maximum = std::move(result).Unwrap();
   }
   if (schema.count("exclusiveMinimum")) {
-    auto result = checkAndConvertIntegerBound(schema.at("exclusiveMinimum"));
+    auto result = checkAndConvertIntegerBound(schema.at("exclusiveMinimum"), false);
     if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
     int64_t val = std::move(result).Unwrap();
     if (val == std::numeric_limits<int64_t>::max()) {
@@ -1065,7 +1063,7 @@ Result<IntegerSpec, SchemaError> SchemaParser::ParseInteger(const picojson::obje
     spec.exclusive_minimum = val;
   }
   if (schema.count("exclusiveMaximum")) {
-    auto result = checkAndConvertIntegerBound(schema.at("exclusiveMaximum"));
+    auto result = checkAndConvertIntegerBound(schema.at("exclusiveMaximum"), true);
     if (result.IsErr()) return ResultErr(std::move(result).UnwrapErr());
     int64_t val = std::move(result).Unwrap();
     if (val == std::numeric_limits<int64_t>::min()) {

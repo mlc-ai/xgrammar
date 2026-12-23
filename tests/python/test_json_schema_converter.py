@@ -3433,6 +3433,32 @@ def test_unsatisfiable_range_raises(schema):
         xgr.Grammar.from_json_schema(json.dumps(schema))
 
 
+# JSON Schema bounds are numbers, so an integer schema may carry fractional ones
+fractional_integer_range_instances = [
+    ({"type": "integer", "minimum": 1.5}, "1", False),
+    ({"type": "integer", "minimum": 1.5}, "2", True),
+    ({"type": "integer", "minimum": -1.5}, "-2", False),
+    ({"type": "integer", "minimum": -1.5}, "-1", True),
+    ({"type": "integer", "maximum": 5.5}, "5", True),
+    ({"type": "integer", "maximum": 5.5}, "6", False),
+    ({"type": "integer", "maximum": -1.5}, "-2", True),
+    ({"type": "integer", "maximum": -1.5}, "-1", False),
+    ({"type": "integer", "exclusiveMinimum": 1.5}, "1", False),
+    ({"type": "integer", "exclusiveMinimum": 1.5}, "2", True),
+    ({"type": "integer", "exclusiveMinimum": -1.5}, "-2", False),
+    ({"type": "integer", "exclusiveMinimum": -1.5}, "-1", True),
+    ({"type": "integer", "exclusiveMaximum": 5.5}, "5", True),
+    ({"type": "integer", "exclusiveMaximum": 5.5}, "6", False),
+    ({"type": "integer", "exclusiveMaximum": -1.5}, "-2", True),
+    ({"type": "integer", "exclusiveMaximum": -1.5}, "-1", False),
+]
+
+
+@pytest.mark.parametrize("schema, instance, accepted", fractional_integer_range_instances)
+def test_fractional_integer_range_value_acceptance(schema, instance, accepted):
+    check_schema_with_instance(schema, instance, is_accepted=accepted)
+
+
 integer_range_instances = [
     # minimum above 1: single-digit integers below the bound must be rejected
     ({"type": "integer", "minimum": 2}, "1", False),
