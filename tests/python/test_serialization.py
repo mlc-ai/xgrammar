@@ -117,6 +117,37 @@ def test_serialize_grammar_exception():
         xgr.Grammar.deserialize_json("not a valid json string")
 
 
+_DESERIALIZERS = {
+    "grammar": xgr.Grammar.deserialize_json,
+    "tokenizer_info": xgr.TokenizerInfo.deserialize_json,
+    "compiled_grammar": lambda s: xgr.CompiledGrammar.deserialize_json(
+        s, construct_tokenizer_info()
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", list(_DESERIALIZERS))
+@pytest.mark.parametrize("json_string", ["[]", "null", "1", '"v19"'])
+def test_deserialize_rejects_non_object_json(kind, json_string):
+    # Valid JSON that is not an object must be reported as a format error.
+    with pytest.raises(xgr.DeserializeFormatError):
+        _DESERIALIZERS[kind](json_string)
+
+
+@pytest.mark.parametrize("kind", list(_DESERIALIZERS))
+@pytest.mark.parametrize("version", [None, 19, ["v19"]])
+def test_deserialize_rejects_non_string_version(kind, version):
+    serialized = {
+        "grammar": lambda: construct_grammar().serialize_json(),
+        "tokenizer_info": lambda: construct_tokenizer_info().serialize_json(),
+        "compiled_grammar": lambda: construct_compiled_grammar()[0].serialize_json(),
+    }[kind]()
+    obj = json.loads(serialized)
+    obj["__VERSION__"] = version
+    with pytest.raises(xgr.DeserializeVersionError):
+        _DESERIALIZERS[kind](json.dumps(obj))
+
+
 def test_serialize_grammar_roundtrip():
     """Test Grammar serialization and deserialization roundtrip."""
     original_grammar = construct_grammar()

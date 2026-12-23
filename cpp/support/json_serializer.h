@@ -151,16 +151,18 @@ inline void SerializeVersion::Apply(picojson::object* object) {
 }
 
 inline std::optional<SerializationError> SerializeVersion::Check(const picojson::object& object) {
-  if (object.find(kXGrammarSerializeVersionKey) == object.end()) {
+  auto it = object.find(kXGrammarSerializeVersionKey);
+  if (it == object.end()) {
     return DeserializeVersionError(
         std::string("Missing version in serialized object: ") + kXGrammarSerializeVersionKey
     );
   }
-  if (object.at(kXGrammarSerializeVersionKey).get<std::string>() != GetVersion()) {
+  const picojson::value& version = it->second;
+  if (!version.is<std::string>() || version.get<std::string>() != GetVersion()) {
     return DeserializeVersionError(
         std::string("Wrong version in serialized object: Got ") +
-        object.at(kXGrammarSerializeVersionKey).get<std::string>() + ", expected " +
-        std::string(GetVersion())
+        (version.is<std::string>() ? version.get<std::string>() : version.serialize()) +
+        ", expected " + std::string(GetVersion())
     );
   }
   return std::nullopt;
@@ -627,7 +629,9 @@ inline std::optional<SerializationError> AutoDeserializeJSON(
     return InvalidJSONError(error);
   }
   if (check_version) {
-    XGRAMMAR_DCHECK(json_value.is<picojson::object>());
+    if (!json_value.is<picojson::object>()) {
+      return ConstructDeserializeError("Expect an object", type_name);
+    }
     if (auto error = SerializeVersion::Check(json_value.get<picojson::object>())) {
       return error;
     }
