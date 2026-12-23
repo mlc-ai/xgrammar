@@ -15,6 +15,7 @@ STYLES = {
     "deepseek_xml": (f'<{DSML}parameter name="c" string="true">', f"</{DSML}parameter>"),
     "deepseek_v4_1_xml": (f'<{DSML} parameter name="c" string="true">', f"</{DSML} parameter>"),
     "glm_xml": ("<arg_key>c</arg_key><arg_value>", "</arg_value>"),
+    "minimax_xml": ('<parameter name="c">', "</parameter>"),
 }
 
 

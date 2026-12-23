@@ -185,7 +185,7 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   // named and dynamic parameters. Allocate them before resolving refs to handle cycles.
   std::unordered_map<std::string, int32_t> deepseek_param_ref_rules_;
 
-  // GLM-specific value formatting, implemented in converter_ext/glm.cc.
+  // GLM and MiniMax value formatting, implemented in converter_ext/glm.cc.
   int32_t FormatGLMValue(
       const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
   );
