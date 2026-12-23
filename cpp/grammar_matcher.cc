@@ -213,6 +213,15 @@ std::pair<bool, int> _IsSingleTokenBitmask(const DLTensor& bitmask, int vocab_si
   }
 }
 
+/*! \brief The distance between two rows of a 1D or 2D tensor, in elements. DLPack allows strides
+ * to be NULL for a compact row-major tensor. */
+static int64_t RowStride(const DLTensor& tensor) {
+  if (tensor.strides != nullptr) {
+    return tensor.strides[0];
+  }
+  return tensor.ndim == 2 ? tensor.shape[1] : tensor.shape[0];
+}
+
 void ApplyMask32Bits(
     DLTensor* logits,
     const DLTensor& bitmask,
@@ -225,8 +234,8 @@ void ApplyMask32Bits(
       logits->ndim == 2
           ? std::make_pair(static_cast<int>(logits->shape[0]), static_cast<int>(logits->shape[1]))
           : std::make_pair(1, static_cast<int>(logits->shape[0]));
-  int logits_stride0 = logits->strides[0];
-  int bitmask_stride0 = bitmask.strides[0];
+  int64_t logits_stride0 = RowStride(*logits);
+  int64_t bitmask_stride0 = RowStride(bitmask);
   if (indices.has_value()) {
     for (auto idx : indices.value()) {
       uint32_t* data_ptr = reinterpret_cast<uint32_t*>(bitmask.data) + idx * bitmask_stride0;
@@ -274,8 +283,8 @@ void ApplyMask16Bits(
       logits->ndim == 2
           ? std::make_pair(static_cast<int>(logits->shape[0]), static_cast<int>(logits->shape[1]))
           : std::make_pair(1, static_cast<int>(logits->shape[0]));
-  int logits_stride0 = logits->strides[0];
-  int bitmask_stride0 = bitmask.strides[0];
+  int64_t logits_stride0 = RowStride(*logits);
+  int64_t bitmask_stride0 = RowStride(bitmask);
   if (indices.has_value()) {
     for (auto idx : indices.value()) {
       uint32_t* data_ptr = reinterpret_cast<uint32_t*>(bitmask.data) + idx * bitmask_stride0;
