@@ -480,5 +480,33 @@ def test_json_schema_pattern_properties():
     assert not _is_grammar_accept_string(grammar, '{"AB": 1}')
 
 
+@pytest.mark.parametrize(
+    "pattern, input_str, accepted",
+    [
+        ("b|b{1,2}", "b", True),
+        ("b|b{1,2}", "bb", True),
+        ("b|b{1,2}", "bbb", False),
+        ("b|b{1,2}", "bbbbb", False),
+        ("b{1,3}|b", "bbb", True),
+        ("b{1,3}|b", "bbbb", False),
+        ("x(b|b{1,2})y", "xbby", True),
+        ("x(b|b{1,2})y", "xbbby", False),
+        ("[0-9]|[0-9]{1,3}", "123", True),
+        ("[0-9]|[0-9]{1,3}", "1234", False),
+        ("[0-9]|[0-9]{1,3}", "1234567", False),
+    ],
+)
+def test_alternative_overlapping_bounded_repeat(pattern: str, input_str: str, accepted: bool):
+    # The alternatives share their first step, so after it one branch is at a leaf end state and
+    # the other is at an end state that can still read one more character. Merging both into
+    # the other leaf end states made a self-loop, so any number of repetitions was accepted.
+    grammar = xgr.Grammar.from_ebnf(f'root ::= Regex("{pattern}")')
+    assert _is_grammar_accept_string(grammar, input_str) == accepted
+
+    schema = json.dumps({"type": "string", "pattern": f"^({pattern})$"})
+    grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
+    assert _is_grammar_accept_string(grammar, json.dumps(input_str)) == accepted
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)

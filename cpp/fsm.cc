@@ -1553,6 +1553,13 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
     for (int i = 0; i < n; i++) {
       int outgoing_count = outgoing_distinct_count[i];
       if (outgoing_count == 0) {
+        // A leaf already merged by Case 1 in this iteration may share a class with a state
+        // that has successors. Merging it with the other leaves too would chain those
+        // successors into the leaf class through the transitive closure (e.g. `b|b{1,2}`
+        // would get a self-loop and accept any number of `b`). Leave it for the next round.
+        if (union_find_set.Count(i)) {
+          continue;
+        }
         if (result.IsEndState(i)) {
           no_successor_end_states.push_back(i);
         } else {
