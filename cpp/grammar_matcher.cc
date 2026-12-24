@@ -540,6 +540,7 @@ class GrammarMatcher::Impl : public EarleyParser {
     temporary_input_bytes_.clear();
     accepted_bytes_.clear();
     row_byte_end_.assign(1, 0);
+    rows_to_restore_.clear();
     EarleyParser::Reset();
   }
 
@@ -636,8 +637,20 @@ class GrammarMatcher::Impl : public EarleyParser {
       int32_t* bitmask_data_ptr, int index, bool skip_expired, bool debug_print
   );
 
+  /*! \brief Accept the tokens of a state of rule_id whose budget may run out within a token. */
   void FillBitmaskForCharBudgetBoundary(
+      int32_t rule_id, const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+  );
+
+  /*! \brief The general case: replay every token that is longer than the budget. */
+  void FillBitmaskForCharBudgetBoundaryByReplay(
       const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+  );
+
+  /*! \brief Replay the tokens (sorted vocabulary indices) from the latest states under their
+   * budgets, and accept those that match, either by their bytes or (optionally) by a token edge. */
+  void CheckTokensWithCharBudget(
+      const std::vector<int32_t>& tokens_to_check, bool check_token_edges
   );
 
   bool AdvanceWithCharacterBudget(uint8_t byte, bool debug_print = false);
@@ -646,9 +659,10 @@ class GrammarMatcher::Impl : public EarleyParser {
       int32_t token_id, int32_t token_char_count, bool debug_print = false
   );
 
-  /*! \brief Whether byte offsets are needed for captures or budgeted suffix/stop rules. */
+  /*! \brief Whether byte offsets are needed for captures or budgeted suffix/stop rules, or the
+   * accepted bytes are needed to find UTF-8 character boundaries for character budgets. */
   bool ShouldTrackAcceptedBytes() const {
-    return IsCaptureTrackingEnabled() || has_budget_marker_rules_;
+    return IsCaptureTrackingEnabled() || has_budget_marker_rules_ || has_char_budget_rules_;
   }
 
   /*! \brief Whether the bytes consumed by this expired suffix/stop occurrence form a complete
@@ -715,8 +729,74 @@ class GrammarMatcher::Impl : public EarleyParser {
     row_byte_end_.push_back(static_cast<int64_t>(accepted_bytes_.size()));
   }
 
+  /*! \brief Whether the accepted bytes end inside a multi-byte UTF-8 character, i.e. after a
+   * lead byte and fewer continuation bytes than it requires. */
+  bool EndsInsideUTF8Codepoint() const {
+    XGRAMMAR_DCHECK(ShouldTrackAcceptedBytes());
+    int num_continuation_bytes = 0;
+    for (auto it = accepted_bytes_.rbegin();
+         it != accepted_bytes_.rend() && num_continuation_bytes < 3;
+         ++it) {
+      if (StartsUTF8Codepoint(*it)) {
+        // An invalid lead byte reports zero bytes and never waits for continuation bytes.
+        int num_bytes = std::get<1>(HandleUTF8FirstByte(*it));
+        return num_continuation_bytes < num_bytes - 1;
+      }
+      ++num_continuation_bytes;
+    }
+    return false;
+  }
+
+  /*! \brief The content of a parser row, to restore it after it was changed in place. */
+  struct RowSnapshot {
+    /*! \brief The number of accepted tokens before the token that changes the row. */
+    int32_t num_tokens;
+    std::vector<ParserState> states;
+    std::vector<std::pair<int32_t, ParserState>> completable_states;
+    std::vector<CaptureEvent> capture_row;
+    bool completed;
+  };
+
+  RowSnapshot SaveLatestRow() {
+    auto completable_row = rule_id_to_completable_states_.Back();
+    return RowSnapshot{
+        static_cast<int32_t>(token_length_history.size()),
+        GetLatestScanableStates(),
+        {completable_row.data, completable_row.data + completable_row.data_len},
+        CopyLastCaptureRow(),
+        static_cast<bool>(is_completed_.back())
+    };
+  }
+
+  void RestoreLatestRow(const RowSnapshot& row) {
+    scanable_state_history_.PopBack(1);
+    scanable_state_history_.PushBack(row.states);
+    rule_id_to_completable_states_.PopBack(1);
+    rule_id_to_completable_states_.PushBack(row.completable_states);
+    is_completed_.back() = row.completed;
+    if (capture_tracking_) {
+      capture_event_history_.PopBack(1);
+      capture_event_history_.PushBack(row.capture_row);
+    }
+  }
+
+  /*!
+   * \brief Keep the row before an accepted input if the input may have changed it in place. At a
+   * character boundary the row has been enforced by the input that created it. Inside a character,
+   * it is only enforced once the next input starts a new character.
+   */
+  void KeepRowForRollback(RowSnapshot&& row, bool inside_codepoint) {
+    if (inside_codepoint && std::any_of(row.states.begin(), row.states.end(), [&](const auto& s) {
+          return s.char_budget_deadline >= 0;
+        })) {
+      rows_to_restore_.push_back(std::move(row));
+    }
+  }
+
   CompiledGrammar compiled_grammar_;
   TokenizerInfo tokenizer_info_;
+  /*! \brief Rows that rollback has to restore, in the order of the tokens that changed them. */
+  std::vector<RowSnapshot> rows_to_restore_;
   std::vector<int> stop_token_ids_;
   bool terminate_without_stop_token_;
   std::optional<float> default_temperature_;
@@ -1366,32 +1446,15 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   }
 
   const int32_t size_before_token = rule_id_to_completable_states_.size();
-  std::vector<ParserState> states_before_token;
-  std::vector<std::pair<int32_t, ParserState>> completable_before_token;
-  std::vector<CaptureEvent> capture_row_before_token;
-  bool completed_before_token = false;
+  std::optional<RowSnapshot> row_before_token;
+  bool starts_inside_codepoint = false;
   if (has_char_budget_rules_) {
-    states_before_token = GetLatestScanableStates();
-    auto completable_row_before_token = rule_id_to_completable_states_.Back();
-    completable_before_token.assign(
-        completable_row_before_token.data,
-        completable_row_before_token.data + completable_row_before_token.data_len
-    );
-    capture_row_before_token = CopyLastCaptureRow();
-    completed_before_token = is_completed_.back();
+    row_before_token = SaveLatestRow();
+    starts_inside_codepoint = EndsInsideUTF8Codepoint();
   }
   auto restore_row_before_token = [&]() {
-    if (!has_char_budget_rules_) {
-      return;
-    }
-    scanable_state_history_.PopBack(1);
-    scanable_state_history_.PushBack(states_before_token);
-    rule_id_to_completable_states_.PopBack(1);
-    rule_id_to_completable_states_.PushBack(completable_before_token);
-    is_completed_.back() = completed_before_token;
-    if (capture_tracking_) {
-      capture_event_history_.PopBack(1);
-      capture_event_history_.PushBack(capture_row_before_token);
+    if (row_before_token.has_value()) {
+      RestoreLatestRow(*row_before_token);
     }
   };
 
@@ -1598,8 +1661,13 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   if (debug_print) {
     XGRAMMAR_LOG(INFO) << "Token #" << token_id << "<" << EscapeString(token) << "> accepted.";
   }
-  if (has_char_budget_rules_) {
+  if (row_before_token.has_value()) {
+    KeepRowForRollback(std::move(*row_before_token), starts_inside_codepoint);
+  }
+  if (has_char_budget_rules_ && !EndsInsideUTF8Codepoint()) {
     // Close exhausted occurrences at the token boundary, including after zero-byte atomic tokens.
+    // A boundary inside a character is not a character boundary: its continuation bytes do not
+    // consume budget, so the occurrence must stay open for them.
     ApplyCharacterBudgetEnforcementToFixedPoint(debug_print);
   }
   record_char_budget_relaxation_ = false;
@@ -1627,19 +1695,11 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
   // Capture events are only recorded on the definitive accept path.
   CaptureRecordingGuard capture_guard(this);
 
-  std::vector<ParserState> states_before_input;
-  std::vector<std::pair<int32_t, ParserState>> completable_before_input;
-  std::vector<CaptureEvent> capture_row_before_input;
-  bool completed_before_input = false;
+  std::optional<RowSnapshot> row_before_input;
+  bool starts_inside_codepoint = false;
   if (has_char_budget_rules_) {
-    states_before_input = GetLatestScanableStates();
-    auto completable_row_before_input = rule_id_to_completable_states_.Back();
-    completable_before_input.assign(
-        completable_row_before_input.data,
-        completable_row_before_input.data + completable_row_before_input.data_len
-    );
-    capture_row_before_input = CopyLastCaptureRow();
-    completed_before_input = is_completed_.back();
+    row_before_input = SaveLatestRow();
+    starts_inside_codepoint = EndsInsideUTF8Codepoint();
   }
   bool track_temporary_input = has_char_budget_rules_ && has_budget_marker_rules_;
   if (track_temporary_input) {
@@ -1657,16 +1717,8 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
                            << "position " << accepted_cnt << ", char " << EscapeString(char_value);
       }
       PopLastStates(accepted_cnt);
-      if (has_char_budget_rules_) {
-        scanable_state_history_.PopBack(1);
-        scanable_state_history_.PushBack(states_before_input);
-        rule_id_to_completable_states_.PopBack(1);
-        rule_id_to_completable_states_.PushBack(completable_before_input);
-        is_completed_.back() = completed_before_input;
-        if (capture_tracking_) {
-          capture_event_history_.PopBack(1);
-          capture_event_history_.PushBack(capture_row_before_input);
-        }
+      if (row_before_input.has_value()) {
+        RestoreLatestRow(*row_before_input);
       }
       if (track_temporary_input) {
         temporary_input_start_row_ = -1;
@@ -1689,7 +1741,10 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
   if (ShouldTrackAcceptedBytes()) {
     AppendPerByteRows(input_str);
   }
-  if (has_char_budget_rules_ && !input_str.empty()) {
+  if (row_before_input.has_value()) {
+    KeepRowForRollback(std::move(*row_before_input), starts_inside_codepoint);
+  }
+  if (has_char_budget_rules_ && !input_str.empty() && !EndsInsideUTF8Codepoint()) {
     // Leave the parser at the enforced boundary even when no later input is supplied.
     ApplyCharacterBudgetEnforcementToFixedPoint(debug_print);
   }
@@ -1796,6 +1851,62 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
 }
 
 void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
+    int32_t rule_id, const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
+) {
+  const auto* exit_tokens = compiled_grammar_->char_budget_boundary_info.GetExitTokens(rule_id);
+  if (exit_tokens == nullptr) {
+    FillBitmaskForCharBudgetBoundaryByReplay(adaptive_token_mask, remaining_chars);
+    return;
+  }
+
+  const auto& tokenizer_impl = *tokenizer_info_.ImplPtr();
+  const auto& token_char_counts = tokenizer_impl.GetTokenCharCounts();
+  const auto& vocab = tokenizer_info_.GetSortedDecodedVocab();
+  const auto& uncertain_indices = adaptive_token_mask.uncertain_indices;
+  const auto& rejected_indices = adaptive_token_mask.rejected_indices;
+
+  // Step 1. The tokens within the budget keep their mask entry. Decide them with bitsets.
+  if (adaptive_token_mask.store_type == StoreType::kAccepted) {
+    for (int32_t index : adaptive_token_mask.accepted_indices) {
+      if (token_char_counts[index] <= remaining_chars) {
+        tmp_accepted_bitset_.Set(vocab[index].first, true);
+      }
+    }
+  } else {
+    DynamicBitset within_budget = tokenizer_impl.GetTokensWithinChars(remaining_chars);
+    if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
+      within_budget &= adaptive_token_mask.accepted_bitset;
+    } else {
+      for (int32_t index : rejected_indices) within_budget.Reset(vocab[index].first);
+      for (int32_t index : uncertain_indices) within_budget.Reset(vocab[index].first);
+    }
+    tmp_accepted_bitset_ |= within_budget;
+  }
+
+  // Step 2. Replay the uncertain tokens within the budget, and the longer tokens that can leave the
+  // budgeted rule in time. All other longer tokens are rejected.
+  std::vector<int32_t> tokens_to_check;
+  for (int32_t index : uncertain_indices) {
+    if (token_char_counts[index] <= remaining_chars) tokens_to_check.push_back(index);
+  }
+  for (size_t i = 0; i < exit_tokens->indices.size(); ++i) {
+    const int32_t index = exit_tokens->indices[i];
+    if (token_char_counts[index] <= remaining_chars ||
+        exit_tokens->num_chars_before_exit[i] > remaining_chars) {
+      continue;
+    }
+    const bool rejected =
+        adaptive_token_mask.store_type == StoreType::kRejected &&
+        std::binary_search(rejected_indices.begin(), rejected_indices.end(), index);
+    if (!rejected) tokens_to_check.push_back(index);
+  }
+  std::sort(tokens_to_check.begin(), tokens_to_check.end());
+  // The analyzed rules have no token edges. A token edge after the budgeted rule belongs to another
+  // of the latest states, because the rule has already been completed wherever it can end.
+  CheckTokensWithCharBudget(tokens_to_check, /*check_token_edges=*/false);
+}
+
+void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundaryByReplay(
     const AdaptiveTokenMask& adaptive_token_mask, int32_t remaining_chars
 ) {
   const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
@@ -1854,6 +1965,15 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   tokens_to_check.erase(
       std::unique(tokens_to_check.begin(), tokens_to_check.end()), tokens_to_check.end()
   );
+  CheckTokensWithCharBudget(tokens_to_check, grammar_->has_token_edges);
+}
+
+void GrammarMatcher::Impl::CheckTokensWithCharBudget(
+    const std::vector<int32_t>& tokens_to_check, bool check_token_edges
+) {
+  if (tokens_to_check.empty()) return;
+  const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
+  const auto& vocab = tokenizer_info_.GetSortedDecodedVocab();
 
   int32_t saved_temporary_input_start_row = temporary_input_start_row_;
   std::string saved_temporary_input_bytes = std::move(temporary_input_bytes_);
@@ -1867,6 +1987,9 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   temporary_input_start_row_ = initial_state_history_size - 1;
   temporary_input_bytes_.clear();
   std::vector<int32_t> byte_rejected_tokens;
+  // Inside a character the initial row is not enforced yet, and a token starting with a lead byte
+  // enforces it in place. Restore it so that tokens continuing the character see it unchanged.
+  bool reset_initial_row = EndsInsideUTF8Codepoint();
 
   for (int32_t index : tokens_to_check) {
     const std::string& token = vocab[index].second;
@@ -1885,6 +2008,10 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
     PopLastStates(
         scanable_state_history_.size() - initial_state_history_size - common_prefix_length
     );
+    if (reset_initial_row && previous_index >= 0 && common_prefix_length == 0) {
+      PopLastStates(1);
+      PushStatesToCheck(all_latest_states, all_latest_completed);
+    }
     temporary_input_bytes_.resize(common_prefix_length);
 
     bool accepted = !token.empty();
@@ -1898,7 +2025,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
     }
     if (accepted) {
       tmp_accepted_bitset_.Set(vocab[index].first, true);
-    } else {
+    } else if (check_token_edges) {
       byte_rejected_tokens.push_back(index);
     }
     previous_index = index;
@@ -1992,7 +2119,9 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
     if (state.char_budget_deadline >= 0) {
       int32_t remaining_chars = state.char_budget_deadline - GetCurrentCharIndex();
       if (remaining_chars <= tokenizer_info_.ImplPtr()->GetMaxTokenChars()) {
-        FillBitmaskForCharBudgetBoundary(adaptive_token_mask, std::max(remaining_chars, 0));
+        FillBitmaskForCharBudgetBoundary(
+            state.rule_id, adaptive_token_mask, std::max(remaining_chars, 0)
+        );
         continue;
       }
     }
@@ -2013,11 +2142,11 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
     if (!adaptive_token_mask.repeat_interior_bitsets.empty() ||
         !adaptive_token_mask.repeat_exit_tokens.empty()) {
       // PopulateRepeatInteriorBitsets only fills the bitsets of body rules that are entered
-      // through repeat edges alone, and none when character budgets are enforced. The mask lists
-      // none of these tokens as accepted, so without a repetition parent this state would
+      // through repeat edges alone, and that no rule limits the characters of. The mask lists none
+      // of these tokens as accepted, so without a repetition parent this state would
       // silently reject all of them.
       XGRAMMAR_CHECK(
-          !has_char_budget_rules_ && state.rule_start_pos != ParserState::kNoPrevInputPos
+          state.char_budget_deadline < 0 && state.rule_start_pos != ParserState::kNoPrevInputPos
       ) << "The counted-repetition fast path does not apply to this state";
       int32_t remaining = -1;
       bool on_repeat = false;
@@ -2396,6 +2525,11 @@ void GrammarMatcher::Impl::Rollback(int num_tokens) {
     if (ShouldTrackAcceptedBytes() && steps > 0) {
       row_byte_end_.resize(row_byte_end_.size() - steps);
       accepted_bytes_.resize(row_byte_end_.back());
+    }
+    if (!rows_to_restore_.empty() &&
+        rows_to_restore_.back().num_tokens == static_cast<int32_t>(token_length_history.size())) {
+      RestoreLatestRow(rows_to_restore_.back());
+      rows_to_restore_.pop_back();
     }
     --num_tokens;
   }

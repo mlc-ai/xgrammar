@@ -89,6 +89,13 @@ class Grammar::Impl {
      * each occurrence of this rule to at most max_chars codepoints, forcing it to end at the
      * earliest possible position once the budget is exhausted. -1 means no budget. */
     int32_t max_chars = -1;
+
+    /*!
+     * \brief The minimum number of characters of the rule. An occurrence of this rule cannot end
+     * before it has min_chars codepoints. 0 means no minimum. The body must be able to continue
+     * until it has that many, otherwise the matcher can reach a dead end.
+     */
+    int32_t min_chars = 0;
     /*! \brief The capture group name of the rule. When non-empty, the matcher records the input
      * span matched by this rule on every completion, retrievable via GrammarMatcher::GetCaptures.
      * Empty means no capture. */
@@ -454,6 +461,7 @@ XGRAMMAR_MEMBER_ARRAY(
     &Grammar::Impl::Rule::is_exact_lookahead,
     &Grammar::Impl::Rule::max_tokens,
     &Grammar::Impl::Rule::max_chars,
+    &Grammar::Impl::Rule::min_chars,
     &Grammar::Impl::Rule::capture_name,
     &Grammar::Impl::Rule::is_lazy,
     &Grammar::Impl::Rule::temperature

@@ -71,6 +71,7 @@ class GrammarFunctor {
         builder_->UpdateLookaheadAssertion(i, VisitLookaheadAssertion(rule.lookahead_assertion_id));
         builder_->UpdateMaxTokens(i, rule.max_tokens);
         builder_->UpdateMaxChars(i, rule.max_chars);
+        builder_->UpdateMinChars(i, rule.min_chars);
         builder_->UpdateCaptureName(i, rule.capture_name);
         if (const auto* suffix_stop_info = base_grammar_->GetSuffixStopInfo(i)) {
           builder_->UpdateSuffixStopInfo(i, *suffix_stop_info);
@@ -419,6 +420,20 @@ class GrammarFSMBuilder {
   /*! \brief The characters that must be escaped inside a JSON string literal: the control
    * characters 0x00-0x1F, the quote '"' and the backslash '\\'. */
   static const std::bitset<256>& JSONStringForbiddenChars();
+};
+
+/*!
+ * \brief For each rule, whether it has max_chars or min_chars, or is used in the body of such a
+ * rule.
+ */
+class CharLimitedRulesAnalyzer {
+ public:
+  static std::vector<bool> Apply(const Grammar& grammar);
+
+  /*! \brief For each rule, whether it is one of the roots, or is used in the body of one. */
+  static std::vector<bool> ReachableRules(
+      const Grammar& grammar, const std::vector<int32_t>& root_rule_ids
+  );
 };
 
 /*!
