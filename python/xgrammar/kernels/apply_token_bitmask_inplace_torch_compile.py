@@ -2,6 +2,8 @@ from typing import List, Optional
 
 import torch
 
+from .apply_token_bitmask_inplace_torch import _validate_and_normalize_inputs
+
 
 @torch.compile(dynamic=True)
 def apply_token_bitmask_inplace_kernel_no_indices_torch_compile(
@@ -46,10 +48,18 @@ def apply_token_bitmask_inplace_torch_compile(
     vocab_size: Optional[int] = None,
     indices: Optional[List[int]] = None,
 ) -> None:
-    vocab_size = min(logits.shape[-1], bitmask.shape[-1] * 32) if vocab_size is None else vocab_size
+    logits_2d, bitmask_2d, resolved_vocab_size = _validate_and_normalize_inputs(
+        logits, bitmask, vocab_size, indices
+    )
+    if resolved_vocab_size == 0:
+        return
     if indices is None:
-        apply_token_bitmask_inplace_kernel_no_indices_torch_compile(logits, bitmask, vocab_size)
+        apply_token_bitmask_inplace_kernel_no_indices_torch_compile(
+            logits_2d, bitmask_2d, resolved_vocab_size
+        )
     else:
+        if len(indices) == 0:
+            return
         apply_token_bitmask_inplace_kernel_indices_torch_compile(
-            logits, bitmask, vocab_size, indices
+            logits_2d, bitmask_2d, resolved_vocab_size, indices
         )
