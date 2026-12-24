@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 
@@ -11,6 +13,12 @@ KERNELS = [apply_token_bitmask_inplace_torch, apply_token_bitmask_inplace_torch_
 
 @pytest.mark.parametrize("kernel", KERNELS)
 def test_bitmask_kernel_1d_with_indices_zero(kernel):
+    if (
+        kernel is apply_token_bitmask_inplace_torch_compile
+        and not torch.cuda.is_available()
+        and sys.platform != "linux"
+    ):
+        pytest.skip("torch.compile CPU inductor requires a Linux C++ toolchain")
     logits = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
     bitmask = torch.tensor([0b0101], dtype=torch.int32)
     kernel(logits, bitmask, vocab_size=4, indices=[0])
