@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -8,7 +8,7 @@ def _validate_and_normalize_inputs(
     bitmask: torch.Tensor,
     vocab_size: Optional[int],
     indices: Optional[List[int]],
-) -> tuple[torch.Tensor, torch.Tensor, int]:
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
     if bitmask.dtype != torch.int32:
         raise ValueError(f"bitmask must have dtype torch.int32, got {bitmask.dtype}")
     if logits.ndim not in (1, 2):
