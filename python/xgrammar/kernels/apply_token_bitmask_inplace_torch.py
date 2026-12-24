@@ -62,9 +62,7 @@ def apply_token_bitmask_inplace_kernel_no_indices_torch(
     # bit_masks: (batch_size, 32 * bitmask_size)
     bit_masks = (mask_expanded >> bit_indices) & 1
     bit_masks = bit_masks[..., :vocab_size]
-    logits[..., :vocab_size] = logits[..., :vocab_size].masked_fill_(
-        bit_masks == 0, float("-inf")
-    )
+    logits[..., :vocab_size] = logits[..., :vocab_size].masked_fill_(bit_masks == 0, float("-inf"))
 
 
 def apply_token_bitmask_inplace_kernel_indices_torch(

@@ -1,9 +1,7 @@
 import pytest
 import torch
 
-from xgrammar.kernels.apply_token_bitmask_inplace_torch import (
-    apply_token_bitmask_inplace_torch,
-)
+from xgrammar.kernels.apply_token_bitmask_inplace_torch import apply_token_bitmask_inplace_torch
 from xgrammar.kernels.apply_token_bitmask_inplace_torch_compile import (
     apply_token_bitmask_inplace_torch_compile,
 )
@@ -16,9 +14,7 @@ def test_bitmask_kernel_1d_with_indices_zero(kernel):
     logits = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
     bitmask = torch.tensor([0b0101], dtype=torch.int32)
     kernel(logits, bitmask, vocab_size=4, indices=[0])
-    expected = torch.tensor(
-        [1.0, float("-inf"), 3.0, float("-inf")], dtype=torch.float32
-    )
+    expected = torch.tensor([1.0, float("-inf"), 3.0, float("-inf")], dtype=torch.float32)
     torch.testing.assert_close(logits, expected)
 
 
