@@ -47,9 +47,10 @@ texts = [
     for messages in messages_list
 ]
 
+# The chat template already handles special tokens.
 # For batched requests, either use a model that has a padding token, or specify your own
-# model_inputs = tokenizer(texts, return_tensors="pt", padding=True).to(model.device)
-model_inputs = tokenizer(texts, return_tensors="pt").to(model.device)
+# model_inputs = tokenizer(texts, add_special_tokens=False, return_tensors="pt", padding=True).to(model.device)
+model_inputs = tokenizer(texts, add_special_tokens=False, return_tensors="pt").to(model.device)
 
 # 3. Instantiate logits_processor per each generate, and call generate()
 xgr_logits_processor = xgr.contrib.hf.LogitsProcessor(compiled_grammar)
