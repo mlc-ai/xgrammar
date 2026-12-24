@@ -675,6 +675,249 @@ bool TryProvePairwiseDisjointOneOf(const picojson::array& options) {
   return TryProveStrictDiscriminatorOneOf(options) || TryProveTypeOrFiniteOneOf(options);
 }
 
+// ==================== if/then/else ====================
+
+// Values whose equality in JSON Schema matches picojson equality. Floating-point numbers (1 equals
+// 1.0) and containers are left out.
+bool IsExactlyComparableValue(const picojson::value& value) {
+  return value.is<std::string>() || value.is<bool>() || value.is<picojson::null>() ||
+         value.is<int64_t>();
+}
+
+bool ContainsValue(const std::vector<picojson::value>& values, const picojson::value& value) {
+  return std::find(values.begin(), values.end(), value) != values.end();
+}
+
+/*! \brief An "if" that tests one property against a finite set of values. */
+struct PropertyCondition {
+  std::string property;
+  std::vector<picojson::value> values;
+  // Without "required", an object that lacks the property satisfies the condition.
+  bool holds_when_absent;
+};
+
+std::optional<PropertyCondition> ParsePropertyCondition(const picojson::value& condition) {
+  if (!condition.is<picojson::object>()) return std::nullopt;
+  const auto& schema = condition.get<picojson::object>();
+  if (!HasOnlyKeys(schema, {"type", "properties", "required"}) || !schema.count("properties") ||
+      !schema.at("properties").is<picojson::object>() ||
+      (schema.count("type") && schema.at("type") != picojson::value("object"))) {
+    return std::nullopt;
+  }
+  const auto& properties = schema.at("properties").get<picojson::object>();
+  if (properties.size() != 1) return std::nullopt;
+
+  PropertyCondition result;
+  result.property = properties.begin()->first;
+  result.holds_when_absent = true;
+  if (schema.count("required")) {
+    if (!schema.at("required").is<picojson::array>()) return std::nullopt;
+    for (const auto& name : schema.at("required").get<picojson::array>()) {
+      if (name != picojson::value(result.property)) return std::nullopt;
+      result.holds_when_absent = false;
+    }
+  }
+
+  if (!properties.begin()->second.is<picojson::object>()) return std::nullopt;
+  const auto& test = properties.begin()->second.get<picojson::object>();
+  if (!HasOnlyKeys(test, {"const", "enum"}) || (test.count("const") && test.count("enum")) ||
+      !TryGetFiniteValues(test, &result.values) ||
+      !std::all_of(result.values.begin(), result.values.end(), IsExactlyComparableValue)) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+bool RequiresProperty(const picojson::object& schema, const std::string& name) {
+  if (!schema.count("required") || !schema.at("required").is<picojson::array>()) return false;
+  const auto& required = schema.at("required").get<picojson::array>();
+  return std::find(required.begin(), required.end(), picojson::value(name)) != required.end();
+}
+
+void AddRequired(picojson::object* schema, const std::string& name) {
+  if (RequiresProperty(*schema, name)) return;
+  picojson::array required;
+  if (schema->count("required")) required = schema->at("required").get<picojson::array>();
+  required.push_back(picojson::value(name));
+  (*schema)["required"] = picojson::value(std::move(required));
+}
+
+/*!
+ * \brief The conjunction of two property schemas, or nullopt if it needs more than putting their
+ * keywords side by side.
+ */
+std::optional<picojson::value> TryMergePropertySchemas(
+    const picojson::value& lhs, const picojson::value& rhs
+) {
+  static const std::unordered_set<std::string> kIndependentKeys = {
+      "type",
+      "minLength",
+      "maxLength",
+      "pattern",
+      "format",
+      "minimum",
+      "maximum",
+      "exclusiveMinimum",
+      "exclusiveMaximum",
+      "multipleOf",
+  };
+  if (!lhs.is<picojson::object>() || !rhs.is<picojson::object>()) return std::nullopt;
+  const auto& lhs_obj = lhs.get<picojson::object>();
+  const auto& rhs_obj = rhs.get<picojson::object>();
+  if (lhs_obj.empty() || lhs == rhs) return rhs;
+  if (rhs_obj.empty()) return lhs;
+  picojson::object merged = lhs_obj;
+  for (const auto& key : rhs_obj.ordered_keys()) {
+    if (merged.count(key) && merged.at(key) != rhs_obj.at(key)) return std::nullopt;
+    merged[key] = rhs_obj.at(key);
+  }
+  if (!HasOnlyKeys(merged, kIndependentKeys)) return std::nullopt;
+  return picojson::value(std::move(merged));
+}
+
+/*!
+ * \brief Add the "required" and "properties" of a then/else schema to an object schema.
+ *
+ * Keywords that cannot be added are skipped, so the result accepts every valid object and may
+ * accept some invalid ones. That includes property schemas for which can_parse is false: such a
+ * property may still be absent, but declaring it would make the whole object unsatisfiable.
+ */
+void ApplyConditionalBranch(
+    const picojson::value& branch,
+    const std::function<bool(const picojson::value&)>& can_parse,
+    picojson::object* schema
+) {
+  if (!branch.is<picojson::object>()) return;
+  const auto& branch_obj = branch.get<picojson::object>();
+  auto properties = schema->at("properties").get<picojson::object>();
+
+  // The schema that applies to an undeclared property, or nullopt if it depends on the name.
+  std::optional<picojson::value> undeclared;
+  if (!schema->count("patternProperties") && !schema->count("unevaluatedProperties")) {
+    undeclared = schema->count("additionalProperties") ? schema->at("additionalProperties")
+                                                       : picojson::value(true);
+  }
+  const bool is_open = undeclared == picojson::value(true);
+  const bool is_closed = undeclared == picojson::value(false);
+
+  if (branch_obj.count("properties") && branch_obj.at("properties").is<picojson::object>()) {
+    const auto& added = branch_obj.at("properties").get<picojson::object>();
+    for (const auto& name : added.ordered_keys()) {
+      if (properties.count(name)) {
+        auto merged = TryMergePropertySchemas(properties.at(name), added.at(name));
+        if (merged.has_value() && can_parse(*merged)) properties[name] = std::move(merged).value();
+      } else if (is_open && can_parse(added.at(name))) {
+        properties[name] = added.at(name);
+      }
+    }
+  }
+  if (branch_obj.count("required") && branch_obj.at("required").is<picojson::array>()) {
+    for (const auto& item : branch_obj.at("required").get<picojson::array>()) {
+      if (!item.is<std::string>()) continue;
+      const auto& name = item.get<std::string>();
+      if (!properties.count(name) && !is_closed) {
+        // ParseObject only enforces required properties that are declared.
+        if (!undeclared.has_value()) continue;
+        properties[name] = *undeclared;
+      }
+      AddRequired(schema, name);
+    }
+  }
+  (*schema)["properties"] = picojson::value(std::move(properties));
+}
+
+/*!
+ * \brief Rewrite an object schema with if/then/else as the object schemas it chooses between: one
+ * where the condition holds, one where it does not.
+ *
+ * Handles a condition on one declared property compared with const or enum. Returns nullopt for any
+ * other condition. If the property accepts any string or integer, the values of the condition
+ * cannot be excluded from the second schema, which then also accepts them.
+ */
+std::optional<std::vector<picojson::object>> TryExpandConditional(
+    const picojson::object& schema, const std::function<bool(const picojson::value&)>& can_parse
+) {
+  if (!schema.count("if") || (!schema.count("then") && !schema.count("else")) ||
+      !schema.count("properties") || !schema.at("properties").is<picojson::object>() ||
+      (schema.count("required") && !schema.at("required").is<picojson::array>())) {
+    return std::nullopt;
+  }
+  auto condition = ParsePropertyCondition(schema.at("if"));
+  if (!condition.has_value()) return std::nullopt;
+  const auto& name = condition->property;
+  const auto& properties = schema.at("properties").get<picojson::object>();
+  if (!properties.count(name) || !properties.at(name).is<picojson::object>()) return std::nullopt;
+  const auto& property = properties.at(name).get<picojson::object>();
+  for (const char* key : {"$ref", "anyOf", "oneOf", "allOf"}) {
+    if (property.count(key)) return std::nullopt;
+  }
+
+  std::unordered_set<std::string> types;
+  if (property.count("type") && !NormalizeTypeSet(property.at("type"), &types)) {
+    return std::nullopt;
+  }
+  const auto has_wrong_type = [&](const picojson::value& value) {
+    return !types.empty() && !FiniteValuesOverlapTypeSet({value}, types);
+  };
+
+  std::vector<picojson::value> domain;
+  bool is_finite = TryGetFiniteValues(property, &domain);
+  if (!is_finite && types == std::unordered_set<std::string>{"boolean"}) {
+    domain = {picojson::value(true), picojson::value(false)};
+    is_finite = true;
+  }
+  std::vector<picojson::value> matching;
+  std::vector<picojson::value> remaining;
+  if (is_finite) {
+    if (!std::all_of(domain.begin(), domain.end(), IsExactlyComparableValue)) return std::nullopt;
+    for (const auto& value : domain) {
+      if (has_wrong_type(value)) continue;
+      (ContainsValue(condition->values, value) ? matching : remaining).push_back(value);
+    }
+  } else {
+    // An integer n can also be written n.0 unless the property is limited to integers.
+    const bool allows_fraction = types.empty() || types.count("number");
+    for (const auto& value : condition->values) {
+      if (has_wrong_type(value)) continue;
+      if (value.is<int64_t>() && allows_fraction) return std::nullopt;
+      matching.push_back(value);
+    }
+  }
+
+  std::vector<picojson::object> result;
+  for (const bool holds : {true, false}) {
+    const auto& values = holds ? matching : remaining;
+    const bool is_restricted = is_finite || holds;
+    const bool allows_absent =
+        holds == condition->holds_when_absent && !RequiresProperty(schema, name);
+    if (is_restricted && values.empty()) {
+      // Only an object without the property takes this branch, which properties cannot express.
+      if (allows_absent) return std::nullopt;
+      continue;
+    }
+    picojson::object branch = schema;
+    branch.erase("if");
+    branch.erase("then");
+    branch.erase("else");
+    if (is_restricted) {
+      auto restricted_property = property;
+      restricted_property.erase("const");
+      restricted_property["enum"] = picojson::value(picojson::array(values.begin(), values.end()));
+      auto branch_properties = properties;
+      branch_properties[name] = picojson::value(std::move(restricted_property));
+      branch["properties"] = picojson::value(std::move(branch_properties));
+    }
+    if (!allows_absent) AddRequired(&branch, name);
+    const char* keyword = holds ? "then" : "else";
+    if (schema.count(keyword)) {
+      if (schema.at(keyword) == picojson::value(false)) continue;
+      ApplyConditionalBranch(schema.at(keyword), can_parse, &branch);
+    }
+    result.push_back(std::move(branch));
+  }
+  return result;
+}
+
 /*!
  * \brief Parser for JSON Schema, converts JSON Schema to SchemaSpec intermediate representation.
  */
@@ -720,6 +963,7 @@ class SchemaParser {
   Result<TypeArraySpec, SchemaError> ParseTypeArray(
       const picojson::object& schema, const std::string& rule_name_hint
   );
+  Result<SchemaSpecVariant, SchemaError> ParseObjectOrConditional(const picojson::object& schema);
 
   std::string ComputeCacheKey(const picojson::value& schema);
 
@@ -928,7 +1172,7 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
         if (array_result.IsErr()) return ResultErr(std::move(array_result).UnwrapErr());
         result = SchemaSpec::Make(std::move(array_result).Unwrap(), cache_key, rule_name_hint);
       } else if (type == "object") {
-        auto obj_result = ParseObject(schema_obj);
+        auto obj_result = ParseObjectOrConditional(schema_obj);
         if (obj_result.IsErr()) return ResultErr(std::move(obj_result).UnwrapErr());
         result = SchemaSpec::Make(std::move(obj_result).Unwrap(), cache_key, rule_name_hint);
       } else {
@@ -939,7 +1183,7 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
     }
   } else if (schema_obj.count("properties") || schema_obj.count("additionalProperties") ||
              schema_obj.count("unevaluatedProperties")) {
-    auto obj_result = ParseObject(schema_obj);
+    auto obj_result = ParseObjectOrConditional(schema_obj);
     if (obj_result.IsErr()) return ResultErr(std::move(obj_result).UnwrapErr());
     result = SchemaSpec::Make(std::move(obj_result).Unwrap(), cache_key, rule_name_hint);
   } else if (schema_obj.count("items") || schema_obj.count("prefixItems") ||
@@ -1552,6 +1796,35 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
     }
   }
   return ResultOk(std::move(spec));
+}
+
+Result<SchemaSpecVariant, SchemaError> SchemaParser::ParseObjectOrConditional(
+    const picojson::object& schema
+) {
+  auto branches = TryExpandConditional(schema, [this](const picojson::value& property) {
+    return Parse(property, "property").IsOk();
+  });
+  if (!branches.has_value()) {
+    auto object_result = ParseObject(schema);
+    if (object_result.IsErr()) return ResultErr(std::move(object_result).UnwrapErr());
+    return ResultOk(SchemaSpecVariant(std::move(object_result).Unwrap()));
+  }
+  AnyOfSpec spec;
+  for (const auto& branch : branches.value()) {
+    auto branch_result =
+        Parse(picojson::value(branch), "case_" + std::to_string(spec.options.size()));
+    if (branch_result.IsOk()) {
+      spec.options.push_back(std::move(branch_result).Unwrap());
+    } else if (branch_result.ErrRef().Type() != SchemaErrorType::kUnsatisfiableSchema) {
+      return ResultErr(std::move(branch_result).UnwrapErr());
+    }
+  }
+  if (spec.options.empty()) {
+    return ResultErr<SchemaError>(
+        SchemaErrorType::kUnsatisfiableSchema, "No branch of if/then/else can be satisfied"
+    );
+  }
+  return ResultOk(SchemaSpecVariant(std::move(spec)));
 }
 
 Result<ConstSpec, SchemaError> SchemaParser::ParseConst(const picojson::object& schema) {

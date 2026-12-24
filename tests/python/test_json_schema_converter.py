@@ -4271,5 +4271,129 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+CONDITIONAL_PROPERTIES = {
+    "kind": {"enum": ["checked", "other"]},
+    "value": {"type": "integer"},
+    "reason": {"type": "string"},
+}
+IF_CHECKED = {"properties": {"kind": {"const": "checked"}}}
+
+
+def conditional_schema(**keywords):
+    return {
+        "type": "object",
+        "properties": CONDITIONAL_PROPERTIES,
+        "required": ["kind"],
+        "additionalProperties": False,
+        **keywords,
+    }
+
+
+def check_conditional(schema, accepted, rejected, **kwargs):
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema), **kwargs)
+    for instance in accepted:
+        assert _is_grammar_accept_string(grammar, json.dumps(instance)), instance
+    for instance in rejected:
+        assert not _is_grammar_accept_string(grammar, json.dumps(instance)), instance
+
+
+@pytest.mark.parametrize("any_order", [False, True])
+@pytest.mark.parametrize("kind", [{"enum": ["checked", "other"]}, {"type": "string"}])
+def test_if_then_else_required(kind, any_order):
+    check_conditional(
+        conditional_schema(
+            properties={**CONDITIONAL_PROPERTIES, "kind": kind},
+            **{"if": IF_CHECKED, "then": {"required": ["value"]}, "else": {"required": ["reason"]}},
+        ),
+        accepted=[
+            {"kind": "checked", "value": 1},
+            {"kind": "checked", "value": 1, "reason": "x"},
+            {"kind": "other", "reason": "x"},
+        ],
+        rejected=[{"kind": "checked"}, {"kind": "other"}, {"kind": "other", "value": 1}],
+        any_order=any_order,
+    )
+
+
+@pytest.mark.parametrize(
+    "condition,without_kind_accepted",
+    # "properties" does not constrain an absent property, so the first condition holds without it.
+    [(IF_CHECKED, {"value": 1}), ({**IF_CHECKED, "required": ["kind"]}, {"reason": "x"})],
+)
+def test_if_then_else_property_absent(condition, without_kind_accepted):
+    without_kind = [{"value": 1}, {"reason": "x"}]
+    check_conditional(
+        conditional_schema(
+            required=[],
+            **{"if": condition, "then": {"required": ["value"]}, "else": {"required": ["reason"]}},
+        ),
+        accepted=[without_kind_accepted, {"kind": "checked", "value": 1}],
+        rejected=[i for i in without_kind if i != without_kind_accepted] + [{"kind": "checked"}],
+    )
+
+
+@pytest.mark.parametrize(
+    "keywords,accepted,rejected",
+    [
+        (
+            {"then": {"required": ["value"]}},
+            [{"kind": "checked", "value": 1}, {"kind": "other"}],
+            [{"kind": "checked"}],
+        ),
+        (
+            {"else": {"required": ["reason"]}},
+            [{"kind": "checked"}, {"kind": "other", "reason": "x"}],
+            [{"kind": "other"}],
+        ),
+        ({"then": False}, [{"kind": "other"}], [{"kind": "checked"}]),
+        (
+            {"then": {"properties": {"value": {"minimum": 10}}}},
+            [{"kind": "checked", "value": 12}, {"kind": "checked"}, {"kind": "other", "value": 1}],
+            [{"kind": "checked", "value": 1}],
+        ),
+        # The object is closed, so no object can have the property that "then" requires.
+        ({"then": {"required": ["missing"]}}, [{"kind": "other"}], [{"kind": "checked"}]),
+        # An impossible optional property must not rule out the objects that leave it out.
+        (
+            {"then": {"properties": {"value": {"minimum": 5, "maximum": 1}}}},
+            [{"kind": "checked"}],
+            [],
+        ),
+    ],
+)
+def test_if_then_else_branch_keywords(keywords, accepted, rejected):
+    check_conditional(conditional_schema(**{"if": IF_CHECKED}, **keywords), accepted, rejected)
+
+
+def test_if_then_else_undeclared_required():
+    schema = conditional_schema(**{"if": IF_CHECKED, "then": {"required": ["note"]}})
+    schema["additionalProperties"] = {"type": "string"}
+    check_conditional(
+        schema,
+        accepted=[{"kind": "checked", "note": "x"}, {"kind": "other"}],
+        rejected=[{"kind": "checked"}, {"kind": "checked", "note": 1}],
+    )
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        True,
+        {"required": ["value"]},
+        {"properties": {"kind": {"pattern": "^c"}}},
+        {"properties": {"kind": {"const": "checked"}, "value": {"const": 1}}},
+        {"properties": {"unknown": {"const": 1}}},
+        # The grammar for "number" also accepts 1.0, which equals 1.
+        {"properties": {"amount": {"const": 1}}},
+    ],
+)
+def test_if_then_else_unsupported_condition_is_ignored(condition):
+    schema = conditional_schema(properties={**CONDITIONAL_PROPERTIES, "amount": {"type": "number"}})
+    conditional = {**schema, "if": condition, "then": {"required": ["value"]}}
+    assert str(xgr.Grammar.from_json_schema(json.dumps(conditional))) == str(
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+    )
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)
