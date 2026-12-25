@@ -52,5 +52,63 @@ TEST(JSONTest, JSONSchemaCarriageReturnWhitespaceModes) {
   EXPECT_FALSE(MatchesEntireString(capped, "{\r\n\r\"value\": 3}"));
 }
 
+TEST(JSONTest, FormatIPv4RejectsLeadingZeros) {
+  constexpr const char* kSchema = R"({"type": "string", "format": "ipv4"})";
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  for (bool strict_mode : {true, false}) {
+    auto compiled = compiler.CompileJSONSchema(
+        kSchema, /*any_whitespace=*/true, std::nullopt, std::nullopt, strict_mode
+    );
+    EXPECT_TRUE(MatchesEntireString(compiled, R"("0.0.0.0")"));
+    EXPECT_TRUE(MatchesEntireString(compiled, R"("10.0.0.255")"));
+    EXPECT_TRUE(MatchesEntireString(compiled, R"("192.168.1.1")"));
+    EXPECT_TRUE(MatchesEntireString(compiled, R"("255.255.255.255")"));
+
+    EXPECT_FALSE(MatchesEntireString(compiled, R"("00.00.00.00")"));
+    EXPECT_FALSE(MatchesEntireString(compiled, R"("000.000.000.000")"));
+    EXPECT_FALSE(MatchesEntireString(compiled, R"("004.93.92.89")"));
+    EXPECT_FALSE(MatchesEntireString(compiled, R"("01.2.3.4")"));
+    EXPECT_FALSE(MatchesEntireString(compiled, R"("192.168.01.1")"));
+    EXPECT_FALSE(MatchesEntireString(compiled, R"("256.0.0.1")"));
+  }
+}
+
+TEST(JSONTest, FormatDateAndDateTimeValidateCalendarDates) {
+  constexpr const char* kDateSchema = R"({"type": "string", "format": "date"})";
+  constexpr const char* kDateTimeSchema = R"({"type": "string", "format": "date-time"})";
+  GrammarCompiler compiler(TokenizerInfo(std::vector<std::string>{}), 1, false);
+  for (bool strict_mode : {true, false}) {
+    auto date_compiled = compiler.CompileJSONSchema(
+        kDateSchema, /*any_whitespace=*/true, std::nullopt, std::nullopt, strict_mode
+    );
+    EXPECT_TRUE(MatchesEntireString(date_compiled, R"("0000-02-29")"));
+    EXPECT_TRUE(MatchesEntireString(date_compiled, R"("2000-02-29")"));
+    EXPECT_TRUE(MatchesEntireString(date_compiled, R"("2024-02-29")"));
+    EXPECT_TRUE(MatchesEntireString(date_compiled, R"("2025-02-28")"));
+    EXPECT_TRUE(MatchesEntireString(date_compiled, R"("2025-04-30")"));
+    EXPECT_TRUE(MatchesEntireString(date_compiled, R"("2025-01-31")"));
+
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-02-29")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("1900-02-29")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2100-02-29")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-02-30")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-02-31")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-04-31")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-06-31")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-09-31")"));
+    EXPECT_FALSE(MatchesEntireString(date_compiled, R"("2025-11-31")"));
+
+    auto dt_compiled = compiler.CompileJSONSchema(
+        kDateTimeSchema, /*any_whitespace=*/true, std::nullopt, std::nullopt, strict_mode
+    );
+    EXPECT_TRUE(MatchesEntireString(dt_compiled, R"("2024-02-29T12:00:00Z")"));
+    EXPECT_TRUE(MatchesEntireString(dt_compiled, R"("2000-02-29T23:59:60.5+02:00")"));
+    EXPECT_FALSE(MatchesEntireString(dt_compiled, R"("2025-02-30T12:00:00Z")"));
+    EXPECT_FALSE(MatchesEntireString(dt_compiled, R"("2025-02-29T12:00:00Z")"));
+    EXPECT_FALSE(MatchesEntireString(dt_compiled, R"("1900-02-29T12:00:00Z")"));
+    EXPECT_FALSE(MatchesEntireString(dt_compiled, R"("2025-04-31T12:00:00Z")"));
+  }
+}
+
 }  // namespace
 }  // namespace xgrammar

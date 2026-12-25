@@ -2543,12 +2543,23 @@ def test_email_format(instance: str, accepted: bool):
 
 instance__accepted__test_date_format = [
     (r"0000-01-01", True),
+    (r"0000-02-29", True),
+    (r"2000-02-29", True),
+    (r"2024-02-29", True),
     (r"9999-12-31", True),
     (r"10-01-01", False),
     (r"2025-00-01", False),
     (r"2025-13-01", False),
     (r"2025-01-00", False),
     (r"2025-01-32", False),
+    (r"2025-02-29", False),
+    (r"1900-02-29", False),
+    (r"2100-02-29", False),
+    (r"2025-02-30", False),
+    (r"2025-04-31", False),
+    (r"2025-06-31", False),
+    (r"2025-09-31", False),
+    (r"2025-11-31", False),
 ]
 
 
@@ -2595,6 +2606,8 @@ def test_time_format(instance: str, accepted: bool):
 
 instance__accepted__test_date_time_format = [
     (r"2024-05-19T14:23:45Z", True),
+    (r"2024-02-29T12:00:00Z", True),
+    (r"2000-02-29T12:00:00Z", True),
     (r"2019-11-30T08:15:27+05:30", True),
     (r"2030-02-01T22:59:59-07:00", True),
     (r"2021-07-04T00:00:00.123456Z", True),
@@ -2605,6 +2618,10 @@ instance__accepted__test_date_time_format = [
     (r"2023-02-2010:59:59Z", False),
     (r"2021-11-05T24:00:00+05:30", False),
     (r"2022-08-20T12:61:10-03:00", False),
+    (r"2025-02-30T12:00:00Z", False),
+    (r"2025-02-29T12:00:00Z", False),
+    (r"1900-02-29T12:00:00Z", False),
+    (r"2025-04-31T12:00:00Z", False),
 ]
 
 
@@ -2715,9 +2732,14 @@ def test_ipv6_format(instance: str, accepted: bool):
 
 
 instance__accepted__test_ipv4_format = [
-    # (r"0.0.0.0", True),
-    (r"00.00.00.00", True),
-    (r"000.000.000.000", True),
+    (r"0.0.0.0", True),
+    (r"10.0.0.255", True),
+    (r"192.168.0.1", True),
+    (r"00.00.00.00", False),
+    (r"000.000.000.000", False),
+    (r"004.93.92.89", False),
+    (r"01.2.3.4", False),
+    (r"192.168.01.1", False),
     (r"255.255.255.255", True),
     (r"1", False),
     (r"1.", False),
