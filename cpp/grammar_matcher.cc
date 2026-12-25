@@ -26,6 +26,7 @@
 #include "compiled_grammar_impl.h"
 #include "earley_parser.h"
 #include "grammar_impl.h"
+#include "matcher_work.h"
 #include "support/dynamic_bitset.h"
 #include "support/encoding.h"
 #include "support/int_set.h"
@@ -703,6 +704,7 @@ class GrammarMatcher::Impl : public EarleyParser {
    * bytes in order. Used for the byte-by-byte advance paths. */
   void AppendPerByteRows(const std::string& bytes) {
     for (char c : bytes) {
+      MatcherWork::Charge();
       accepted_bytes_.push_back(static_cast<uint8_t>(c));
       row_byte_end_.push_back(static_cast<int64_t>(accepted_bytes_.size()));
     }
@@ -925,6 +927,7 @@ bool GrammarMatcher::Impl::CanForceCompleteWithoutMarker(
 
   std::unordered_set<int> next_states;
   for (int64_t offset = progress.end_byte; offset < end && !progress.states.empty(); ++offset) {
+    MatcherWork::Charge();
     uint8_t byte =
         offset < static_cast<int64_t>(accepted_bytes_.size())
             ? accepted_bytes_[offset]
@@ -955,6 +958,7 @@ bool GrammarMatcher::Impl::ApplyBudgetEnforcement(bool debug_print) {
   tmp_accept_stop_token_ = IsCompleted();
 
   for (const auto& state : latest_states) {
+    MatcherWork::Charge();
     if (!IsExpiredState(state)) {
       EnqueueWithoutProcessing(state);
       continue;
@@ -970,9 +974,11 @@ bool GrammarMatcher::Impl::ApplyBudgetEnforcement(bool debug_print) {
   }
 
   for (const auto& state : force_completed_states) {
+    MatcherWork::Charge();
     Complete(state, debug_print, /*marker_present=*/false);
   }
   while (!tmp_process_state_queue_.empty()) {
+    MatcherWork::Charge();
     const auto state = std::move(tmp_process_state_queue_.front());
     tmp_process_state_queue_.pop();
     auto [scanable, completable] = Predict(state, debug_print);
@@ -990,6 +996,7 @@ bool GrammarMatcher::Impl::ApplyBudgetEnforcement(bool debug_print) {
   bool any_expired = false;
   bool any_alive = false;
   for (const auto& state : tmp_states_to_be_added_) {
+    MatcherWork::Charge();
     if (IsExpiredState(state)) {
       any_expired = true;
     } else {
@@ -1042,6 +1049,7 @@ bool GrammarMatcher::Impl::ApplyCharacterBudgetEnforcement(bool debug_print) {
   tmp_accept_stop_token_ = IsCompleted();
 
   for (const auto& state : latest_states) {
+    MatcherWork::Charge();
     if (!IsCharExpiredState(state)) {
       EnqueueWithoutProcessing(state);
       continue;
@@ -1057,9 +1065,11 @@ bool GrammarMatcher::Impl::ApplyCharacterBudgetEnforcement(bool debug_print) {
   }
 
   for (const auto& state : force_completed_states) {
+    MatcherWork::Charge();
     Complete(state, debug_print, /*marker_present=*/false);
   }
   while (!tmp_process_state_queue_.empty()) {
+    MatcherWork::Charge();
     const auto state = std::move(tmp_process_state_queue_.front());
     tmp_process_state_queue_.pop();
     auto [scanable, completable] = Predict(state, debug_print);
@@ -1077,6 +1087,7 @@ bool GrammarMatcher::Impl::ApplyCharacterBudgetEnforcement(bool debug_print) {
   bool any_expired = false;
   bool any_alive = false;
   for (const auto& state : tmp_states_to_be_added_) {
+    MatcherWork::Charge();
     if (IsCharExpiredState(state)) {
       any_expired = true;
     } else {
@@ -1113,8 +1124,10 @@ bool GrammarMatcher::Impl::ApplyCharacterBudgetEnforcement(bool debug_print) {
 bool GrammarMatcher::Impl::ApplyCharacterBudgetEnforcementToFixedPoint(bool debug_print) {
   bool applied_any = false;
   for (int32_t iteration = 0; iteration <= grammar_->NumRules(); ++iteration) {
+    MatcherWork::Charge();
     bool has_expired_state = false;
     for (const auto& state : scanable_state_history_[scanable_state_history_.size() - 1]) {
+      MatcherWork::Charge();
       if (IsCharExpiredState(state)) {
         has_expired_state = true;
         break;
@@ -1138,6 +1151,7 @@ bool GrammarMatcher::Impl::AdvanceWithCharacterBudget(uint8_t byte, bool debug_p
 
   bool has_expired_state = false;
   for (const auto& state : scanable_state_history_[scanable_state_history_.size() - 1]) {
+    MatcherWork::Charge();
     if (IsCharExpiredState(state)) {
       has_expired_state = true;
       break;
@@ -1185,6 +1199,7 @@ bool GrammarMatcher::Impl::AdvanceAtomicTokenWithCharacterBudget(
   bool crosses_budget = false;
   if (has_char_budget_rules_ && token_char_count > 0) {
     for (const auto& state : scanable_state_history_[scanable_state_history_.size() - 1]) {
+      MatcherWork::Charge();
       has_expired_state = has_expired_state || IsCharExpiredState(state);
       crosses_budget =
           crosses_budget || (state.char_budget_deadline >= 0 &&
@@ -1236,6 +1251,7 @@ std::optional<float> GrammarMatcher::Impl::GetTemperature() const {
   std::optional<float> syntax_temperature = std::nullopt;
   bool has_temperature_conflict = false;
   for (const auto& state : GetLatestScanableStates()) {
+    MatcherWork::Charge();
     if (state.active_temperature_rule_id == -1) {
       continue;
     }
@@ -1327,6 +1343,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   if (has_budget_rules_ && !enforce_budget) {
     const auto& row = scanable_state_history_[scanable_state_history_.size() - 1];
     for (const auto& state : row) {
+      MatcherWork::Charge();
       if (IsExpiredState(state)) {
         consumed_past_deadline = true;
         break;
@@ -1337,6 +1354,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   if (debug_print) {
     std::string states_str;
     for (const auto& state : GetLatestScanableStates()) {
+      MatcherWork::Charge();
       states_str += "  " + state.ToString() + "\n";
     }
     XGRAMMAR_LOG(INFO) << "Accepting token id " << token_id << ", string: \""
@@ -1361,6 +1379,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   int32_t token_char_count = 0;
   if (has_char_budget_rules_) {
     for (uint8_t byte : token) {
+      MatcherWork::Charge();
       token_char_count += StartsUTF8Codepoint(byte);
     }
   }
@@ -1424,6 +1443,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
   int pos = 0;
   bool byte_path_success = true;
   for (auto char_value : token) {
+    MatcherWork::Charge();
     bool accepted = has_char_budget_rules_
                         ? AdvanceWithCharacterBudget(static_cast<uint8_t>(char_value), debug_print)
                         : Advance(static_cast<uint8_t>(char_value), debug_print);
@@ -1510,6 +1530,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
       std::vector<ParserState> merged = byte_states;
       StateEqualForParsing state_eq;
       for (auto& s : atomic_states) {
+        MatcherWork::Charge();
         if (s.rule_start_pos == size_before_token) {
           s.rule_start_pos = merged_pos;
         }
@@ -1531,6 +1552,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
       PopLastStates(1);
 
       for (auto& cs : atomic_completable) {
+        MatcherWork::Charge();
         if (cs.second.rule_start_pos == size_before_token) {
           cs.second.rule_start_pos = merged_pos;
         }
@@ -1542,6 +1564,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
       }
 
       for (auto event : atomic_capture_row) {
+        MatcherWork::Charge();
         // In the atomic path, the after-token position was size_before_token; in the byte path
         // it is the row being re-pushed. Remap events that started at the after-token position
         // (empty spans) so that they stay empty in the byte-path numbering.
@@ -1552,6 +1575,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
           event.occurrence_start_pos = rule_id_to_completable_states_.size();
         }
         for (auto& target : event.stop_capture_targets) {
+          MatcherWork::Charge();
           if (target.start_pos == size_before_token) {
             target.start_pos = rule_id_to_completable_states_.size();
           }
@@ -1572,6 +1596,7 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
           existing->hidden_stop_bytes =
               std::max(existing->hidden_stop_bytes, event.hidden_stop_bytes);
           for (const auto& target : event.stop_capture_targets) {
+            MatcherWork::Charge();
             if (std::find(
                     existing->stop_capture_targets.begin(),
                     existing->stop_capture_targets.end(),
@@ -1648,6 +1673,7 @@ bool GrammarMatcher::Impl::AcceptString(const std::string& input_str, bool debug
   }
   int accepted_cnt = 0;
   for (auto char_value : input_str) {
+    MatcherWork::Charge();
     bool accepted = has_char_budget_rules_
                         ? AdvanceWithCharacterBudget(static_cast<uint8_t>(char_value), debug_print)
                         : Advance(static_cast<uint8_t>(char_value), debug_print);
@@ -1715,6 +1741,7 @@ std::string GrammarMatcher::Impl::PrintBitmask(
   auto bitset =
       DynamicBitset(tokenizer_info.GetVocabSize(), reinterpret_cast<uint32_t*>(bitmask_data_ptr));
   for (int i = 0; i < tokenizer_info.GetVocabSize(); ++i) {
+    MatcherWork::Charge();
     if (bitset[i]) {
       accepted_ids.push_back(i);
     } else {
@@ -1751,6 +1778,7 @@ bool GrammarMatcher::Impl::FillNextTokenBitmask(
     bool any_alive = false;
     bool can_force_close_without_marker = false;
     for (const auto& state : row) {
+      MatcherWork::Charge();
       if (IsExpiredState(state)) {
         any_expired = true;
         can_force_close_without_marker =
@@ -1805,6 +1833,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   switch (adaptive_token_mask.store_type) {
     case StoreType::kAccepted:
       for (int32_t index : adaptive_token_mask.accepted_indices) {
+        MatcherWork::Charge();
         if (token_char_counts[index] <= remaining_chars) {
           tmp_accepted_bitset_.Set(vocab[index].first, true);
         } else {
@@ -1814,6 +1843,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
       break;
     case StoreType::kAcceptedBitset:
       for (int32_t index = 0; index < static_cast<int32_t>(vocab.size()); ++index) {
+        MatcherWork::Charge();
         int32_t token_id = vocab[index].first;
         if (!adaptive_token_mask.accepted_bitset[token_id]) {
           continue;
@@ -1834,6 +1864,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
       );
       std::sort(blocked.begin(), blocked.end());
       for (int32_t index = 0; index < static_cast<int32_t>(vocab.size()); ++index) {
+        MatcherWork::Charge();
         if (token_char_counts[index] <= remaining_chars) {
           if (!std::binary_search(blocked.begin(), blocked.end(), index)) {
             tmp_accepted_bitset_.Set(vocab[index].first, true);
@@ -1869,6 +1900,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   std::vector<int32_t> byte_rejected_tokens;
 
   for (int32_t index : tokens_to_check) {
+    MatcherWork::Charge();
     const std::string& token = vocab[index].second;
     int32_t common_prefix_length = 0;
     if (previous_index >= 0) {
@@ -1890,6 +1922,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
     bool accepted = !token.empty();
     int32_t matched_size = common_prefix_length;
     for (; matched_size < static_cast<int32_t>(token.size()); ++matched_size) {
+      MatcherWork::Charge();
       if (!AdvanceWithCharacterBudget(static_cast<uint8_t>(token[matched_size]))) {
         accepted = false;
         break;
@@ -1907,6 +1940,7 @@ void GrammarMatcher::Impl::FillBitmaskForCharBudgetBoundary(
   PopLastStates(scanable_state_history_.size() - initial_state_history_size + 1);
 
   for (int32_t index : byte_rejected_tokens) {
+    MatcherWork::Charge();
     PushStatesToCheck(all_latest_states, all_latest_completed);
     temporary_input_start_row_ = scanable_state_history_.size() - 1;
     temporary_input_bytes_.clear();
@@ -1936,6 +1970,7 @@ static std::optional<RepeatEdgeRef> GetRepeatEdgeInfo(
     return std::nullopt;
   }
   for (const auto& edge : rule_fsm->GetFsm().GetFsm().GetEdges(state.element_id)) {
+    MatcherWork::Charge();
     if (!edge.IsRepeatRef()) {
       continue;
     }
@@ -1960,6 +1995,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   // FillNextTokenBitmask process, which can lead to undefined behavior.
   std::vector<ParserState> latest_states;
   for (const auto& state : scanable_state_history_[scanable_state_history_.size() - 1]) {
+    MatcherWork::Charge();
     if (skip_expired && IsExpiredState(state)) {
       continue;
     }
@@ -1986,6 +2022,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   std::vector<std::pair<ParserState, const AdaptiveTokenMask*>> latest_states_with_masks;
 
   for (const auto& state : latest_states) {
+    MatcherWork::Charge();
     const AdaptiveTokenMask* adaptive_token_mask_pointer =
         &compiled_grammar_->GetAdaptiveTokenMask(state);
     const auto& adaptive_token_mask = *adaptive_token_mask_pointer;
@@ -2001,6 +2038,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
       tmp_accepted_bitset_ |= adaptive_token_mask.accepted_bitset;
     } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
       for (auto idx : adaptive_token_mask.accepted_indices) {
+        MatcherWork::Charge();
         tmp_accepted_bitset_.Set(sorted_decoded_vocab[idx].first, true);
       }
     }
@@ -2039,6 +2077,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
         const int32_t budget = info->Upper() - parent_state.repeat_count;
         remaining = std::max(remaining, budget);
         for (const auto& [num_repetitions, token_id] : adaptive_token_mask.repeat_exit_tokens) {
+          MatcherWork::Charge();
           if (num_repetitions <= budget &&
               parent_state.repeat_count + num_repetitions >= info->Lower()) {
             tmp_accepted_bitset_.Set(token_id, true);
@@ -2058,6 +2097,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
 
   const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
   for (const auto& [state, adaptive_token_mask_pointer] : latest_states_with_masks) {
+    MatcherWork::Charge();
     const auto& adaptive_token_mask = *adaptive_token_mask_pointer;
 
     // For each ParserState, we will check every uncertain token and put them into the accepted or
@@ -2092,6 +2132,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
     int last_rejected_uncertain_range = 0;
     const auto& uncertain_indices = adaptive_token_mask.uncertain_indices;
     for (auto token_it = uncertain_indices.begin(); token_it != uncertain_indices.end();) {
+      MatcherWork::Charge();
       const auto cur_token_idx = *token_it++;
       // Check if the current token is already accepted. If it is, we can skip it.
       if (tmp_accepted_bitset_[sorted_decoded_vocab[cur_token_idx].first]) {
@@ -2141,6 +2182,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
       // Step 2.2. Find if the current token is accepted or rejected.
       if (accepted) {
         for (int j = prev_matched_size; j < static_cast<int>(cur_token.size()); ++j) {
+          MatcherWork::Charge();
           bool byte_accepted = has_char_budget_rules_
                                    ? AdvanceWithCharacterBudget(static_cast<uint8_t>(cur_token[j]))
                                    : Advance(static_cast<uint8_t>(cur_token[j]));
@@ -2711,6 +2753,7 @@ void GrammarMatcher::Impl::SetTokenBitmask(
 
     if (allow_special_token) {
       for (int id : tokenizer_info_.GetSpecialTokenIds()) {
+        MatcherWork::Charge();
         next_token_bitset.Set(id, true);
       }
     }
@@ -2719,6 +2762,7 @@ void GrammarMatcher::Impl::SetTokenBitmask(
     next_token_bitset.Set();
 
     for (auto i : rejected_indices) {
+      MatcherWork::Charge();
       auto id = sorted_decoded_vocab[i].first;
       if (!accepted_bitset[id]) {
         next_token_bitset.Set(id, false);
@@ -2726,6 +2770,7 @@ void GrammarMatcher::Impl::SetTokenBitmask(
     }
     if (!allow_special_token) {
       for (int id : tokenizer_info_.GetSpecialTokenIds()) {
+        MatcherWork::Charge();
         next_token_bitset.Set(id, false);
       }
     }
@@ -2734,6 +2779,7 @@ void GrammarMatcher::Impl::SetTokenBitmask(
   // Apply their policy after constructing either mask representation: a stop signal is allowed
   // after completion in normal mode; stop-token content must itself complete the grammar.
   for (int id : stop_token_ids_) {
+    MatcherWork::Charge();
     bool allowed_as_signal = !terminate_without_stop_token_ && can_reach_end;
     next_token_bitset.Set(id, allowed_as_signal || CanAcceptStopTokenAsTerminal(id));
   }

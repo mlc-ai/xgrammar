@@ -204,6 +204,16 @@ def apply_token_bitmask_inplace(
         )
 
 
+class MatcherWorkExhausted(RuntimeError):
+    """Discard the matcher and any mask row from the interrupted operation."""
+
+
+def _limited_result(result: int) -> bool:
+    if result == -1:
+        raise MatcherWorkExhausted("Matcher work limit exhausted")
+    return bool(result)
+
+
 class GrammarMatcher(XGRObject):
     """Match the output of the LLM to the specified grammar, then generate the mask for the next
     token. This is the core class in the grammar-guided generation.
@@ -276,6 +286,25 @@ class GrammarMatcher(XGRObject):
                 max_rollback_tokens,
                 None if default_temperature is None else float(default_temperature),
             )
+        )
+
+    def accept_token_limited(self, token_id: int, *, work_limit: int) -> bool:
+        """Accept one token with a fresh nonnegative native checkpoint allowance.
+
+        Returns the same boolean as accept_token. A zero allowance stops at entry.
+        On MatcherWorkExhausted discard the matcher. Checkpoints are implementation
+        dependent and do not bound elapsed time or memory use."""
+        return _limited_result(self._handle.accept_token_limited(token_id, work_limit))
+
+    def fill_next_token_bitmask_limited(
+        self, bitmask: ArrayLike, index: int = 0, *, work_limit: int
+    ) -> bool:
+        """Fill one row with the same allowance semantics as accept_token_limited.
+
+        On MatcherWorkExhausted discard the entire destination row and matcher.
+        A normal False return retains the meaning of fill_next_token_bitmask."""
+        return _limited_result(
+            self._handle.fill_next_token_bitmask_limited(bitmask, index, work_limit)
         )
 
     def accept_token(self, token_id: int, *, debug_print: bool = False) -> bool:
