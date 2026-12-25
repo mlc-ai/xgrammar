@@ -154,6 +154,12 @@ class GrammarCompiler(XGRObject):
             )
         )
 
+    def set_mask_batch_size(self, mask_batch_size: int) -> None:
+        """Set the number of scanable states sharing one parser during eager mask generation."""
+        if mask_batch_size < 1:
+            raise ValueError("mask_batch_size must be positive")
+        self._handle.set_mask_batch_size(mask_batch_size)
+
     def compile_json_schema(
         self,
         schema: Union[str, Type[BaseModel], Dict[str, Any]],

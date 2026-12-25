@@ -73,6 +73,9 @@ class GrammarCompiler {
       bool enable_dynamic_compilation = false
   );
 
+  /*! \brief Set the number of scanable states sharing one parser during eager mask generation. */
+  void SetMaskBatchSize(std::size_t mask_batch_size);
+
   /*! \brief Get the compiled grammar for a JSON schema string. */
   CompiledGrammar CompileJSONSchema(
       const std::string& schema,
