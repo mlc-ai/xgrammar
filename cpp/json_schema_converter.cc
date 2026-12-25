@@ -4468,26 +4468,69 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
   );
 }
 
+static bool IsDeepSeekContainer(const ObjectSpec::Property& prop) {
+  auto is_container = [](const SchemaSpecPtr& schema) {
+    return std::holds_alternative<ObjectSpec>(schema->spec) ||
+           std::holds_alternative<ArraySpec>(schema->spec);
+  };
+  if (is_container(prop.schema)) {
+    return true;
+  }
+  const auto* variants = std::get_if<AnyOfSpec>(&prop.schema->spec);
+  if (!variants || variants->options.size() != 2) {
+    return false;
+  }
+  const auto& a = variants->options[0];
+  const auto& b = variants->options[1];
+  return (is_container(a) && std::holds_alternative<NullSpec>(b->spec)) ||
+         (is_container(b) && std::holds_alternative<NullSpec>(a->spec));
+}
+
 int32_t XMLToolCallingConverter::GenerateObject(
     const ObjectSpec& spec, const std::string& rule_name, bool dummy_need_braces
 ) {
   nested_object_level_++;
   bool need_brace = nested_object_level_ > 1;
   auto result = JSONSchemaConverter::GenerateObject(spec, rule_name, need_brace);
-  // DeepSeek V4.1 may emit required parameters before earlier optional ones. Keep
-  // both stable orders at the XML boundary without relaxing key validation.
+  // Keep each alternative ordered so required keys and uniqueness are enforced.
   if (!need_brace && json_format_ == JSONFormat::kDeepSeekV41XML && !any_order_ &&
       !spec.required.empty()) {
     auto required = [&](const ObjectSpec::Property& prop) {
       return spec.required.count(prop.name) != 0;
     };
-    if (!std::is_partitioned(spec.properties.begin(), spec.properties.end(), required)) {
+    auto scalar = [](const ObjectSpec::Property& prop) { return !IsDeepSeekContainer(prop); };
+    const auto& props = spec.properties;
+    auto optional = std::find_if_not(props.begin(), props.end(), required);
+    bool required_first = std::none_of(optional, props.end(), required);
+    if (!required_first || !std::is_partitioned(optional, props.end(), scalar)) {
       auto reordered = spec;
-      std::stable_partition(reordered.properties.begin(), reordered.properties.end(), required);
-      auto alternative = JSONSchemaConverter::GenerateObject(
-          reordered, rule_name + "_required_first", /*need_braces=*/false
-      );
-      result = Choice({result, alternative});
+      auto& params = reordered.properties;
+      std::vector<int32_t> choices{result};
+      auto add_order = [&](const char* suffix) {
+        choices.push_back(
+            JSONSchemaConverter::GenerateObject(
+                reordered, rule_name + suffix, /*need_braces=*/false
+            )
+        );
+      };
+      auto start = std::stable_partition(params.begin(), params.end(), required);
+      if (!required_first) {
+        add_order("_required_first");
+      }
+
+      // The model can emit one later scalar (e.g. size) or all remaining scalars
+      // before the optional objects and arrays. Preserve order within both groups.
+      auto first = std::find_if(start, params.end(), IsDeepSeekContainer);
+      auto next = std::find_if(first, params.end(), scalar);
+      if (next != params.end()) {
+        std::rotate(first, next, next + 1);
+        add_order("_early_scalar");
+        if (std::any_of(first + 1, params.end(), scalar)) {
+          std::stable_partition(first + 1, params.end(), scalar);
+          add_order("_containers_last");
+        }
+      }
+      result = Choice(choices);
     }
   }
   nested_object_level_--;
