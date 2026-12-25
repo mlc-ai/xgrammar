@@ -2314,8 +2314,8 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   std::map<std::vector<int64_t>, int32_t> repetition_cache_;
 
   /*!
-   * \brief The body rule of the counted repetitions of each character class, by its content and
-   * the byte after the repetition.
+   * \brief The body rule shared by counted repetitions of the same atom, keyed by its type,
+   * content and the byte after the repetition.
    */
   std::map<std::vector<int32_t>, int32_t> counted_body_rule_ids_;
 };
@@ -2397,6 +2397,7 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   int32_t grammar_expr_id = builder_->AddRuleRef(rule_id);
   const auto& ref_rule = base_grammar_->GetRule(rule_id);
   const auto& ref_rule_body = base_grammar_->GetGrammarExpr(ref_rule.body_expr_id);
+  bool counted = false;
   // Keep a delimited regex atom as a single repeat edge. Whether the mask
   // can use the fast path is decided on the final FSM, not the regex text.
   if (ref_rule_body.type == GrammarBuilder::GrammarExprType::kRegex && follow_byte_.has_value() &&
@@ -2406,12 +2407,10 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
       !ref_rule.temperature.has_value() && base_grammar_->GetSuffixStopInfo(rule_id) == nullptr) {
     auto empty = RegexFSMBuilder::MatchesEmpty(base_grammar_->GetRegexString(ref_rule_body));
     if (empty.IsOk() && !std::move(empty).Unwrap()) {
-      counted_repetition_ = true;
-      return builder_->AddRepeat(
-          rule_id,
-          static_cast<int32_t>(lower),
-          upper == -1 ? INT32_MAX : static_cast<int32_t>(upper)
-      );
+      // Ordinary references may give the original rule a derived lookahead that does not
+      // apply to repetitions. Give the counted edge its own body, as for character classes.
+      grammar_expr_id = builder_->AddGrammarExpr(ref_rule_body);
+      counted = true;
     }
   }
   // Keep the reference to budgeted, suffix/stop, lazy, and temperature rules: replacing it with
@@ -2442,7 +2441,6 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   // a repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
   // body flattener flattens that expansion but not a counted edge.
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
-  bool counted = false;
   if (repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
       repeated_expr[0] != 0 && follow_byte_.has_value() && *follow_byte_ < 0x80 &&
       !HasCharBudgetRules() && ((lower == 0 && upper != -1) || !HasLazyRules())) {
@@ -2489,19 +2487,22 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
   // The generic path below turns a counted repetition into an unrolled head plus a repeat tail
   // with a threshold-long lookahead, which keeps one leaf parser state alive per unrolled copy
   // while the matcher matches inside the repetition. The parser needs a finite upper bound, so
-  // INT32_MAX stands for an unbounded one. Counted repetitions of one character class followed by
+  // INT32_MAX stands for an unbounded one. Counted repetitions of the same atom followed by
   // the same byte share their body rule whatever their bounds, which the matcher reads from each
   // repeat edge, so the token data of PopulateRepeatInteriorBitsets is built once.
   if (counted) {
     const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
     std::vector<int32_t> body_key(repeated_expr.begin(), repeated_expr.end());
+    body_key.push_back(static_cast<int32_t>(repeated_expr.type));
     body_key.push_back(*follow_byte_);
     auto [it, inserted] = counted_body_rule_ids_.try_emplace(std::move(body_key), -1);
     if (inserted) {
-      it->second = builder_->AddRuleWithHint(
-          cur_rule_name + "_repeat",
-          builder_->AddChoices({builder_->AddSequence({grammar_expr_id})})
-      );
+      // A normalized regex is a rule body in its own right, not a sequence element.
+      const int32_t body_id =
+          repeated_expr.type == GrammarBuilder::GrammarExprType::kRegex
+              ? grammar_expr_id
+              : builder_->AddChoices({builder_->AddSequence({grammar_expr_id})});
+      it->second = builder_->AddRuleWithHint(cur_rule_name + "_repeat", body_id);
     }
     return builder_->AddRepeat(
         it->second,
