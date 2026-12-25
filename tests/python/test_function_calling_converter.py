@@ -3901,6 +3901,80 @@ def _deepseek_v4_1_parameter(name, value):
     )
 
 
+@pytest.mark.parametrize("required_first", [False, True])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_deepseek_v4_1_late_optional_containers(required_first, nullable):
+    query = {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    groups = {"type": "array", "items": {"type": "object"}}
+    if nullable:
+        query = {"anyOf": [query, {"type": "null"}]}
+        groups = {"anyOf": [{"type": "null"}, groups]}
+    props = {
+        "id": {"type": "integer"},
+        "query": query,
+        "groups": groups,
+        "size": {"type": "integer"},
+        "time": {"type": "integer"},
+    }
+    if not required_first:
+        props["id"] = props.pop("id")
+    schema = {
+        "type": "object",
+        "properties": props,
+        "required": ["id"],
+        "additionalProperties": False,
+    }
+    tag = StructuralTag(format=JSONSchemaFormat(json_schema=schema, style="deepseek_v4_1_xml"))
+    grammar = Grammar.from_structural_tag(tag)
+    values = {"id": 1, "query": {"a": 1, "b": 2}, "groups": [{"field": "x"}], "size": 0, "time": 2}
+
+    def accepts(order, **overrides):
+        args = {**values, **overrides}
+        output = "".join(_deepseek_v4_1_parameter(k, args[k]) for k in order)
+        return _is_grammar_accept_string(grammar, output)
+
+    assert accepts(props)
+    assert accepts(values)
+    assert accepts(["id"])
+    assert accepts(["id", "size", "time", "query", "groups"])
+    interleaved = ["id", "size", "query", "groups", "time"]
+    assert accepts(interleaved)
+    assert accepts(interleaved, query=None, groups=None) == nullable
+    assert not accepts(interleaved[1:])
+    assert not accepts(interleaved + ["size"])
+    assert not accepts(["id", "size", "query", "query"])
+    assert not accepts(["id", "size", "groups", "query"])
+    assert not accepts(interleaved, query={"b": 2, "a": 1})
+    assert not accepts(interleaved, groups={})
+
+
+def test_deepseek_v4_1_stable_required_first_parameters():
+    schema = {
+        "type": "object",
+        "properties": {key: {"type": "integer"} for key in "abcd"},
+        "required": ["d", "b"],
+        "additionalProperties": False,
+    }
+    tag = StructuralTag(format=JSONSchemaFormat(json_schema=schema, style="deepseek_v4_1_xml"))
+    grammar = Grammar.from_structural_tag(tag)
+
+    def accepts(keys, value=1):
+        output = "".join(_deepseek_v4_1_parameter(key, value) for key in keys)
+        return _is_grammar_accept_string(grammar, output)
+
+    # The required list is deliberately reversed. Both groups keep declaration order.
+    for keys in ("abcd", "bdac", "bd", "bdc", "abd"):
+        assert accepts(keys), keys
+    for keys in ("", "abc", "acd", "bdb", "bdaa", "bdx", "dbac", "bdca"):
+        assert not accepts(keys), keys
+    assert not accepts("bd", True)
+
+
 @pytest.mark.parametrize("keyword", ["const", "enum"])
 @pytest.mark.parametrize("any_order", [False, True])
 @pytest.mark.parametrize("value", [{}, {"s": "hello"}, {"z": None, "a": {"s": [1, "x"]}}])

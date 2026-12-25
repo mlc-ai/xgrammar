@@ -61,7 +61,9 @@ class JSONSchemaFormat(BaseModel):
     """Whether object properties may appear in any order.
 
     - False (default): properties follow the schema's declared order, fully validated (required
-      keys present, no duplicates).
+      keys present, no duplicates). For ``deepseek_v4_1_xml``, top-level parameters may also
+      appear with required keys first. In that order, optional objects and arrays may follow
+      the first later scalar or all later scalars. Each group keeps its declaration order.
     - True: properties may appear in any order. Every entry must be a permitted key with a value
       matching that key's schema. When the object has at most 8 required keys and no
       ``maxProperties``, each required key must appear exactly once, while optional and additional
