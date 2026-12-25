@@ -16,11 +16,13 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include "../grammar_functor.h"
 #include "../json_schema_converter.h"
+#include "../matcher_work.h"
 #include "../regex_converter.h"
 #include "../support/encoding.h"
 #include "../support/utils.h"
@@ -240,7 +242,35 @@ class GrammarCompilerObj : public ffi::Object {
 
 class GrammarMatcherObj : public ffi::Object {
  public:
-  GrammarMatcher value;
+  std::optional<GrammarMatcher> value;
+
+  const GrammarMatcher& GetMatcher() const {
+    if (!value) {
+      TVM_FFI_THROW(RuntimeError) << "Matcher discarded after work exhaustion";
+    }
+    return *value;
+  }
+
+  GrammarMatcher& GetMatcher() {
+    return const_cast<GrammarMatcher&>(std::as_const(*this).GetMatcher());
+  }
+
+  template <typename F>
+  int64_t RunLimited(int64_t limit, F call) {
+    if (limit < 0) {
+      TVM_FFI_THROW(ValueError) << "work_limit must be nonnegative";
+    }
+    auto& matcher = GetMatcher();
+    MatcherWork scope(limit);
+    try {
+      MatcherWork::Charge();
+      return call(matcher) ? 1 : 0;
+    } catch (const MatcherWork::Exhausted&) {
+      // Both fill and accept can leave partially advanced parser state.
+      value.reset();
+      return -1;
+    }
+  }
 
   explicit GrammarMatcherObj(GrammarMatcher v) : value(std::move(v)) {}
 
@@ -252,6 +282,7 @@ class GrammarMatcherObj : public ffi::Object {
       std::optional<float> default_temperature
   )
       : value(
+            std::in_place,
             compiled_grammar_ref.as<CompiledGrammarObj>()->value,
             OptionalIntVectorFromView(override_stop_tokens_opt),
             terminate_without_stop_token,
@@ -616,7 +647,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             std::vector<GrammarMatcher> matchers;
             matchers.reserve(matchers_ref.size());
             for (int64_t i = 0; i < static_cast<int64_t>(matchers_ref.size()); ++i) {
-              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->value);
+              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->GetMatcher());
             }
             DLTensor* bitmask = batch_token_bitmask.cast<DLTensor*>();
             o->value.BatchFillNextTokenBitmask(
@@ -630,7 +661,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             std::vector<GrammarMatcher> matchers;
             matchers.reserve(matchers_ref.size());
             for (int64_t i = 0; i < static_cast<int64_t>(matchers_ref.size()); ++i) {
-              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->value);
+              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->GetMatcher());
             }
             DLTensor* temperatures_ptr = temperatures.cast<DLTensor*>();
             BatchGrammarMatcher::BatchFillTemperature(
@@ -645,7 +676,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             std::vector<GrammarMatcher> matchers;
             matchers.reserve(matchers_ref.size());
             for (int64_t i = 0; i < static_cast<int64_t>(matchers_ref.size()); ++i) {
-              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->value);
+              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->GetMatcher());
             }
             std::vector<std::string> input_strings = ArrayAnyToVectorString(input_str_byte_union);
             std::vector<uint8_t> acceptance_results =
@@ -662,7 +693,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             std::vector<GrammarMatcher> matchers;
             matchers.reserve(matchers_ref.size());
             for (int64_t i = 0; i < static_cast<int64_t>(matchers_ref.size()); ++i) {
-              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->value);
+              matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->GetMatcher());
             }
             std::vector<int32_t> token_id_vector;
             token_id_vector.reserve(token_ids.size());
@@ -681,7 +712,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         std::vector<GrammarMatcher> matchers;
         matchers.reserve(matchers_ref.size());
         for (int64_t i = 0; i < static_cast<int64_t>(matchers_ref.size()); ++i) {
-          matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->value);
+          matchers.push_back(matchers_ref[i].as<GrammarMatcherObj>()->GetMatcher());
         }
         std::vector<int> num_tokens_vector;
         num_tokens_vector.reserve(num_tokens.size());
@@ -696,9 +727,26 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::ObjectDef<GrammarMatcherObj>()
       .def(refl::init<O, ffi::AnyView, bool, int64_t, std::optional<float>>())
       .def(
+          "accept_token_limited",
+          [](GrammarMatcherObj* o, int64_t token, int64_t limit) {
+            return o->RunLimited(limit, [&](GrammarMatcher& m) {
+              return m.AcceptToken(static_cast<int32_t>(token));
+            });
+          }
+      )
+      .def(
+          "fill_next_token_bitmask_limited",
+          [](GrammarMatcherObj* o, ffi::AnyView mask, int64_t index, int64_t limit) {
+            DLTensor* data = mask.cast<DLTensor*>();
+            return o->RunLimited(limit, [&](GrammarMatcher& m) {
+              return m.FillNextTokenBitmask(data, static_cast<int>(index));
+            });
+          }
+      )
+      .def(
           "accept_token",
           [](GrammarMatcherObj* o, int64_t token_id, bool debug_print) {
-            return o->value.AcceptToken(static_cast<int32_t>(token_id), debug_print);
+            return o->GetMatcher().AcceptToken(static_cast<int32_t>(token_id), debug_print);
           }
       )
       .def(
@@ -706,9 +754,11 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           [](GrammarMatcherObj* o, ffi::Any input_str_bytes_union, bool debug_print) {
             ffi::AnyView view = input_str_bytes_union;
             if (view.as<ffi::Bytes>()) {
-              return o->value.AcceptString(BytesToString(view.cast<ffi::Bytes>()), debug_print);
+              return o->GetMatcher().AcceptString(
+                  BytesToString(view.cast<ffi::Bytes>()), debug_print
+              );
             } else if (view.as<ffi::String>()) {
-              return o->value.AcceptString(view.cast<ffi::String>(), debug_print);
+              return o->GetMatcher().AcceptString(view.cast<ffi::String>(), debug_print);
             } else {
               TVM_FFI_THROW(RuntimeError) << "Unsupported type in accept_string";
               XGRAMMAR_UNREACHABLE();
@@ -719,7 +769,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           "fill_next_token_bitmask",
           [](GrammarMatcherObj* o, ffi::AnyView token_bitmask, int64_t index, bool debug_print) {
             DLTensor* dlt = token_bitmask.cast<DLTensor*>();
-            return o->value.FillNextTokenBitmask(dlt, static_cast<int>(index), debug_print);
+            return o->GetMatcher().FillNextTokenBitmask(dlt, static_cast<int>(index), debug_print);
           }
       )
       .def(
@@ -737,7 +787,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             DLTensor* token_bitmask_ptr = token_bitmask.cast<DLTensor*>();
             DLTensor* temperatures_ptr =
                 temperatures == nullptr ? nullptr : temperatures.cast<DLTensor*>();
-            return o->value.TraverseDraftTree(
+            return o->GetMatcher().TraverseDraftTree(
                 retrieve_next_token_ptr,
                 retrieve_next_sibling_ptr,
                 draft_tokens_ptr,
@@ -754,7 +804,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             // their first byte) or start inside one (after a token that split a character). A
             // Python str cannot hold a partial character, so return the longest prefix of whole
             // characters; any prefix of the jump-forward string is itself a valid jump-forward.
-            std::string jump_forward = o->value.FindJumpForwardString();
+            std::string jump_forward = o->GetMatcher().FindJumpForwardString();
             jump_forward.resize(ValidUTF8PrefixLength(jump_forward));
             return ffi::String(jump_forward);
           }
@@ -763,7 +813,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           "find_jump_forward_tokens",
           [](const GrammarMatcherObj* o) {
             ffi::Array<int64_t> result;
-            for (int32_t token_id : o->value.FindJumpForwardTokens()) {
+            for (int32_t token_id : o->GetMatcher().FindJumpForwardTokens()) {
               result.push_back(token_id);
             }
             return result;
@@ -772,13 +822,13 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def(
           "rollback",
           [](GrammarMatcherObj* o, int64_t num_tokens) {
-            o->value.Rollback(static_cast<int>(num_tokens));
+            o->GetMatcher().Rollback(static_cast<int>(num_tokens));
           }
       )
       .def(
           "get_captures",
           [](const GrammarMatcherObj* o, bool deduplicate) {
-            auto captures = o->value.GetCaptures(deduplicate);
+            auto captures = o->GetMatcher().GetCaptures(deduplicate);
             ffi::Array<ffi::Any> result;
             for (const auto& [name, value] : captures) {
               ffi::Array<ffi::Any> pair;
@@ -792,23 +842,27 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def(
           "fork",
           [](GrammarMatcherObj* o) {
-            return ffi::ObjectRef(ffi::make_object<GrammarMatcherObj>(o->value.Fork()));
+            return ffi::ObjectRef(ffi::make_object<GrammarMatcherObj>(o->GetMatcher().Fork()));
           }
       )
-      .def("is_terminated", [](const GrammarMatcherObj* o) { return o->value.IsTerminated(); })
-      .def("is_completed", [](const GrammarMatcherObj* o) { return o->value.IsCompleted(); })
-      .def("reset", [](GrammarMatcherObj* o) { o->value.Reset(); })
+      .def(
+          "is_terminated", [](const GrammarMatcherObj* o) { return o->GetMatcher().IsTerminated(); }
+      )
+      .def("is_completed", [](const GrammarMatcherObj* o) { return o->GetMatcher().IsCompleted(); })
+      .def("reset", [](GrammarMatcherObj* o) { o->GetMatcher().Reset(); })
       .def(
           "max_rollback_tokens",
           [](const GrammarMatcherObj* o) {
-            return static_cast<int64_t>(o->value.GetMaxRollbackTokens());
+            return static_cast<int64_t>(o->GetMatcher().GetMaxRollbackTokens());
           }
       )
-      .def("temperature", [](const GrammarMatcherObj* o) { return o->value.GetTemperature(); })
+      .def(
+          "temperature", [](const GrammarMatcherObj* o) { return o->GetMatcher().GetTemperature(); }
+      )
       .def(
           "stop_token_ids",
           [](const GrammarMatcherObj* o) {
-            const auto& stop_token_ids = o->value.GetStopTokenIds();
+            const auto& stop_token_ids = o->GetMatcher().GetStopTokenIds();
             ffi::Array<int64_t> stop_token_ids_array;
             for (int token_id : stop_token_ids)
               stop_token_ids_array.push_back(static_cast<int64_t>(token_id));
@@ -816,7 +870,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           }
       )
       .def("_debug_print_internal_state", [](const GrammarMatcherObj* o) {
-        return ffi::String(o->value._DebugPrintInternalState());
+        return ffi::String(o->GetMatcher()._DebugPrintInternalState());
       });
 
   // ----- Global functions: testing, kernels, config, exceptions -----
@@ -1077,7 +1131,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             double time_threshold =
                 time_threshold_opt == nullptr ? -1.0 : time_threshold_opt.cast<double>();
             GrammarMatcher& matcher =
-                const_cast<GrammarMatcher&>(matcher_ref.as<GrammarMatcherObj>()->value);
+                const_cast<GrammarMatcher&>(matcher_ref.as<GrammarMatcherObj>()->GetMatcher());
             return matcher.TraverseDraftTree(
                 retrieve_next_token_ptr,
                 retrieve_next_sibling_ptr,

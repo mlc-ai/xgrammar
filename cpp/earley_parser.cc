@@ -13,6 +13,7 @@
 
 #include "fsm.h"
 #include "grammar_impl.h"
+#include "matcher_work.h"
 #include "support/encoding.h"
 #include "support/logging.h"
 #include "xgrammar/grammar.h"
@@ -44,6 +45,7 @@ std::vector<CaptureOccurrence> EarleyParser::CollectStopCaptureTargets(const Par
   std::vector<CaptureOccurrence> pending{{state.rule_id, state.rule_start_pos}};
   std::unordered_set<int64_t> visited;
   while (!pending.empty()) {
+    MatcherWork::Charge();
     CaptureOccurrence occurrence = pending.back();
     pending.pop_back();
     int64_t occurrence_key = (static_cast<int64_t>(occurrence.rule_id) << 32) |
@@ -59,6 +61,7 @@ std::vector<CaptureOccurrence> EarleyParser::CollectStopCaptureTargets(const Par
     }
     const auto& parent_states = rule_id_to_completable_states_[occurrence.start_pos];
     for (const auto& [ref_rule_id, parent_state] : parent_states) {
+      MatcherWork::Charge();
       if (ref_rule_id != occurrence.rule_id || parent_state.rule_id < 0) {
         continue;
       }
@@ -150,6 +153,7 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
   // Check all the possible parent states.
   const auto& parent_states_map = rule_id_to_completable_states_[state.rule_start_pos];
   for (const auto& [ref_id, parent_state] : parent_states_map) {
+    MatcherWork::Charge();
     if (ref_id != state.rule_id) {
       continue;
     }
@@ -215,6 +219,7 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
     bool handled_as_repeat = false;
     const auto& parent_fsm = grammar_->per_rule_fsms[parent_state.rule_id].value();
     for (const auto& edge : parent_fsm.GetFsm().GetFsm().GetEdges(parent_state.element_id)) {
+      MatcherWork::Charge();
       // Because of invariance, a state with a kRepeatRef edge has exactly one outgoing edge.
       if (!edge.IsRepeatRef()) continue;
       auto info = grammar_->complete_fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
@@ -400,6 +405,7 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   // Scan all the scanable states.
   for (const auto& state : latest_states) {
+    MatcherWork::Charge();
     if (skip_expired_states_ && IsExpiredState(state)) {
       continue;
     }
@@ -420,6 +426,7 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
     capture_event_history_.PushBack(std::vector<CaptureEvent>());
   }
   while (!tmp_process_state_queue_.empty()) {
+    MatcherWork::Charge();
     const auto state = std::move(tmp_process_state_queue_.front());
     tmp_process_state_queue_.pop();
     auto [scanable, completable] = Predict(state, debug_print);
@@ -446,6 +453,7 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
 void EarleyParser::RemoveCommittedLazyStates() {
   auto is_committed = [&](const ParserState& state) {
     for (const auto& [rule_id, rule_start_pos] : tmp_completed_lazy_occurrences_) {
+      MatcherWork::Charge();
       if (state.rule_id == rule_id && state.rule_start_pos == rule_start_pos) {
         return true;
       }
@@ -555,6 +563,7 @@ void EarleyParser::PushStateAndExpand(const ParserState& state) {
     capture_event_history_.PushBack(std::vector<CaptureEvent>());
   }
   while (!tmp_process_state_queue_.empty()) {
+    MatcherWork::Charge();
     const auto state = tmp_process_state_queue_.front();
     tmp_process_state_queue_.pop();
     auto [scanable, completable] = Predict(state);
@@ -640,6 +649,7 @@ void EarleyParser::ExpandNextRuleRefElement(
       const auto& parent_states_map = rule_id_to_completable_states_[state.rule_start_pos];
       std::vector<std::pair<int32_t, ParserState>> to_added_states;
       for (const auto& parent_state_iter : parent_states_map) {
+        MatcherWork::Charge();
         if (parent_state_iter.first != state.rule_id) continue;
         const auto& parent_state = parent_state_iter.second;
         if (!in_vec(parent_state)) {
@@ -647,6 +657,7 @@ void EarleyParser::ExpandNextRuleRefElement(
         }
       }
       for (const auto& to_add_state : to_added_states) {
+        MatcherWork::Charge();
         rule_id_to_completable_states_.PushBackInLatestRow(to_add_state);
       }
     }
@@ -698,6 +709,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
 
   // Add the rule reference pairs, and enqueue the epsilon edges.
   for (const auto& edge : fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {
+    MatcherWork::Charge();
     if (edge.IsEpsilon()) {
       Enqueue(ParserState{
           state.rule_id,
@@ -777,6 +789,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
         const auto& parent_states_map = rule_id_to_completable_states_[state.rule_start_pos];
         std::vector<std::pair<int32_t, ParserState>> to_added_states;
         for (const auto& parent_state_iter : parent_states_map) {
+          MatcherWork::Charge();
           if (parent_state_iter.first != state.rule_id) continue;
           const auto& parent_state = parent_state_iter.second;
           if (!in_vec(parent_state)) {
@@ -784,6 +797,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
           }
         }
         for (const auto& to_add_state : to_added_states) {
+          MatcherWork::Charge();
           rule_id_to_completable_states_.PushBackInLatestRow(to_add_state);
         }
       }
@@ -908,6 +922,7 @@ void EarleyParser::AdvanceCharacterClass(
           // For negative classes, accept if codepoint is NOT in any range
           bool matches_range = false;
           for (int i = 1; i < sub_sequence.size(); i += 2) {
+            MatcherWork::Charge();
             if (new_state.partial_codepoint >= sub_sequence[i] &&
                 new_state.partial_codepoint <= sub_sequence[i + 1]) {
               matches_range = true;
@@ -923,6 +938,7 @@ void EarleyParser::AdvanceCharacterClass(
           // For positive classes, accept if codepoint IS in a range
           bool matches_range = false;
           for (int i = 1; i < sub_sequence.size(); i += 2) {
+            MatcherWork::Charge();
             if (new_state.partial_codepoint >= sub_sequence[i] &&
                 new_state.partial_codepoint <= sub_sequence[i + 1]) {
               matches_range = true;
@@ -943,6 +959,7 @@ void EarleyParser::AdvanceCharacterClass(
 
         bool could_match = false;
         for (int i = 1; i < sub_sequence.size(); i += 2) {
+          MatcherWork::Charge();
           int32_t lower = sub_sequence[i];
           int32_t upper = sub_sequence[i + 1];
           if (max_codepoint >= lower && min_codepoint <= upper) {
@@ -978,6 +995,7 @@ void EarleyParser::AdvanceCharacterClass(
     // Check if any stored range could potentially match
     bool could_match = false;
     for (int i = 1; i < sub_sequence.size(); i += 2) {
+      MatcherWork::Charge();
       int32_t lower = sub_sequence[i];
       int32_t upper = sub_sequence[i + 1];
       // Check for overlap between [min_codepoint, max_codepoint] and [lower, upper]
@@ -1002,6 +1020,7 @@ void EarleyParser::AdvanceCharacterClass(
 
   // ASCII handling (unchanged)
   for (int i = 1; i < sub_sequence.size(); i += 2) {
+    MatcherWork::Charge();
     if (static_cast<uint8_t>(sub_sequence[i]) <= ch &&
         ch <= static_cast<uint8_t>(sub_sequence[i + 1])) {
       if (!is_negative) {
@@ -1043,6 +1062,7 @@ void EarleyParser::AdvanceCharacterClassStar(
           // For negative classes, accept if codepoint is NOT in any range
           bool matches_range = false;
           for (int i = 1; i < sub_sequence.size(); i += 2) {
+            MatcherWork::Charge();
             if (new_state.partial_codepoint >= sub_sequence[i] &&
                 new_state.partial_codepoint <= sub_sequence[i + 1]) {
               matches_range = true;
@@ -1057,6 +1077,7 @@ void EarleyParser::AdvanceCharacterClassStar(
           // For positive classes, accept if codepoint IS in a range
           bool matches_range = false;
           for (int i = 1; i < sub_sequence.size(); i += 2) {
+            MatcherWork::Charge();
             if (new_state.partial_codepoint >= sub_sequence[i] &&
                 new_state.partial_codepoint <= sub_sequence[i + 1]) {
               matches_range = true;
@@ -1076,6 +1097,7 @@ void EarleyParser::AdvanceCharacterClassStar(
 
         bool could_match = false;
         for (int i = 1; i < sub_sequence.size(); i += 2) {
+          MatcherWork::Charge();
           int32_t lower = sub_sequence[i];
           int32_t upper = sub_sequence[i + 1];
           if (max_codepoint >= lower && min_codepoint <= upper) {
@@ -1111,6 +1133,7 @@ void EarleyParser::AdvanceCharacterClassStar(
     // Check if any stored range could potentially match
     bool could_match = false;
     for (int i = 1; i < sub_sequence.size(); i += 2) {
+      MatcherWork::Charge();
       int32_t lower = sub_sequence[i];
       int32_t upper = sub_sequence[i + 1];
       // Check for overlap between [min_codepoint, max_codepoint] and [lower, upper]
@@ -1135,6 +1158,7 @@ void EarleyParser::AdvanceCharacterClassStar(
 
   // ASCII handling (unchanged)
   for (int i = 1; i < sub_sequence.size(); i += 2) {
+    MatcherWork::Charge();
     if (static_cast<uint8_t>(sub_sequence[i]) <= ch &&
         ch <= static_cast<uint8_t>(sub_sequence[i + 1])) {
       if (!is_negative) {
@@ -1152,6 +1176,7 @@ void EarleyParser::AdvanceFsm(const ParserState& state, const uint8_t ch) {
   XGRAMMAR_DCHECK(state.rule_id != -1 && grammar_->per_rule_fsms[state.rule_id].has_value());
   const auto& current_fsm = grammar_->per_rule_fsms[state.rule_id].value();
   for (const auto& edge : current_fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {
+    MatcherWork::Charge();
     if ((!edge.IsCharRange()) || ch < edge.min || ch > edge.max) {
       continue;
     }
@@ -1171,6 +1196,7 @@ void EarleyParser::ScanAtomicToken(const ParserState& state, int32_t token_id) {
   XGRAMMAR_DCHECK(grammar_->per_rule_fsms[state.rule_id].has_value());
   const auto& current_fsm = grammar_->per_rule_fsms[state.rule_id].value();
   for (const auto& edge : current_fsm.GetFsm().GetFsm().GetEdges(state.element_id)) {
+    MatcherWork::Charge();
     bool matched = false;
     if (edge.IsToken()) {
       auto info = current_fsm.GetFsm().GetFsm().GetTokenEdgeInfo(edge.GetAuxIndex());
@@ -1206,6 +1232,7 @@ bool EarleyParser::AdvanceAtomicToken(
   }
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   for (const auto& state : latest_states) {
+    MatcherWork::Charge();
     if (skip_expired_states_ && IsExpiredState(state)) {
       continue;
     }
@@ -1222,6 +1249,7 @@ bool EarleyParser::AdvanceAtomicToken(
     capture_event_history_.PushBack(std::vector<CaptureEvent>());
   }
   while (!tmp_process_state_queue_.empty()) {
+    MatcherWork::Charge();
     const auto state = std::move(tmp_process_state_queue_.front());
     tmp_process_state_queue_.pop();
     auto [scanable, completable] = Predict(state, debug_print);
@@ -1284,6 +1312,7 @@ bool RepeatDetector::IsVisited(const ParserState& state) const {
 void RepeatDetector::Insert(const ParserState& state) {
   if (size_ == transition_threshold_) {
     for (const auto& s : visited_vector_) {
+      MatcherWork::Charge();
       visited_set_.insert(s);
     }
   }
