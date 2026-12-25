@@ -55,7 +55,8 @@ TEST(BoundedAsciiRun, MasksMatchReplayAtRunBoundaries) {
            "root ::= [a-z]{1,4} \"!\"",
            "root ::= ([a-z] [A-Z] | [A-Z] [a-z]) \"!\"",
            "root ::= [a-z] [A-Za-z] [A-Z] \"!\"",
-           "root ::= word \"!\"\nword ::= [a-z] [a-z] [a-z]",
+           // A leading word would be inlined. Narrow the alphabet across a real child edge.
+           "root ::= [A-Za-z] word \"!\"\nword ::= [a-z] [a-z] [a-z]",
        }) {
     SCOPED_TRACE(grammar);
     for (bool dynamic : {false, true}) {
