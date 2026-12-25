@@ -30,6 +30,54 @@ std::vector<int32_t> Mask(GrammarMatcher* matcher, int vocab_size) {
   return storage;
 }
 
+TEST(BoundedAsciiRun, MasksMatchReplayAtRunBoundaries) {
+  const std::vector<std::string> vocab{
+      "a",
+      "A",
+      "aA",
+      "Aa",
+      "AA",
+      "aa",
+      "aaa",
+      "aaaa",
+      "aaaaa",
+      "a!",
+      "aaa!",
+      "aaaa!",
+      "!",
+      "!!",
+      "Z",
+      "z",
+      "é"
+  };
+  TokenizerInfo info(vocab);
+  for (const auto& grammar : {
+           "root ::= [a-z]{1,4} \"!\"",
+           "root ::= ([a-z] [A-Z] | [A-Z] [a-z]) \"!\"",
+           "root ::= [a-z] [A-Za-z] [A-Z] \"!\"",
+           "root ::= word \"!\"\nword ::= [a-z] [a-z] [a-z]",
+       }) {
+    SCOPED_TRACE(grammar);
+    for (bool dynamic : {false, true}) {
+      GrammarCompiler compiler(info, 1, false, -1, dynamic);
+      auto compiled = compiler.CompileGrammar(grammar);
+      for (const std::string prefix : {"", "a", "A", "aa", "aaa", "aaaa", "aA", "Aa"}) {
+        SCOPED_TRACE(prefix);
+        GrammarMatcher matcher(compiled);
+        if (!prefix.empty() && !matcher.AcceptString(prefix)) continue;
+        const auto mask = Mask(&matcher, info.GetVocabSize());
+        for (int i = 0; i < info.GetVocabSize(); ++i) {
+          GrammarMatcher replay(compiled);
+          if (!prefix.empty()) {
+            ASSERT_TRUE(replay.AcceptString(prefix));
+          }
+          EXPECT_EQ((mask[i / 32] >> (i % 32)) & 1, replay.AcceptToken(i)) << vocab[i];
+        }
+      }
+    }
+  }
+}
+
 TEST(DynamicCompilation, RuleCacheSharedAcrossGrammarsOutlivesCompiler) {
   TokenizerInfo info({"a", "b", "c", "ab", "ac", "x"});
   // A finite limit disables whole-grammar reuse, but rule-level reuse remains enabled.

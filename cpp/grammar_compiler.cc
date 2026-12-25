@@ -99,6 +99,9 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
    */
   std::pair<bool, std::bitset<256>> GetSpeculativeCalculation();
 
+  // Find an alphabet and length for which every ASCII token can stay in the rule.
+  std::pair<size_t, std::bitset<256>> GetBoundedAsciiRun();
+
   /*!
    * \brief Get the first character mask.
    * \param first_character_mask the bitset to store the first character mask.
@@ -505,6 +508,56 @@ std::pair<bool, std::bitset<256>> GrammarMatcherForTokenMaskCache::GetSpeculativ
   return {can_be_applied, speculative_mask};
 }
 
+std::pair<size_t, std::bitset<256>> GrammarMatcherForTokenMaskCache::GetBoundedAsciiRun() {
+  // Choose one path. Only bytes reaching the same successor may be combined,
+  // and each additional step can only narrow the set of guaranteed bytes.
+  std::bitset<256> alphabet;
+  alphabet.set();
+  size_t length = 0;
+  int rule = init_rule_id_;
+  int state = initial_state_.element_id;
+  // Bound the walk even for cyclic rule references. Never follow a return or
+  // a repeat edge: the continuation or remaining count may depend on the caller.
+  const int64_t max_steps = 2LL * tokenizer_info_.ImplPtr()->GetMaxTokenChars();
+  for (int64_t i = 0; i < max_steps; ++i) {
+    const auto& current = grammar_->GetRule(rule);
+    const auto& fsm = grammar_->per_rule_fsms[rule];
+    if (!fsm || current.is_lazy || grammar_->GetSuffixStopInfo(rule) != nullptr ||
+        grammar_->GetGrammarExpr(current.body_expr_id).type ==
+            Grammar::Impl::GrammarExprType::kTagDispatch) {
+      break;
+    }
+    const auto edges = fsm->GetFsm().GetFsm().GetEdges(state);
+    int next = -1;
+    int child = -1;
+    for (const auto& edge : edges) {
+      if (edge.IsRuleRef()) child = edge.GetRefRuleId();
+      // Prefer wide classes. The vocabulary trie already handles literals well.
+      if (edge.IsCharRange() && edge.max - edge.min + 1 >= 16 && edge.min < 128) {
+        next = edge.target;
+        break;
+      }
+    }
+    if (next == -1) {
+      if (child == -1 || !grammar_->per_rule_fsms[child]) break;
+      rule = child;
+      state = grammar_->per_rule_fsms[child]->GetFsm().GetStart();
+      continue;
+    }
+    std::bitset<256> bytes;
+    for (const auto& edge : edges) {
+      if (edge.IsCharRange() && edge.target == next) {
+        for (int c = edge.min; c <= edge.max && c < 128; ++c) bytes.set(c);
+      }
+    }
+    if ((alphabet & bytes).none()) break;
+    alphabet &= bytes;
+    ++length;
+    state = next;
+  }
+  return {length, alphabet};
+}
+
 bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
     const std::bitset<256>& first_char_mask,
     bool is_root_rule,
@@ -535,6 +588,12 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
   auto [speculative_calculation, speculative_mask] = GetSpeculativeCalculation();
   if (has_char_budget_rules_) {
     speculative_calculation = false;
+  }
+  size_t speculative_length = std::string::npos;
+  if (!speculative_calculation && !has_char_budget_rules_ && !has_budget_rules_ &&
+      first_char_mask.count() >= 16) {
+    std::tie(speculative_length, speculative_mask) = GetBoundedAsciiRun();
+    speculative_calculation = speculative_length > 0;
   }
 
   int prev_matched_size = 0;
@@ -574,8 +633,8 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
         continue;
       }
       const auto& token = sorted_decoded_vocab[i].second;
-      // This optimization is useful for simple self-recursive rules, like string content.
-      if (speculative_calculation) {
+      // Tokens longer than the proven run still require parser simulation.
+      if (speculative_calculation && token.size() <= speculative_length) {
         // Optimization for tag dispatch rules.
         if (definite_accepted_bitset.has_value()) {
           // If the token is empty, it must be accepted.
