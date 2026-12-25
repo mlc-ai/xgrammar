@@ -407,6 +407,23 @@ def test_bool_mask_bitmask_roundtrip(batch_size: int, vocab_size: int):
     assert torch.equal(bool_mask, bool_mask_converted)
 
 
+@pytest.mark.parametrize("indices", [None, [1]])
+def test_apply_token_bitmask_inplace_torch_native(indices: Optional[List[int]]):
+    logits = torch.arange(72, dtype=torch.float32).reshape(2, 36)
+    # Keep tokens 31 and 32 across the signed int32 word boundary in row 1.
+    bitmask = torch.tensor([[0, 0], [-(1 << 31), 1]], dtype=torch.int32)
+    expected = logits.clone()
+    if indices is None:
+        expected[0, :35] = float("-inf")
+    expected[1, :31] = float("-inf")
+    expected[1, 33:35] = float("-inf")
+
+    xgr.apply_token_bitmask_inplace(
+        logits, bitmask, vocab_size=35, indices=indices, backend="torch_native"
+    )
+    torch.testing.assert_close(logits, expected)
+
+
 def test_apply_token_bitmask_inplace_cpu_bf16():
 
     neginf = float("-inf")
