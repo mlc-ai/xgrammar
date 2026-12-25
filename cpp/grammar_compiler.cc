@@ -6,6 +6,7 @@
 #include <xgrammar/compiler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cctype>
 #include <cstddef>
@@ -57,6 +58,31 @@ class GrammarMatcherForTokenMaskCache : public EarleyParser {
         ),
         tokenizer_info_(tokenizer_info),
         rule_level_cache_(rule_level_cache) {}
+
+  // Reset per-state parse history while retaining grammar metadata and FSM flags.
+  void Reset(const ParserState& init_state) {
+    initial_state_ = init_state;
+    init_rule_id_ = init_state.rule_id;
+    rule_id_to_completable_states_ = {};
+    is_completed_.clear();
+    scanable_state_history_ = {};
+    capture_event_history_ = {};
+    char_count_history_.clear();
+    char_budget_entry_history_.clear();
+    current_token_index_ = -1;
+    skip_expired_states_ = false;
+    tmp_states_to_be_added_.clear();
+    tmp_process_state_queue_ = {};
+    tmp_states_visited_in_queue_.Clear();
+    tmp_completed_lazy_occurrences_.clear();
+    tmp_accept_stop_token_ = false;
+    capture_recording_ = false;
+    lookahead_reached_exclude_token_ = false;
+    stop_token_is_accepted_ = false;
+    tmp_char_budget_entered_ = false;
+    PushStateAndExpand(init_state);
+  }
+
   /*!
    * \brief Get the adaptive token mask for the given ParserState.
    * \param is_root_rule Whether to consider the parent rule. If false, there will be
@@ -1158,6 +1184,11 @@ void CompiledGrammar::Impl::MaterializeAdaptiveTokenMaskCache() {
  */
 class GrammarCompilerSub {
  public:
+  void SetMaskBatchSize(std::size_t mask_batch_size) {
+    XGRAMMAR_CHECK(mask_batch_size > 0) << "mask_batch_size must be positive";
+    mask_batch_size_.store(mask_batch_size, std::memory_order_relaxed);
+  }
+
   GrammarCompilerSub(
       const TokenizerInfo& tokenizer_info,
       int max_threads,
@@ -1210,6 +1241,7 @@ class GrammarCompilerSub {
   const TokenizerInfo tokenizer_info_;
   /*! \brief The maximum number of threads to use. */
   const int max_threads_;
+  std::atomic<std::size_t> mask_batch_size_{32};
 
   /*! \brief The manager of the rule level cache.*/
   std::optional<RuleLevelCache> rule_level_cache_;
@@ -1266,6 +1298,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
         std::move(tag_dispatch_rule_id_to_second_slicing_bitset);
     return CompiledGrammar(compiled_grammar_impl);
   }
+  const std::size_t mask_batch_size = mask_batch_size_.load(std::memory_order_relaxed);
 
   // Step 3. Compute the adaptive token mask cache
   // The token mask cache is computed for these positions in the grammar:
@@ -1283,31 +1316,43 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
     adaptive_token_mask_cache_mutex.emplace();
   }
 
-  auto add_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
-    auto grammar_matcher = GrammarMatcherForTokenMaskCache(
-        compiled_grammar_impl->grammar,
-        state,
-        tag_dispatch_rule_id_to_second_slicing_bitset,
-        tokenizer_info_,
-        rule_level_cache_
-    );
-    auto cur_adaptive_token_mask_cache = grammar_matcher.GetAdaptiveTokenMask(is_root_rule);
-    if (max_threads_ > 1) {
-      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
-    } else {
-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
+  auto add_adaptive_token_masks = [&](const std::vector<std::pair<ParserState, bool>>& states) {
+    std::optional<GrammarMatcherForTokenMaskCache> grammar_matcher;
+    for (const auto& [state, is_root_rule] : states) {
+      if (!grammar_matcher.has_value()) {
+        grammar_matcher.emplace(
+            compiled_grammar_impl->grammar,
+            state,
+            tag_dispatch_rule_id_to_second_slicing_bitset,
+            tokenizer_info_,
+            rule_level_cache_
+        );
+      } else {
+        grammar_matcher->Reset(state);
+      }
+      auto cur_adaptive_token_mask_cache = grammar_matcher->GetAdaptiveTokenMask(is_root_rule);
+      if (max_threads_ > 1) {
+        std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
+        compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
+      } else {
+        compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
+      }
     }
   };
 
-  auto add_task_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
-    // Execute depending on whether we use thread_pool
+  std::vector<std::pair<ParserState, bool>> pending_mask_states;
+  auto flush_mask_states = [&]() {
+    if (pending_mask_states.empty()) {
+      return;
+    }
+    auto states = std::move(pending_mask_states);
+    pending_mask_states.clear();
     if (max_threads_ > 1) {
-      thread_pool->Execute([add_adaptive_token_mask, state, is_root_rule]() {
-        add_adaptive_token_mask(state, is_root_rule);
+      thread_pool->Execute([add_adaptive_token_masks, states = std::move(states)]() {
+        add_adaptive_token_masks(states);
       });
     } else {
-      add_adaptive_token_mask(state, is_root_rule);
+      add_adaptive_token_masks(states);
     }
   };
 
@@ -1327,9 +1372,14 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_un
       if (!rule_fsm->GetFsm().IsScanableState(i)) {
         continue;
       }
-      add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
+      pending_mask_states.emplace_back(cur_stack_element, rule_id == root_rule_id);
+      if (pending_mask_states.size() >= mask_batch_size) {
+        flush_mask_states();
+      }
     }
   }
+
+  flush_mask_states();
 
   if (max_threads_ > 1) {
     thread_pool->Join();
@@ -1597,6 +1647,10 @@ namespace xgrammar {
  */
 class GrammarCompiler::Impl {
  public:
+  void SetMaskBatchSize(std::size_t mask_batch_size) {
+    no_cache_compiler_.SetMaskBatchSize(mask_batch_size);
+  }
+
   Impl(
       const TokenizerInfo& tokenizer_info,
       int max_threads,
@@ -1856,6 +1910,10 @@ GrammarCompiler::GrammarCompiler(
     : pimpl_(std::make_shared<Impl>(
           tokenizer_info, max_threads, cache_enabled, max_memory_bytes, enable_dynamic_compilation
       )) {}
+
+void GrammarCompiler::SetMaskBatchSize(std::size_t mask_batch_size) {
+  pimpl_->SetMaskBatchSize(mask_batch_size);
+}
 
 CompiledGrammar GrammarCompiler::CompileJSONSchema(
     const std::string& schema,

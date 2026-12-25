@@ -517,6 +517,15 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::ObjectDef<GrammarCompilerObj>()
       .def(refl::init<O, int64_t, bool, int64_t, bool>())
       .def(
+          "set_mask_batch_size",
+          [](GrammarCompilerObj* o, int64_t mask_batch_size) {
+            XGRAMMAR_FFI_TRY_BEGIN();
+            XGRAMMAR_CHECK(mask_batch_size > 0) << "mask_batch_size must be positive";
+            o->value.SetMaskBatchSize(static_cast<std::size_t>(mask_batch_size));
+            XGRAMMAR_FFI_TRY_END();
+          }
+      )
+      .def(
           "compile_json_schema",
           [](GrammarCompilerObj* o,
              ffi::String schema,
