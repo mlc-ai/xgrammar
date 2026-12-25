@@ -4474,6 +4474,22 @@ int32_t XMLToolCallingConverter::GenerateObject(
   nested_object_level_++;
   bool need_brace = nested_object_level_ > 1;
   auto result = JSONSchemaConverter::GenerateObject(spec, rule_name, need_brace);
+  // DeepSeek V4.1 may emit required parameters before earlier optional ones. Keep
+  // both stable orders at the XML boundary without relaxing key validation.
+  if (!need_brace && json_format_ == JSONFormat::kDeepSeekV41XML && !any_order_ &&
+      !spec.required.empty()) {
+    auto required = [&](const ObjectSpec::Property& prop) {
+      return spec.required.count(prop.name) != 0;
+    };
+    if (!std::is_partitioned(spec.properties.begin(), spec.properties.end(), required)) {
+      auto reordered = spec;
+      std::stable_partition(reordered.properties.begin(), reordered.properties.end(), required);
+      auto alternative = JSONSchemaConverter::GenerateObject(
+          reordered, rule_name + "_required_first", /*need_braces=*/false
+      );
+      result = Choice({result, alternative});
+    }
+  }
   nested_object_level_--;
   return result;
 }

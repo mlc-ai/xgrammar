@@ -3901,6 +3901,28 @@ def _deepseek_v4_1_parameter(name, value):
     )
 
 
+def test_deepseek_v4_1_stable_required_first_parameters():
+    schema = {
+        "type": "object",
+        "properties": {key: {"type": "integer"} for key in "abcd"},
+        "required": ["d", "b"],
+        "additionalProperties": False,
+    }
+    tag = StructuralTag(format=JSONSchemaFormat(json_schema=schema, style="deepseek_v4_1_xml"))
+    grammar = Grammar.from_structural_tag(tag)
+
+    def accepts(keys, value=1):
+        output = "".join(_deepseek_v4_1_parameter(key, value) for key in keys)
+        return _is_grammar_accept_string(grammar, output)
+
+    # The required list is deliberately reversed. Both groups keep declaration order.
+    for keys in ("abcd", "bdac", "bd", "bdc", "abd"):
+        assert accepts(keys), keys
+    for keys in ("", "abc", "acd", "bdb", "bdaa", "bdx", "dbac", "bdca"):
+        assert not accepts(keys), keys
+    assert not accepts("bd", True)
+
+
 @pytest.mark.parametrize("keyword", ["const", "enum"])
 @pytest.mark.parametrize("any_order", [False, True])
 @pytest.mark.parametrize("value", [{}, {"s": "hello"}, {"z": None, "a": {"s": [1, "x"]}}])
