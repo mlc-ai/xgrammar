@@ -2397,6 +2397,23 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   int32_t grammar_expr_id = builder_->AddRuleRef(rule_id);
   const auto& ref_rule = base_grammar_->GetRule(rule_id);
   const auto& ref_rule_body = base_grammar_->GetGrammarExpr(ref_rule.body_expr_id);
+  // Keep a delimited regex atom as a single repeat edge. Whether the mask
+  // can use the fast path is decided on the final FSM, not the regex text.
+  if (ref_rule_body.type == GrammarBuilder::GrammarExprType::kRegex && follow_byte_.has_value() &&
+      !HasCharBudgetRules() && !HasLazyRules() && lower >= 0 &&
+      (upper == -1 || (upper > 0 && upper >= lower)) && ref_rule.lookahead_assertion_id == -1 &&
+      ref_rule.max_tokens < 0 && ref_rule.capture_name.empty() &&
+      !ref_rule.temperature.has_value() && base_grammar_->GetSuffixStopInfo(rule_id) == nullptr) {
+    auto empty = RegexFSMBuilder::MatchesEmpty(base_grammar_->GetRegexString(ref_rule_body));
+    if (empty.IsOk() && !std::move(empty).Unwrap()) {
+      counted_repetition_ = true;
+      return builder_->AddRepeat(
+          rule_id,
+          static_cast<int32_t>(lower),
+          upper == -1 ? INT32_MAX : static_cast<int32_t>(upper)
+      );
+    }
+  }
   // Keep the reference to budgeted, suffix/stop, lazy, and temperature rules: replacing it with
   // the rule's content would erase the rule that the runtime semantics apply to.
   if (ref_rule.max_tokens < 0 && ref_rule.max_chars < 0 &&

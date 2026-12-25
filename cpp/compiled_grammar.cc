@@ -60,11 +60,10 @@ int NextStateOnByte(const CompactFSM& fsm, int state, uint8_t byte) {
 }
 
 /*!
- * \brief Whether rule `rule_id` matches exactly one codepoint of a character class through a
- * deterministic byte FSM, with no rule-level semantics attached. Sets `first_bytes` to the bytes
- * such a codepoint can start with.
+ * \brief Whether the rule matches a nonempty, prefix-free atom with a deterministic byte FSM
+ * and no attached semantics. Sets first_bytes to the atom's possible first bytes.
  */
-bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
+bool IsCountableAtomRule(const Grammar& grammar, int32_t rule_id, ByteSet* first_bytes) {
   const auto& rule = grammar->GetRule(rule_id);
   if (rule_id == grammar->GetRootRuleId() || rule.lookahead_assertion_id != -1 ||
       rule.max_tokens >= 0 || rule.max_chars >= 0 || !rule.capture_name.empty() || rule.is_lazy ||
@@ -73,7 +72,8 @@ bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet*
   }
   const auto body = UnwrapSingleElement(grammar, grammar->GetGrammarExpr(rule.body_expr_id));
   const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
-  if (body.type != Grammar::Impl::GrammarExprType::kCharacterClass || !rule_fsm.has_value()) {
+  using Type = Grammar::Impl::GrammarExprType;
+  if ((body.type != Type::kCharacterClass && body.type != Type::kRegex) || !rule_fsm.has_value()) {
     return false;
   }
   const auto& fsm = rule_fsm->GetFsm();
@@ -85,7 +85,11 @@ bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet*
   for (int state : reachable_states) {
     ByteSet seen;
     for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
-      if (!edge.IsCharRange() || edge.max > 0xFF || fsm.IsEndState(state)) {
+      // A deterministic, nonempty, prefix-free atom need not be a single
+      // codepoint. ClassifyRepetitionToken uses the start state as a
+      // boundary, so only its own reset may return there.
+      if (!edge.IsCharRange() || edge.max > 0xFF || fsm.IsEndState(state) ||
+          edge.target == fsm.GetStart()) {
         return false;
       }
       for (int byte = edge.min; byte <= edge.max; ++byte) {
@@ -115,12 +119,10 @@ struct RepetitionFollowBytes {
 /*!
  * \brief The rules whose start state gets the counted-repetition fast path.
  *
- * A rule qualifies when it matches one codepoint of a character class (IsPlainCharacterClassRule)
- * and every reference to it is a repeat edge that is followed, in the referring rule, only by
- * character edges whose bytes no codepoint of the class starts with. Then a token that starts
- * inside the class stays in the repetition up to its first byte outside the class and cannot leave
- * it earlier, so its legality depends only on the repetition bounds and the repetitions done in
- * the parent: see PopulateRepeatInteriorBitsets.
+ * The atom must have an unambiguous end (IsCountableAtomRule). Every reference must be a
+ * repeat edge followed only by character edges disjoint from the atom's first bytes. Thus a
+ * token cannot exit in the middle of an atom or choose between repeating and exiting. Its
+ * legality depends only on the bytes and the remaining budget: see PopulateRepeatInteriorBitsets.
  *
  * \return For each rule, the bytes that can follow its repetitions, or nullopt when the rule does
  * not qualify.
@@ -135,7 +137,7 @@ std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(co
       return std::vector<std::optional<RepetitionFollowBytes>>(num_rules);
     }
     ByteSet bytes;
-    if (IsPlainCharacterClassRule(grammar, rule_id, &bytes)) {
+    if (IsCountableAtomRule(grammar, rule_id, &bytes)) {
       first_bytes[rule_id] = bytes;
     }
   }
@@ -228,12 +230,9 @@ struct RepetitionTokenClass {
 /*!
  * \brief Classify `token` in the start state of a counted-repetition body rule whose FSM is `fsm`.
  *
- * A token stays inside the class until its first byte outside it. It cannot leave earlier because
- * no follow byte starts a codepoint of the class (FindCountedRepetitionBodies), and it cannot
- * leave inside a codepoint. So it is decided by the repetition bounds alone when it ends inside the
- * class, or when it leaves on its last byte and every reference accepts that byte. It is rejected
- * when the byte it stops at can neither continue the codepoint nor follow the repetition, or when
- * it needs more repetitions than any reference allows.
+ * The classifier resets after each complete atom. An unfinished atom cannot exit the
+ * repetition; at an atom boundary only a follow byte can leave it. Tokens that also contain
+ * bytes after the delimiter still need normal matcher replay.
  */
 RepetitionTokenClass ClassifyRepetitionToken(
     const CompactFSMWithStartEnd& fsm,
@@ -250,7 +249,7 @@ RepetitionTokenClass ClassifyRepetitionToken(
         return {RepetitionTokenClass::kRejected};
       }
       if (i + 1 == token.size() && follow_bytes.under_all[byte]) {
-        // The parent consumes this last byte right after `num_repetitions` codepoints.
+        // The parent consumes this last byte right after `num_repetitions` atoms.
         return {RepetitionTokenClass::kExit, num_repetitions};
       }
       return {RepetitionTokenClass::kUndecided};
@@ -264,7 +263,7 @@ RepetitionTokenClass ClassifyRepetitionToken(
       }
     }
   }
-  // A token ending inside a codepoint uses one more repetition to complete it.
+  // A token ending inside an atom uses one more repetition to complete it.
   if (state != fsm.GetStart()) {
     ++num_repetitions;
   }
