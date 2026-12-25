@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "compiled_grammar_impl.h"
+#include "grammar_builder.h"
 #include "grammar_functor.h"
 
 namespace xgrammar {
@@ -28,6 +29,80 @@ std::vector<int32_t> Mask(GrammarMatcher* matcher, int vocab_size) {
   tensor.shape = shape;
   matcher->FillNextTokenBitmask(&tensor);
   return storage;
+}
+
+// A repeated regex may consume several bytes per atom. Check every vocabulary
+// entry, including tokens split inside an atom or spanning the delimiter.
+TEST(CountedRegex, MasksMatchReplayAcrossAtomBoundaries) {
+  const std::vector<std::string> vocab{
+      "a", "b", "c", "bc", "bca", "ab", "abc", "abc!", "abca!", "bc!", "!", "!!", "x"
+  };
+  TokenizerInfo info(vocab);
+  for (const auto& pattern : {"a|bc", "a|ab", "a|!", "a*"}) {
+    SCOPED_TRACE(pattern);
+    GrammarBuilder builder;
+    int root = builder.AddEmptyRule("root");
+    int atom = builder.AddRule("atom", builder.AddRegex(pattern));
+    int counted = builder.AddRepeat(atom, 2, 4);
+    int end = builder.AddByteString("!");
+    builder.UpdateRuleBody(root, builder.AddChoices({builder.AddSequence({counted, end})}));
+    auto grammar = GrammarNormalizer::Apply(builder.Get(root));
+    for (bool dynamic : {false, true}) {
+      GrammarCompiler compiler(info, 1, false, -1, dynamic);
+      auto compiled = compiler.CompileGrammar(grammar);
+      for (const std::string prefix : {"", "a", "b", "ab", "bc", "abc", "aabc", "aaaa", "abcb"}) {
+        SCOPED_TRACE(prefix);
+        GrammarMatcher matcher(compiled);
+        if (!prefix.empty() && !matcher.AcceptString(prefix)) continue;
+        const auto mask = Mask(&matcher, info.GetVocabSize());
+        for (int i = 0; i < info.GetVocabSize(); ++i) {
+          GrammarMatcher replay(compiled);
+          if (!prefix.empty()) {
+            ASSERT_TRUE(replay.AcceptString(prefix));
+          }
+          EXPECT_EQ((mask[i / 32] >> (i % 32)) & 1, replay.AcceptToken(i)) << vocab[i];
+        }
+      }
+      if (!dynamic) {
+        bool classified = false;
+        for (const auto& entry : compiled->adaptive_token_mask_cache) {
+          classified |= !entry.second.repeat_interior_bitsets.empty();
+        }
+        EXPECT_EQ(classified, std::string(pattern) == "a|bc");
+      }
+    }
+  }
+}
+
+TEST(CountedRegex, OrdinaryReferenceDoesNotConstrainRepeatLookahead) {
+  // root ::= atom{2,4} "!" | atom "?"
+  GrammarBuilder builder;
+  int root = builder.AddEmptyRule("root");
+  int atom = builder.AddRule("atom", builder.AddRegex("a|bc"));
+  int repeated = builder.AddSequence({builder.AddRepeat(atom, 2, 4), builder.AddByteString("!")});
+  int ordinary = builder.AddSequence({builder.AddRuleRef(atom), builder.AddByteString("?")});
+  builder.UpdateRuleBody(root, builder.AddChoices({repeated, ordinary}));
+  auto grammar = GrammarNormalizer::Apply(builder.Get(root));
+  const std::vector<std::string> vocab{"aa!", "bca!", "a?", "bc?", "a!", "aa?", "aaaaa!"};
+  TokenizerInfo info(vocab);
+  for (bool dynamic : {false, true}) {
+    SCOPED_TRACE(dynamic);
+    GrammarCompiler compiler(info, 1, false, -1, dynamic);
+    auto compiled = compiler.CompileGrammar(grammar);
+    GrammarMatcher matcher(compiled);
+    const auto mask = Mask(&matcher, info.GetVocabSize());
+    for (int i = 0; i < info.GetVocabSize(); ++i) {
+      SCOPED_TRACE(vocab[i]);
+      GrammarMatcher replay(compiled);
+      EXPECT_EQ(replay.AcceptToken(i), i < 4);
+      EXPECT_EQ((mask[i / 32] >> (i % 32)) & 1, i < 4);
+    }
+    // The repeat bitsets are rebuilt, not serialized with the masks.
+    auto restored = CompiledGrammar::DeserializeJSON(compiled.SerializeJSON(), info);
+    ASSERT_TRUE(std::holds_alternative<CompiledGrammar>(restored));
+    GrammarMatcher recovered(std::get<CompiledGrammar>(restored));
+    EXPECT_EQ(Mask(&recovered, info.GetVocabSize()), mask);
+  }
 }
 
 TEST(DynamicCompilation, RuleCacheSharedAcrossGrammarsOutlivesCompiler) {
