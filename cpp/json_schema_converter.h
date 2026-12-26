@@ -74,6 +74,10 @@ struct AnySpec {
   // numeric_schema with constrain_number set means only non-numbers are allowed.
   bool constrain_number = false;
   SchemaSpecPtr numeric_schema;
+  // Unset means unconstrained; a set null pointer excludes that instance type.
+  std::optional<SchemaSpecPtr> string_schema;
+  std::optional<SchemaSpecPtr> array_schema;
+  std::optional<SchemaSpecPtr> object_schema;
 
   std::string ToString() const;
 };
