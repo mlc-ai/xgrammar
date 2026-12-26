@@ -1508,8 +1508,21 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
             std::to_string(spec.max_properties) + " < " + std::to_string(spec.required.size())
     );
   }
-  if (spec.pattern_properties.empty() && !spec.property_names &&
-      !spec.allow_additional_properties && !spec.allow_unevaluated_properties &&
+  const bool additional_properties_explicitly_false =
+      schema.count("additionalProperties") && schema.at("additionalProperties").is<bool>() &&
+      !schema.at("additionalProperties").get<bool>();
+  const bool unevaluated_properties_closes_object = !schema.count("additionalProperties") &&
+                                                    schema.count("unevaluatedProperties") &&
+                                                    schema.at("unevaluatedProperties").is<bool>() &&
+                                                    !schema.at("unevaluatedProperties").get<bool>();
+  const bool explicitly_closed =
+      additional_properties_explicitly_false || unevaluated_properties_closes_object;
+
+  // propertyNames can restrict the declared keys of a closed object, but cannot add keys.
+  const bool limited_to_declared_keys =
+      spec.property_names ? explicitly_closed && !spec.properties.empty()
+                          : !spec.allow_additional_properties && !spec.allow_unevaluated_properties;
+  if (spec.pattern_properties.empty() && limited_to_declared_keys &&
       spec.min_properties > static_cast<int>(spec.properties.size())) {
     return ResultErr<SchemaError>(
         SchemaErrorType::kUnsatisfiableSchema,
@@ -1525,15 +1538,7 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
   // default (allow_additional_properties=false) — that would break sloppy tool schemas. Skip when
   // patternProperties is present (a pattern might match the required key). allOf is not merged, so
   // this check applies to each object schema independently, like the other unsatisfiability checks.
-  const bool additional_properties_explicitly_false =
-      schema.count("additionalProperties") && schema.at("additionalProperties").is<bool>() &&
-      !schema.at("additionalProperties").get<bool>();
-  const bool unevaluated_properties_closes_object = !schema.count("additionalProperties") &&
-                                                    schema.count("unevaluatedProperties") &&
-                                                    schema.at("unevaluatedProperties").is<bool>() &&
-                                                    !schema.at("unevaluatedProperties").get<bool>();
-  if ((additional_properties_explicitly_false || unevaluated_properties_closes_object) &&
-      !schema.count("patternProperties") && schema.count("required")) {
+  if (explicitly_closed && !schema.count("patternProperties") && schema.count("required")) {
     std::unordered_set<std::string> property_names;
     property_names.reserve(spec.properties.size());
     for (const auto& prop : spec.properties) {
