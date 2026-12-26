@@ -961,6 +961,38 @@ Result<SchemaSpecPtr, SchemaError> SchemaParser::Parse(
       }
       // An empty numeric range still permits strings, objects and other non-numbers.
     }
+
+    auto size_branch = [&](auto parsed,
+                           const std::string& suffix) -> Result<SchemaSpecPtr, SchemaError> {
+      if (parsed.IsOk()) {
+        return ResultOk(SchemaSpec::Make(std::move(parsed).Unwrap(), "", rule_name_hint + suffix));
+      }
+      if (parsed.ErrRef().Type() == SchemaErrorType::kUnsatisfiableSchema) {
+        return ResultOk(SchemaSpecPtr{});
+      }
+      return ResultErr(std::move(parsed).UnwrapErr());
+    };
+    if (schema_obj.count("minLength") || schema_obj.count("maxLength")) {
+      auto branch = size_branch(ParseString(schema_obj), "_string");
+      if (branch.IsErr()) return ResultErr(std::move(branch).UnwrapErr());
+      spec.string_schema = std::move(branch).Unwrap();
+    }
+    if (schema_obj.count("minItems") || schema_obj.count("maxItems")) {
+      // A typeless size constraint does not close an otherwise open array.
+      auto array_schema = schema_obj;
+      array_schema["items"] = picojson::value(true);
+      auto branch = size_branch(ParseArray(array_schema), "_array");
+      if (branch.IsErr()) return ResultErr(std::move(branch).UnwrapErr());
+      spec.array_schema = std::move(branch).Unwrap();
+    }
+    if (schema_obj.count("minProperties") || schema_obj.count("maxProperties")) {
+      // A typeless size constraint does not close an otherwise open object.
+      auto object_schema = schema_obj;
+      object_schema["additionalProperties"] = picojson::value(true);
+      auto branch = size_branch(ParseObject(object_schema), "_object");
+      if (branch.IsErr()) return ResultErr(std::move(branch).UnwrapErr());
+      spec.object_schema = std::move(branch).Unwrap();
+    }
     result = SchemaSpec::Make(std::move(spec), cache_key, rule_name_hint);
   }
 
@@ -3738,20 +3770,26 @@ int32_t JSONSchemaConverter::GenerateObject(
 }
 
 int32_t JSONSchemaConverter::GenerateAny(const AnySpec& spec, const std::string& rule_name) {
-  std::vector<int32_t> choices = {
-      RuleRef(kBasicString),
-      RuleRef(kBasicBoolean),
-      RuleRef(kBasicNull),
-      RuleRef(kBasicArray),
-      RuleRef(kBasicObject)
+  std::vector<int32_t> choices;
+  auto add_branch = [&](const std::optional<SchemaSpecPtr>& branch,
+                        const std::string& basic_rule,
+                        const std::string& suffix) {
+    if (!branch.has_value()) {
+      choices.push_back(RuleRef(basic_rule));
+    } else if (*branch) {
+      choices.push_back(RuleRef(CreateRule(*branch, rule_name + suffix)));
+    }
   };
   if (!spec.constrain_number) {
-    choices.insert(choices.begin(), RuleRef(kBasicNumber));
+    choices.push_back(RuleRef(kBasicNumber));
   } else if (spec.numeric_schema) {
-    choices.insert(
-        choices.begin(), RuleRef(CreateRule(spec.numeric_schema, rule_name + "_number"))
-    );
+    choices.push_back(RuleRef(CreateRule(spec.numeric_schema, rule_name + "_number")));
   }
+  add_branch(spec.string_schema, kBasicString, "_string");
+  choices.push_back(RuleRef(kBasicBoolean));
+  choices.push_back(RuleRef(kBasicNull));
+  add_branch(spec.array_schema, kBasicArray, "_array");
+  add_branch(spec.object_schema, kBasicObject, "_object");
   return Choice(choices);
 }
 
