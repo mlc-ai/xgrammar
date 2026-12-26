@@ -916,3 +916,44 @@ TEST(XGrammarFSMBuilderTest, TestRegexLargeRepeatWithoutBuilder) {
   // Repetitions whose estimated state count is too large report an error instead of hanging.
   EXPECT_TRUE(RegexFSMBuilder::Build("(abcdefghij){1,100000}").IsErr());
 }
+
+TEST(XGrammarFSMBuilderTest, TestCanBuildNonEmptyRegexCompactRepeatsAndProductivity) {
+  // Large bounded repetitions that exceed kMaxUnrolledRepeatStates are supported via compact
+  // repeat-reference rules when probed with a GrammarBuilder.
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^[a-z]{100000}$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^[a-z]{100000}$", /*json_string=*/false));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^(ab){100000}$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^[a-z]{100000,}$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^([a-z]{200}){200}$", /*json_string=*/true)
+  );
+  // Multiple large repeats in one rule reallocate probe_builder's rule storage across calls.
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex(
+      "^[a-z]{200}[0-9]{200}[a-f]{200}$", /*json_string=*/true
+  ));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex(
+      "^([a-z]{200}|[0-9]{200}|[A-Z]{200})$", /*json_string=*/false
+  ));
+
+  // When json_string=true eliminates every transition in a required repeat child, the whole
+  // pattern language is empty and must be rejected so JSON Schema can fall back.
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^\"{100000}$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^\"{100000}$", /*json_string=*/false));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^\\\\{100000}$", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^(a\"){100000}$", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^\"{200,}$", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^(\"{200}){200}$", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^a{100000}\"$", /*json_string=*/true));
+
+  // Zero-lower repetitions and live alternative branches remain non-empty under json_string=true.
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^\"{0,100000}$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^(\"{100000}|a)$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^(\"{100000})?$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^((a|\"){100000})$", /*json_string=*/true));
+  EXPECT_TRUE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^(\"?){200,}$", /*json_string=*/true));
+
+  // Unsupported or invalid patterns return false cleanly.
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("+a", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("a\\b", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("(a)\\1", /*json_string=*/true));
+  EXPECT_FALSE(GrammarFSMBuilder::CanBuildNonEmptyRegex("^[a-z]{3,1}$", /*json_string=*/true));
+}

@@ -1361,6 +1361,7 @@ class GrammarFSMBuilderImpl {
   static std::optional<FSMWithStartEnd> Choices(const GrammarExpr& expr, const Grammar& grammar);
   static std::optional<FSMWithStartEnd> TagDispatch(const Grammar::Impl::TagDispatch& tag_dispatch);
   static Result<FSMWithStartEnd> Regex(const std::string& regex, bool json_string = false);
+  static bool CanBuildNonEmptyRegex(const std::string& regex, bool json_string = false);
   /* Building tool functions.*/
   static std::optional<FSMWithStartEnd> BuildTagDispatchFSM(
       const std::vector<std::pair<std::string, int>>& string_trigger_rules,
@@ -1989,6 +1990,83 @@ Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(const std::string& regex, b
   result = result.SimplifyEpsilon();
   result = result.MergeEquivalentStates();
   return ResultOk(std::move(result));
+}
+
+bool GrammarFSMBuilderImpl::CanBuildNonEmptyRegex(const std::string& regex, bool json_string) {
+  GrammarBuilder probe_builder;
+  int32_t root_rule_id =
+      probe_builder.AddRuleWithHint("probe", probe_builder.AddRegex(regex, json_string));
+  Grammar probe_grammar = probe_builder.Get(root_rule_id);
+
+  std::vector<FSMWithStartEnd> rule_fsms;
+  for (int32_t rule_id = 0; rule_id < probe_grammar->NumRules(); ++rule_id) {
+    const auto& rule = probe_grammar->GetRule(rule_id);
+    const std::string rule_name = rule.name;
+    const auto& body_expr = probe_grammar->GetGrammarExpr(rule.body_expr_id);
+    XGRAMMAR_DCHECK(body_expr.type == Grammar::Impl::GrammarExprType::kRegex);
+    const std::string rule_regex = probe_grammar->GetRegexString(body_expr);
+    const bool rule_json_string = probe_grammar->GetRegexIsJSONString(body_expr);
+    auto build_result = rule_json_string
+                            ? RegexFSMBuilder::BuildWithForbiddenChars(
+                                  rule_regex,
+                                  GrammarFSMBuilder::JSONStringForbiddenChars(),
+                                  &probe_builder,
+                                  rule_name
+                              )
+                            : RegexFSMBuilder::Build(rule_regex, &probe_builder, rule_name);
+    if (build_result.IsErr()) {
+      return false;
+    }
+    rule_fsms.push_back(std::move(build_result).Unwrap());
+  }
+
+  // Child repeat rules are always appended with higher rule_ids than their parent, so
+  // evaluating productivity in reverse rule_id order resolves every dependency first.
+  const size_t num_rules = rule_fsms.size();
+  std::vector<bool> productive(num_rules, false);
+  for (size_t i = num_rules; i-- > 0;) {
+    const auto& fsm_wse = rule_fsms[i];
+    const auto& fsm = fsm_wse.GetFsm();
+    const int num_states = fsm_wse.NumStates();
+    const int start = fsm_wse.GetStart();
+    if (start < 0 || start >= num_states) {
+      continue;
+    }
+    std::vector<bool> visited(static_cast<size_t>(num_states), false);
+    std::queue<int> queue;
+    visited[static_cast<size_t>(start)] = true;
+    queue.push(start);
+    bool reaches_end = false;
+    while (!queue.empty()) {
+      int current = queue.front();
+      queue.pop();
+      if (fsm_wse.IsEndState(current)) {
+        reaches_end = true;
+        break;
+      }
+      for (const auto& edge : fsm.GetEdges(current)) {
+        bool traversable = true;
+        if (edge.IsRuleRef()) {
+          int32_t ref_id = edge.GetRefRuleId();
+          XGRAMMAR_DCHECK(ref_id >= 0 && static_cast<size_t>(ref_id) < num_rules);
+          traversable = productive[static_cast<size_t>(ref_id)];
+        } else if (edge.IsRepeatRef()) {
+          auto repeat_info = fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
+          int32_t ref_id = repeat_info.RuleId();
+          XGRAMMAR_DCHECK(ref_id >= 0 && static_cast<size_t>(ref_id) < num_rules);
+          // Zero repetitions accept the empty string even if the repeated child is empty.
+          traversable = repeat_info.Lower() == 0 || productive[static_cast<size_t>(ref_id)];
+        }
+        if (traversable && !visited[static_cast<size_t>(edge.target)]) {
+          visited[static_cast<size_t>(edge.target)] = true;
+          queue.push(edge.target);
+        }
+      }
+    }
+    productive[i] = reaches_end;
+  }
+
+  return productive[0];
 }
 
 /*!
@@ -4094,6 +4172,10 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilder::Choices(
 
 Result<FSMWithStartEnd> GrammarFSMBuilder::Regex(const std::string& regex, bool json_string) {
   return GrammarFSMBuilderImpl::Regex(regex, json_string);
+}
+
+bool GrammarFSMBuilder::CanBuildNonEmptyRegex(const std::string& regex, bool json_string) {
+  return GrammarFSMBuilderImpl::CanBuildNonEmptyRegex(regex, json_string);
 }
 
 Result<FSMWithStartEnd> GrammarFSMBuilder::FromRegularGrammar(
