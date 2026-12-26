@@ -2286,6 +2286,35 @@ def test_object_error_handle():
     )
 
 
+@pytest.mark.parametrize("keyword", ["additionalProperties", "unevaluatedProperties"])
+@pytest.mark.parametrize("strict_mode", [True, False])
+def test_closed_object_min_properties_with_property_names(keyword, strict_mode):
+    schema = {
+        "type": "object",
+        "properties": {"p": {}},
+        "propertyNames": {"maxLength": 5},
+        keyword: False,
+        "minProperties": 2,
+    }
+    message = "minProperties is greater than the number of properties"
+    with pytest.raises(RuntimeError, match=message):
+        xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=strict_mode)
+
+
+def test_property_names_with_feasible_min_properties():
+    schema = {
+        "type": "object",
+        "properties": {"p": {}},
+        "propertyNames": {"maxLength": 5},
+        "minProperties": 1,
+        "additionalProperties": False,
+    }
+    check_schema_with_instance(schema, {"p": 1})
+    check_schema_with_instance(
+        {**schema, "additionalProperties": True, "minProperties": 2}, {"p": 1, "q": 2}
+    )
+
+
 def test_closed_object_required_not_in_properties():
     """Regression test for #1029: a closed object whose required key is not a declared
     property is unsatisfiable. Do not raise when the object is only closed by strict_mode
