@@ -1508,7 +1508,8 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
             std::to_string(spec.max_properties) + " < " + std::to_string(spec.required.size())
     );
   }
-  if (spec.pattern_properties.empty() && !spec.property_names &&
+  // With named properties, propertyNames can restrict keys but cannot add any.
+  if (spec.pattern_properties.empty() && (!spec.property_names || !spec.properties.empty()) &&
       !spec.allow_additional_properties && !spec.allow_unevaluated_properties &&
       spec.min_properties > static_cast<int>(spec.properties.size())) {
     return ResultErr<SchemaError>(
