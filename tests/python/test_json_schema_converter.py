@@ -2286,6 +2286,16 @@ def test_object_error_handle():
     )
 
 
+def test_min_properties_with_property_names():
+    schema = {"type": "object", "propertyNames": {"maxLength": 5}, "minProperties": 2}
+    closed = {**schema, "properties": {"p": {}}, "additionalProperties": False}
+    with pytest.raises(RuntimeError, match="minProperties .* 2 > 1"):
+        xgr.Grammar.from_json_schema(closed)
+
+    check_schema_with_instance({**closed, "minProperties": 1}, {"p": 1})
+    check_schema_with_instance(schema, {"p": 1, "q": 2})
+
+
 def test_closed_object_required_not_in_properties():
     """Regression test for #1029: a closed object whose required key is not a declared
     property is unsatisfiable. Do not raise when the object is only closed by strict_mode
