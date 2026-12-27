@@ -334,6 +334,30 @@ def test_regex_macro_large_repetition_subrule():
     assert not _is_grammar_accept_string(grammar, "aBc")
 
 
+@pytest.mark.parametrize(
+    "pattern, input_str, accepted",
+    [
+        ("N/A|[a-z]{200}", "N/A", True),
+        ("N/A|[a-z]{200}", "a" * 200, True),
+        ("N/A|[a-z]{200}", "abcN/A", False),
+        ("(|[a-z]{10,300})", "", True),
+        ("(|[a-z]{10,300})", "a" * 10, True),
+        ("(|[a-z]{10,300})", "abc", False),
+        ("([a-z]{10,300})?", "abc", False),
+        ("id([a-z]{129}|[0-9])", "id" + "a" * 129, True),
+        ("id([a-z]{129}|[0-9])", "idabc1", False),
+    ],
+)
+def test_large_repetition_next_to_alternative(pattern: str, input_str: str, accepted: bool):
+    # The alternatives must not be reachable from inside the repetition.
+    grammar = xgr.Grammar.from_ebnf(f'root ::= Regex("{pattern}")')
+    assert _is_grammar_accept_string(grammar, input_str) == accepted
+    grammar = xgr.Grammar.from_json_schema(
+        json.dumps({"type": "string", "pattern": f"^({pattern})$"})
+    )
+    assert _is_grammar_accept_string(grammar, json.dumps(input_str)) == accepted
+
+
 def test_regex_macro_large_repetition_nullable_rule():
     # The allow-empty analysis must handle large repetitions without building their FSM.
     grammar = xgr.Grammar.from_ebnf('root ::= r "z"\nr ::= Regex("(ab){0,50000}")')
