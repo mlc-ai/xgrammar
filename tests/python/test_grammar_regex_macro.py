@@ -2,12 +2,16 @@
 
 import json
 import sys
-from typing import Optional
+from typing import List, Optional
 
 import pytest
 
 import xgrammar as xgr
-from xgrammar.testing import _ebnf_to_grammar_no_normalization, _is_grammar_accept_string
+from xgrammar.testing import (
+    _ebnf_to_grammar_no_normalization,
+    _is_grammar_accept_string,
+    _regex_to_ebnf,
+)
 
 
 def test_regex_macro_parse_and_print():
@@ -470,6 +474,160 @@ def test_json_schema_pattern_fallback_to_cfg():
     assert "Regex(" not in str(grammar)
     assert _is_grammar_accept_string(grammar, '"你好"')
     assert not _is_grammar_accept_string(grammar, '"ab"')
+
+
+@pytest.mark.parametrize(
+    "pattern, accepted, rejected",
+    [
+        (
+            "^[a-z]{100000}$",
+            ['"' + "a" * 100000 + '"'],
+            ['"' + "a" * 99999 + '"', '"' + "a" * 100001 + '"', '"1"'],
+        ),
+        ("^(ab){100000}$", ['"' + "ab" * 100000 + '"'], ['"' + "ab" * 99999 + '"', '"a"']),
+        (
+            "^[a-z]{100000,}$",
+            ['"' + "a" * 100000 + '"', '"' + "a" * 100003 + '"'],
+            ['"' + "a" * 99999 + '"'],
+        ),
+        ("^([a-z]{200}){200}$", ['"' + "a" * 40000 + '"'], ['"' + "a" * 39999 + '"']),
+        (
+            "^.{100000}$",
+            ['"' + "a" * 100000 + '"'],
+            ['"' + "a" * 99999 + '""', '"' + "a" * 99999 + '\\"'],
+        ),
+    ],
+)
+def test_json_schema_pattern_large_repeat_uses_regex_macro(
+    pattern: str, accepted: List[str], rejected: List[str]
+) -> None:
+    schema = json.dumps({"type": "string", "pattern": pattern})
+
+    grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
+
+    assert f'Regex("{pattern}", json_string=true)' in str(grammar)
+    for instance in accepted:
+        assert _is_grammar_accept_string(grammar, instance), f"should accept {instance[:20]}"
+    for instance in rejected:
+        assert not _is_grammar_accept_string(grammar, instance), f"should reject {instance[:20]}"
+
+
+@pytest.mark.parametrize(
+    "pattern, prefixes",
+    [
+        (
+            "^[a-z]{100000}$",
+            [
+                "",
+                '"',
+                '"a',
+                '"aaa',
+                '"' + "a" * 99999,
+                '"' + "a" * 100000,
+                '"' + "a" * 100000 + '"',
+                '"1',
+                '""',
+            ],
+        ),
+        (
+            "^(ab){2,100000}c$",
+            [
+                "",
+                '"',
+                '"a',
+                '"ab',
+                '"aba',
+                '"abab',
+                '"ababc',
+                '"ababc"',
+                '"' + "ab" * 1000 + "c",
+                '"' + "ab" * 1000 + 'c"',
+                '"ac',
+            ],
+        ),
+    ],
+)
+def test_json_schema_pattern_large_repeat_matches_cfg_token_masks(
+    pattern: str, prefixes: List[str]
+) -> None:
+    vocab = [bytes([b]) for b in range(256)] + [
+        b"aa",
+        b"aaa",
+        b"ab",
+        b"abab",
+        b'a"',
+        b'"a',
+        b'c"',
+        b"123",
+    ]
+    tokenizer_info = xgr.TokenizerInfo(vocab)
+    compiler = xgr.GrammarCompiler(tokenizer_info, cache_enabled=False)
+    schema = json.dumps({"type": "string", "pattern": pattern})
+    cfg_body = _regex_to_ebnf(pattern, with_rule_name=False)
+    cfg_grammar = xgr.Grammar.from_ebnf(f'root ::= "\\"" ({cfg_body}) "\\""')
+
+    fsm_grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
+    fsm_compiled = compiler.compile_grammar(fsm_grammar)
+    cfg_compiled = compiler.compile_grammar(cfg_grammar)
+
+    assert f'Regex("{pattern}", json_string=true)' in str(fsm_grammar)
+    for prefix in prefixes:
+        fsm_matcher = xgr.GrammarMatcher(fsm_compiled)
+        cfg_matcher = xgr.GrammarMatcher(cfg_compiled)
+        fsm_ok = fsm_matcher.accept_string(prefix) if prefix else True
+        cfg_ok = cfg_matcher.accept_string(prefix) if prefix else True
+        assert fsm_ok == cfg_ok, f"accept mismatch on prefix len={len(prefix)}"
+        if fsm_ok:
+            assert fsm_matcher.is_terminated() == cfg_matcher.is_terminated()
+            fsm_mask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+            cfg_mask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+            fsm_matcher.fill_next_token_bitmask(fsm_mask)
+            cfg_matcher.fill_next_token_bitmask(cfg_mask)
+            assert fsm_mask.tolist() == cfg_mask.tolist(), f"mask mismatch on len={len(prefix)}"
+        else:
+            assert not cfg_ok
+
+
+@pytest.mark.parametrize(
+    "pattern, expect_regex, accepted, rejected",
+    [
+        ('^"{100000}$', False, [], []),
+        ("^\\\\{100000}$", False, [], []),
+        ('^(a"){100000}$', False, [], []),
+        ('^"{200,}$', False, [], []),
+        ('^("{200}){200}$', False, [], []),
+        ('^a{100000}"$', False, [], []),
+        ('^"{0,100000}$', True, ['""'], ['"""', '"a"']),
+        ('^("{100000}|a)$', True, ['"a"'], ['""', '"b"']),
+        ('^("{100000})?$', True, ['""'], ['"""', '"a"']),
+        ('^((a|"){100000})$', True, ['"' + "a" * 100000 + '"'], ['"' + "a" * 99999 + '""']),
+    ],
+)
+def test_json_schema_pattern_large_repeat_checks_referenced_rule_productivity(
+    pattern: str, expect_regex: bool, accepted: List[str], rejected: List[str]
+) -> None:
+    schema = json.dumps({"type": "string", "pattern": pattern})
+
+    grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
+
+    uses_regex = "Regex(" in str(grammar)
+    assert uses_regex is expect_regex, f"unexpected uses_regex={uses_regex} for {pattern}"
+    for instance in accepted:
+        assert _is_grammar_accept_string(grammar, instance)
+    for instance in rejected:
+        assert not _is_grammar_accept_string(grammar, instance)
+
+
+def test_json_schema_pattern_medium_large_repeat_preflight_avoids_unrolling() -> None:
+    repeat_count = 8000
+    pattern = f"^[a-z]{{{repeat_count}}}$"
+    schema = json.dumps({"type": "string", "pattern": pattern})
+
+    grammar = xgr.Grammar.from_json_schema(schema, any_whitespace=False)
+
+    assert f'Regex("{pattern}", json_string=true)' in str(grammar)
+    assert _is_grammar_accept_string(grammar, '"' + "a" * repeat_count + '"')
+    assert not _is_grammar_accept_string(grammar, '"' + "a" * (repeat_count - 1) + '"')
 
 
 def test_json_schema_pattern_properties():

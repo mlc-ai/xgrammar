@@ -2528,20 +2528,8 @@ int32_t JSONSchemaConverter::RegexExpression(
           return character >= 0x20 && character <= 0x7e;
         });
   }
-  if (can_use_fsm) {
-    auto fsm_result = GrammarFSMBuilder::Regex(regex, json_string);
-    if (fsm_result.IsOk()) {
-      auto fsm = std::move(fsm_result).Unwrap();
-      std::unordered_set<int> reachable_states;
-      fsm.GetReachableStates(&reachable_states);
-      bool language_is_empty =
-          std::none_of(reachable_states.begin(), reachable_states.end(), [&](int state) {
-            return fsm.IsEndState(state);
-          });
-      if (!language_is_empty) {
-        return builder_.AddRegex(regex, json_string);
-      }
-    }
+  if (can_use_fsm && GrammarFSMBuilder::CanBuildNonEmptyRegex(regex, json_string)) {
+    return builder_.AddRegex(regex, json_string);
   }
 
   // Keep regex conversion independent. Only the uncommon fallback path converts its existing

@@ -407,6 +407,14 @@ class GrammarFSMBuilder {
    */
   static Result<FSMWithStartEnd> Regex(const std::string& regex, bool json_string = false);
   /*!
+   * \brief Check whether a regex pattern can be built by GrammarFSMBuilder (including compact
+   * repeat-reference rules for large bounded repetitions) and accepts a non-empty language.
+   * \param regex The regex pattern string.
+   * \param json_string Whether the regex matches the body of a JSON string literal. If true,
+   * the characters in JSONStringForbiddenChars() are excluded from every character match.
+   */
+  static bool CanBuildNonEmptyRegex(const std::string& regex, bool json_string = false);
+  /*!
    * \brief Flatten a regular EBNF grammar without reinterpreting its terminal expressions.
    * Supports finite rule calls, direct tail self-recursion, and repetition. Each call gets
    * separate return states. Other recursion, non-byte terminals, and rule annotations return
