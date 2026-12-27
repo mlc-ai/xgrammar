@@ -504,25 +504,27 @@ int32_t CohereXMLToolCallingConverter::GenerateArray(
     );
   }
 
-  int32_t prefix_part = Sequence(item_patterns);
-  if (!additional_item_pattern.has_value()) {
-    return prefix_part;
+  int32_t suffix = Empty();
+  if (additional_item_pattern.has_value()) {
+    int64_t prefix_count = static_cast<int64_t>(item_patterns.size());
+    suffix = Repeat(
+        rule_name + "_additional_items",
+        *additional_item_pattern,
+        static_cast<int>(std::max<int64_t>(0, spec.min_items - prefix_count)),
+        spec.max_items == -1 ? -1 : static_cast<int>(spec.max_items - prefix_count)
+    );
   }
-
-  int64_t min_additional = std::max(
-      static_cast<int64_t>(0), spec.min_items - static_cast<int64_t>(item_patterns.size())
-  );
-  int64_t max_additional =
-      spec.max_items == -1 ? -1 : spec.max_items - static_cast<int64_t>(item_patterns.size());
-  return Sequence(
-      {prefix_part,
-       Repeat(
-           rule_name + "_additional_items",
-           *additional_item_pattern,
-           static_cast<int>(min_additional),
-           max_additional == -1 ? -1 : static_cast<int>(max_additional)
-       )}
-  );
+  // A prefixItems entry constrains its position but does not require it, so the list may end after
+  // any entry once minItems is satisfied.
+  for (size_t index = item_patterns.size(); index-- > 0;) {
+    suffix = Sequence({item_patterns[index], suffix});
+    if (static_cast<int64_t>(index) >= spec.min_items) {
+      suffix = RuleRef(builder_.AddRuleWithHint(
+          rule_name + "_suffix_" + std::to_string(index), Choice({Empty(), suffix})
+      ));
+    }
+  }
+  return suffix;
 }
 
 int32_t CohereXMLToolCallingConverter::FormatProperty(
