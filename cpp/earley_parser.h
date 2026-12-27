@@ -500,6 +500,16 @@ class EarleyParser {
     return RuleHasCapture(rule_id) || RuleHasHiddenBytes(rule_id);
   }
 
+  /*!
+   * \brief Whether the right recursion to the root must not be optimized for a referenced rule.
+   * The optimization gives every occurrence of the child the start position kNoPrevInputPos, but
+   * RemoveCommittedLazyStates tells the occurrences of a lazy rule apart by their start position.
+   */
+  bool LazyRuleNeedsStartPos(int32_t ref_rule_id, int32_t parent_start_pos) const {
+    return parent_start_pos == ParserState::kNoPrevInputPos &&
+           grammar_->GetRule(ref_rule_id).is_lazy;
+  }
+
   /*! \brief Record a capture or hidden-span event for a completed rule in the current row. */
   void RecordCaptureEvent(const ParserState& state, bool marker_present);
 

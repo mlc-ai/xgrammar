@@ -2326,6 +2326,25 @@ def test_ebnf_lazy_mask_matches_lark_form() -> None:
     assert _mask_allowed_token_ids(matcher) == [1]
 
 
+@pytest.mark.parametrize("body", ["r+", "r r?", "r? r", "r | r r"])
+def test_ebnf_lazy_occurrences_at_the_end_are_independent(body: str) -> None:
+    grammar = xgr.Grammar.from_ebnf(f'root ::= {body}\nr[lazy] ::= [a-z]+ ";"')
+    _assert_grammar_language(grammar, ["ab;", "ab;cd;"], ["ab;cd", "ab;;"])
+
+
+@pytest.mark.parametrize("budget", ["max_tokens=3", "max_chars=3"])
+@pytest.mark.parametrize("marker", ["stop", "suffix"])
+def test_lark_budget_of_a_final_rule_after_other_text(marker: str, budget: str) -> None:
+    grammar = xgr.Grammar.from_lark(f'start: "!" r\nr[{marker}="!", {budget}]: /a*/')
+    tokenizer_info = xgr.TokenizerInfo(["a", "!", "</s>"], stop_token_ids=[2])
+    matcher = xgr.GrammarMatcher(xgr.GrammarCompiler(tokenizer_info).compile_grammar(grammar))
+    assert matcher.accept_token(1)
+    for _ in range(3):
+        assert 0 in _mask_allowed_token_ids(matcher)
+        assert matcher.accept_token(0)
+    assert 0 not in _mask_allowed_token_ids(matcher)
+
+
 # Combined attributes: lazy + max_tokens + capture interacting in one grammar.
 
 COMBINED_TOKENIZER = xgr.TokenizerInfo(["x", "<t>", ">", "a", "b", "ab"])
