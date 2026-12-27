@@ -1557,6 +1557,36 @@ def test_cohere_nested_dict_and_list_values():
     _check_cohere_grammar(schema, named_list_item, False)
 
 
+@pytest.mark.parametrize(
+    "bounds, accepted_lengths",
+    [
+        ({"items": False}, [0, 1, 2]),
+        ({"items": {"type": "integer"}, "maxItems": 3}, [0, 1, 2, 3]),
+        ({"items": False, "minItems": 1}, [1, 2]),
+        ({"items": {"type": "integer"}, "minItems": 3}, [3, 4]),
+    ],
+)
+def test_cohere_prefix_items_are_optional_beyond_min_items(bounds, accepted_lengths):
+    item_schema = {"type": "integer"}
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "array", "prefixItems": [item_schema] * 2, **bounds}},
+        "required": ["a"],
+    }
+    grammar = Grammar.from_ebnf(_json_schema_to_ebnf(schema, json_format="cohere_xml"))
+    lengths = [
+        length
+        for length in range(5)
+        if _is_grammar_accept_string(
+            grammar,
+            '<cofl:value name="a" type="list">'
+            + '<cofl:value type="json">1</cofl:value>' * length
+            + "</cofl:value>",
+        )
+    ]
+    assert lengths == accepted_lengths
+
+
 def test_cohere_additional_properties_with_declared_keys():
     """Additional properties support Cohere keys without reusing declared names."""
     schema = {
