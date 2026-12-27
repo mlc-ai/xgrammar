@@ -1301,11 +1301,15 @@ FSMWithStartEnd FSMWithStartEnd::SimplifyEpsilon(int max_num_states) const {
   std::vector<std::pair<int32_t, int32_t>> epsilon_edges;
 
   std::vector<bool> has_exclude_token(NumStates(), false);
+  std::vector<bool> has_repeat(NumStates(), false);
   for (int i = 0; i < NumStates(); i++) {
     for (const auto& edge : fsm_->GetEdges(i)) {
       if (edge.IsExcludeToken()) {
         has_exclude_token[i] = true;
         break;
+      }
+      if (edge.IsRepeatRef()) {
+        has_repeat[i] = true;
       }
     }
   }
@@ -1347,12 +1351,20 @@ FSMWithStartEnd FSMWithStartEnd::SimplifyEpsilon(int max_num_states) const {
     }
   }
 
-  // a --> epsilon --> b, and b doesn't have other inward edges.
+  // a --> epsilon --> b, and b doesn't have other inward edges. The parser returns to the source
+  // state of a repeat edge after every repetition, so do not merge that state into a state that
+  // is accepting or has other outward edges.
+  std::vector<bool> class_has_repeat(NumStates(), false);
+  for (int i = 0; i < NumStates(); i++) {
+    if (has_repeat[i]) {
+      class_has_repeat[equiv_node[i]] = true;
+    }
+  }
   for (const auto& [from_raw, to_raw] : epsilon_edges) {
     const int& from = equiv_node[from_raw];
     const int& to = equiv_node[to_raw];
     if (in_degree[to] == 1 && equiv_node[GetStart()] != to && !has_exclude_token[from_raw] &&
-        !has_exclude_token[to_raw]) {
+        !has_exclude_token[to_raw] && !class_has_repeat[to]) {
       union_find_set.Add(from);
       union_find_set.Add(to);
       union_find_set.Union(from, to);
@@ -1499,12 +1511,24 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
       }
     }
 
+    auto has_repeat_edge = [&](int state) {
+      const auto& edges = result.GetFsm().GetEdges(state);
+      return std::any_of(edges.begin(), edges.end(), [](const FSMEdge& edge) {
+        return edge.IsRepeatRef();
+      });
+    };
+
     // Case 1: Like ab | ac | ad, then they can be merged into a(b | c | d).
     bool is_equiv_successor = false;
     for (int i = 0; i < n; i++) {
       // The start state is also entered without taking any edge, so it is never equivalent to
       // a state that is only reached through the start state's own self-loop label.
       if (incoming_distinct_count[i] != 1 || union_find_set.Count(i) || i == result.GetStart()) {
+        continue;
+      }
+      // The parser returns to the source state of a repeat edge after every repetition, so the
+      // state must not get the outgoing edges or the acceptance of another one.
+      if (has_repeat_edge(i)) {
         continue;
       }
       int previous_state = single_incoming_source[i];
@@ -1520,7 +1544,7 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentStates(int max_result_num_states
         auto edges_to_sibling = siblings.Slice(group_begin, group_end);
         group_begin = group_end;
         if (sibling <= i || incoming_distinct_count[sibling] != 1 || sibling == result.GetStart() ||
-            result.IsEndState(sibling) != result.IsEndState(i)) {
+            result.IsEndState(sibling) != result.IsEndState(i) || has_repeat_edge(sibling)) {
           continue;
         }
         // Check if the edges from previous_state to i and sibling are the same.
