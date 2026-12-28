@@ -40,7 +40,8 @@ messages = [
     {"role": "user", "content": "Introduce yourself in JSON briefly."},
 ]
 texts = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-model_inputs = tokenizer(texts, return_tensors="pt").to(model.device)
+# The rendered chat template already includes the required special tokens.
+model_inputs = tokenizer(texts, add_special_tokens=False, return_tensors="pt").to(model.device)
 ```
 
 ## Compile Grammar
