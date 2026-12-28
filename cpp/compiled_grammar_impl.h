@@ -8,6 +8,7 @@
 
 #include <xgrammar/grammar.h>
 
+#include <bitset>
 #include <condition_variable>
 #include <exception>
 #if XGRAMMAR_BUILD_CXX_TESTS
@@ -203,6 +204,11 @@ class CompiledGrammar::Impl {
   /*! \brief Generate every token mask before serialization. */
   void MaterializeAdaptiveTokenMaskCache();
 
+  /*! \brief Get the immutable counted-repetition analysis, computing it once per compiled grammar.
+   */
+  const std::vector<std::optional<struct RepetitionFollowBytes>>& GetCountedRepetitionBodies(
+  ) const;
+
   Grammar GetGrammar() const { return grammar; }
 
   TokenizerInfo GetTokenizerInfo() const { return tokenizer_info; }
@@ -215,6 +221,20 @@ class CompiledGrammar::Impl {
       const TokenizerInfo& tokenizer_info
   );
   friend std::size_t MemorySize(const Impl& impl);
+
+ private:
+  mutable std::once_flag counted_repetition_bodies_once_;
+  mutable std::vector<std::optional<RepetitionFollowBytes>> counted_repetition_bodies_;
+};
+
+/*!
+ * \brief The bytes that can follow a counted repetition, under all and under any reference, and
+ * the largest upper bound of those references.
+ */
+struct RepetitionFollowBytes {
+  std::bitset<256> under_all;
+  std::bitset<256> under_any;
+  int32_t max_upper = 0;
 };
 
 /*!
@@ -229,6 +249,7 @@ class CompiledGrammar::Impl {
 void PopulateRepeatInteriorBitsets(
     const Grammar& grammar,
     const TokenizerInfo& tokenizer_info,
+    const std::vector<std::optional<RepetitionFollowBytes>>& counted_repetition_bodies,
     std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>* cache
 );
 

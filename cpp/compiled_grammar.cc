@@ -103,16 +103,6 @@ bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet*
 }
 
 /*!
- * \brief The bytes that can follow a counted repetition, under all and under any reference, and
- * the largest upper bound of those references.
- */
-struct RepetitionFollowBytes {
-  ByteSet under_all;
-  ByteSet under_any;
-  int32_t max_upper = 0;
-};
-
-/*!
  * \brief The rules whose start state gets the counted-repetition fast path.
  *
  * A rule qualifies when it matches one codepoint of a character class (IsPlainCharacterClassRule)
@@ -276,14 +266,22 @@ RepetitionTokenClass ClassifyRepetitionToken(
 
 }  // namespace
 
+const std::vector<std::optional<RepetitionFollowBytes>>&
+CompiledGrammar::Impl::GetCountedRepetitionBodies() const {
+  std::call_once(counted_repetition_bodies_once_, [this] {
+    counted_repetition_bodies_ = FindCountedRepetitionBodies(grammar);
+  });
+  return counted_repetition_bodies_;
+}
+
 void PopulateRepeatInteriorBitsets(
     const Grammar& grammar,
     const TokenizerInfo& tokenizer_info,
+    const std::vector<std::optional<RepetitionFollowBytes>>& counted_repetition_bodies,
     std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>* cache
 ) {
   using StoreType = AdaptiveTokenMask::StoreType;
   const auto& sorted_vocab = tokenizer_info.GetSortedDecodedVocab();
-  const auto counted_repetition_bodies = FindCountedRepetitionBodies(grammar);
   for (auto& [state, mask] : *cache) {
     mask.repeat_interior_char_counts.clear();
     mask.repeat_interior_bitsets.clear();
@@ -592,7 +590,12 @@ std::optional<SerializationError> DeserializeJSONValue(
   }
   // The repeat-interior fast path is derived from the grammar, so it is rebuilt here instead of
   // being part of the serialized form.
-  PopulateRepeatInteriorBitsets(impl->grammar, tokenizer_info, &impl->adaptive_token_mask_cache);
+  PopulateRepeatInteriorBitsets(
+      impl->grammar,
+      tokenizer_info,
+      impl->GetCountedRepetitionBodies(),
+      &impl->adaptive_token_mask_cache
+  );
   return std::nullopt;
 }
 
@@ -604,7 +607,8 @@ std::size_t MemorySize(const CompiledGrammar::Impl& impl) {
     lock.lock();
   }
   return MemorySize(impl.grammar) + MemorySize(impl.adaptive_token_mask_cache) +
-         MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset);
+         MemorySize(impl.tag_dispatch_rule_id_to_second_slicing_bitset) +
+         MemorySize(impl.GetCountedRepetitionBodies());
 }
 
 std::size_t CompiledGrammar::MemorySizeBytes() const { return MemorySize(*pimpl_); }
