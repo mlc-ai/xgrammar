@@ -431,11 +431,231 @@ bool TypeSetsOverlap(
   return false;
 }
 
-bool FiniteValuesOverlap(
-    const std::vector<picojson::value>& lhs, const std::vector<picojson::value>& rhs
+// Bounds worst-case pairwise checks when nested doubles require recursive overlap checks.
+constexpr size_t kMaxPairwiseFallbackComparisons = 65536;
+
+constexpr uint8_t kJsonTypeNull = 1u << 0;
+constexpr uint8_t kJsonTypeBool = 1u << 1;
+constexpr uint8_t kJsonTypeNumber = 1u << 2;  // Unifies "integer" and "number".
+constexpr uint8_t kJsonTypeString = 1u << 3;
+constexpr uint8_t kJsonTypeArray = 1u << 4;
+constexpr uint8_t kJsonTypeObject = 1u << 5;
+
+uint8_t TypeSetToMask(const std::unordered_set<std::string>& type_set) {
+  uint8_t mask = 0;
+  for (const auto& type : type_set) {
+    if (type == "null") {
+      mask |= kJsonTypeNull;
+    } else if (type == "boolean") {
+      mask |= kJsonTypeBool;
+    } else if (type == "integer" || type == "number") {
+      mask |= kJsonTypeNumber;
+    } else if (type == "string") {
+      mask |= kJsonTypeString;
+    } else if (type == "array") {
+      mask |= kJsonTypeArray;
+    } else if (type == "object") {
+      mask |= kJsonTypeObject;
+    }
+  }
+  return mask;
+}
+
+uint8_t ValueTypeBit(const picojson::value& value) {
+  if (value.is<picojson::null>()) return kJsonTypeNull;
+  if (value.is<bool>()) return kJsonTypeBool;
+  if (IsNumericValue(value)) return kJsonTypeNumber;
+  if (value.is<std::string>()) return kJsonTypeString;
+  if (value.is<picojson::array>()) return kJsonTypeArray;
+  if (value.is<picojson::object>()) return kJsonTypeObject;
+  return 0;
+}
+
+void AppendLengthPrefixedString(const std::string& s, std::string* out) {
+  out->push_back('s');
+  out->append(std::to_string(s.size()));
+  out->push_back(':');
+  out->append(s);
+}
+
+// Builds an order-independent, injective key for JSON values that contain no double.
+// Returns false if any double is encountered (nested doubles need recursive overlap checks).
+bool TryCanonicalizeExactJSONValue(const picojson::value& value, std::string* out) {
+  // Check int64_t before double because picojson::value::is<double>() returns true for int64_t.
+  if (value.is<int64_t>()) {
+    out->push_back('i');
+    out->append(std::to_string(value.get<int64_t>()));
+    out->push_back(';');
+    return true;
+  }
+  if (value.is<double>()) {
+    return false;
+  }
+  if (value.is<picojson::null>()) {
+    out->push_back('n');
+    return true;
+  }
+  if (value.is<bool>()) {
+    out->push_back(value.get<bool>() ? 't' : 'f');
+    return true;
+  }
+  if (value.is<std::string>()) {
+    AppendLengthPrefixedString(value.get<std::string>(), out);
+    return true;
+  }
+  if (value.is<picojson::array>()) {
+    out->push_back('[');
+    const auto& arr = value.get<picojson::array>();
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) out->push_back(',');
+      if (!TryCanonicalizeExactJSONValue(arr[i], out)) {
+        return false;
+      }
+    }
+    out->push_back(']');
+    return true;
+  }
+  if (value.is<picojson::object>()) {
+    // Sort keys explicitly because PICOJSON_USE_ORDERED_OBJECT preserves insertion order.
+    const auto& obj = value.get<picojson::object>();
+    std::vector<std::pair<const std::string*, const picojson::value*>> entries;
+    entries.reserve(obj.size());
+    for (const auto& [key, entry_value] : obj) {
+      entries.emplace_back(&key, &entry_value);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
+      return *lhs.first < *rhs.first;
+    });
+    out->push_back('{');
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (i > 0) out->push_back(',');
+      AppendLengthPrefixedString(*entries[i].first, out);
+      out->push_back(':');
+      if (!TryCanonicalizeExactJSONValue(*entries[i].second, out)) {
+        return false;
+      }
+    }
+    out->push_back('}');
+    return true;
+  }
+  return false;
+}
+
+enum class OneOfArmAddStatus {
+  kAdded,
+  kOverlap,
+  kNeedsFallback,
+};
+
+class OneOfDisjointnessTracker {
+ public:
+  OneOfArmAddStatus TryAddTypeSet(const std::unordered_set<std::string>& type_set) {
+    uint8_t mask = TypeSetToMask(type_set);
+    if ((mask & (claimed_type_mask_ | seen_value_type_mask_)) != 0) {
+      return OneOfArmAddStatus::kOverlap;
+    }
+    claimed_type_mask_ |= mask;
+    return OneOfArmAddStatus::kAdded;
+  }
+
+  OneOfArmAddStatus TryAddFiniteValues(const std::vector<picojson::value>& values) {
+    // Check all values against prior arms before recording any value from this arm so
+    // duplicate values within a single enum arm remain disjoint from other arms.
+    std::vector<int64_t> arm_int64s;
+    std::vector<const std::string*> arm_strings;
+    std::vector<std::string> arm_containers;
+    bool arm_has_null = false;
+    uint8_t arm_bool_mask = 0;
+    bool arm_has_double = false;
+    uint8_t arm_type_mask = 0;
+
+    for (const auto& value : values) {
+      uint8_t type_bit = ValueTypeBit(value);
+      if (type_bit == 0) {
+        return OneOfArmAddStatus::kNeedsFallback;
+      }
+      if ((type_bit & claimed_type_mask_) != 0) {
+        return OneOfArmAddStatus::kOverlap;
+      }
+      arm_type_mask |= type_bit;
+
+      // Check int64_t before double because picojson::value::is<double>() returns true for int64_t.
+      if (value.is<int64_t>()) {
+        int64_t number = value.get<int64_t>();
+        if (has_top_double_ || seen_int64s_.count(number) != 0) {
+          return OneOfArmAddStatus::kOverlap;
+        }
+        arm_int64s.push_back(number);
+      } else if (value.is<double>()) {
+        if (has_top_double_ || !seen_int64s_.empty()) {
+          return OneOfArmAddStatus::kOverlap;
+        }
+        arm_has_double = true;
+      } else if (value.is<picojson::null>()) {
+        if (has_null_) {
+          return OneOfArmAddStatus::kOverlap;
+        }
+        arm_has_null = true;
+      } else if (value.is<bool>()) {
+        uint8_t bit = value.get<bool>() ? 2u : 1u;
+        if ((seen_bool_mask_ & bit) != 0) {
+          return OneOfArmAddStatus::kOverlap;
+        }
+        arm_bool_mask |= bit;
+      } else if (value.is<std::string>()) {
+        const auto& str = value.get<std::string>();
+        if (seen_strings_.count(str) != 0) {
+          return OneOfArmAddStatus::kOverlap;
+        }
+        arm_strings.push_back(&str);
+      } else {
+        std::string key;
+        if (!TryCanonicalizeExactJSONValue(value, &key)) {
+          return OneOfArmAddStatus::kNeedsFallback;
+        }
+        if (seen_containers_.count(key) != 0) {
+          return OneOfArmAddStatus::kOverlap;
+        }
+        arm_containers.push_back(std::move(key));
+      }
+    }
+
+    seen_value_type_mask_ |= arm_type_mask;
+    has_null_ = has_null_ || arm_has_null;
+    seen_bool_mask_ |= arm_bool_mask;
+    has_top_double_ = has_top_double_ || arm_has_double;
+    seen_int64s_.insert(arm_int64s.begin(), arm_int64s.end());
+    for (const std::string* str : arm_strings) {
+      seen_strings_.insert(*str);
+    }
+    for (auto& key : arm_containers) {
+      seen_containers_.insert(std::move(key));
+    }
+    return OneOfArmAddStatus::kAdded;
+  }
+
+ private:
+  uint8_t claimed_type_mask_ = 0;
+  uint8_t seen_value_type_mask_ = 0;
+  bool has_null_ = false;
+  uint8_t seen_bool_mask_ = 0;
+  bool has_top_double_ = false;
+  std::unordered_set<int64_t> seen_int64s_;
+  std::unordered_set<std::string> seen_strings_;
+  std::unordered_set<std::string> seen_containers_;
+};
+
+bool FiniteValuesOverlapBounded(
+    const std::vector<picojson::value>& lhs,
+    const std::vector<picojson::value>& rhs,
+    size_t* comparisons
 ) {
   for (const auto& lhs_value : lhs) {
     for (const auto& rhs_value : rhs) {
+      if (*comparisons >= kMaxPairwiseFallbackComparisons) {
+        return true;
+      }
+      ++(*comparisons);
       if (JSONValuesMayOverlap(lhs_value, rhs_value)) {
         return true;
       }
@@ -444,10 +664,16 @@ bool FiniteValuesOverlap(
   return false;
 }
 
-bool FiniteValuesOverlapTypeSet(
-    const std::vector<picojson::value>& values, const std::unordered_set<std::string>& type_set
+bool FiniteValuesOverlapTypeSetBounded(
+    const std::vector<picojson::value>& values,
+    const std::unordered_set<std::string>& type_set,
+    size_t* comparisons
 ) {
   for (const auto& value : values) {
+    if (*comparisons >= kMaxPairwiseFallbackComparisons) {
+      return true;
+    }
+    ++(*comparisons);
     if (IsNumericValue(value) && (type_set.count("integer") || type_set.count("number"))) {
       return true;
     }
@@ -524,18 +750,24 @@ std::optional<OneOfArmProof> ClassifyTypeOrFiniteOneOfArm(const picojson::value&
   return proof;
 }
 
-bool OneOfArmProofsAreDisjoint(const OneOfArmProof& lhs, const OneOfArmProof& rhs) {
+bool OneOfArmProofsAreDisjointBounded(
+    const OneOfArmProof& lhs, const OneOfArmProof& rhs, size_t* comparisons
+) {
   if (lhs.kind == OneOfArmProof::Kind::kTypeSet && rhs.kind == OneOfArmProof::Kind::kTypeSet) {
+    if (*comparisons >= kMaxPairwiseFallbackComparisons) {
+      return false;
+    }
+    ++(*comparisons);
     return !TypeSetsOverlap(lhs.type_set, rhs.type_set);
   }
   if (lhs.kind == OneOfArmProof::Kind::kFiniteValues &&
       rhs.kind == OneOfArmProof::Kind::kFiniteValues) {
-    return !FiniteValuesOverlap(lhs.finite_values, rhs.finite_values);
+    return !FiniteValuesOverlapBounded(lhs.finite_values, rhs.finite_values, comparisons);
   }
   if (lhs.kind == OneOfArmProof::Kind::kFiniteValues && rhs.kind == OneOfArmProof::Kind::kTypeSet) {
-    return !FiniteValuesOverlapTypeSet(lhs.finite_values, rhs.type_set);
+    return !FiniteValuesOverlapTypeSetBounded(lhs.finite_values, rhs.type_set, comparisons);
   }
-  return !FiniteValuesOverlapTypeSet(rhs.finite_values, lhs.type_set);
+  return !FiniteValuesOverlapTypeSetBounded(rhs.finite_values, lhs.type_set, comparisons);
 }
 
 std::optional<std::vector<picojson::value>> GetDiscriminatorValues(
@@ -634,12 +866,28 @@ bool TryProveStrictDiscriminatorOneOf(const picojson::array& options) {
       continue;
     }
 
+    OneOfDisjointnessTracker tracker;
     bool pairwise_disjoint = true;
-    for (size_t i = 0; i < branch_values.size() && pairwise_disjoint; ++i) {
-      for (size_t j = i + 1; j < branch_values.size(); ++j) {
-        if (FiniteValuesOverlap(branch_values[i], branch_values[j])) {
-          pairwise_disjoint = false;
-          break;
+    bool needs_fallback = false;
+    for (const auto& values : branch_values) {
+      auto status = tracker.TryAddFiniteValues(values);
+      if (status == OneOfArmAddStatus::kOverlap) {
+        pairwise_disjoint = false;
+        break;
+      }
+      if (status == OneOfArmAddStatus::kNeedsFallback) {
+        needs_fallback = true;
+        break;
+      }
+    }
+    if (pairwise_disjoint && needs_fallback) {
+      size_t comparisons = 0;
+      for (size_t i = 0; i < branch_values.size() && pairwise_disjoint; ++i) {
+        for (size_t j = i + 1; j < branch_values.size(); ++j) {
+          if (FiniteValuesOverlapBounded(branch_values[i], branch_values[j], &comparisons)) {
+            pairwise_disjoint = false;
+            break;
+          }
         }
       }
     }
@@ -661,9 +909,28 @@ bool TryProveTypeOrFiniteOneOf(const picojson::array& options) {
     proofs.push_back(std::move(proof.value()));
   }
 
+  OneOfDisjointnessTracker tracker;
+  bool needs_fallback = false;
+  for (const auto& proof : proofs) {
+    auto status = proof.kind == OneOfArmProof::Kind::kTypeSet
+                      ? tracker.TryAddTypeSet(proof.type_set)
+                      : tracker.TryAddFiniteValues(proof.finite_values);
+    if (status == OneOfArmAddStatus::kOverlap) {
+      return false;
+    }
+    if (status == OneOfArmAddStatus::kNeedsFallback) {
+      needs_fallback = true;
+      break;
+    }
+  }
+  if (!needs_fallback) {
+    return true;
+  }
+
+  size_t comparisons = 0;
   for (size_t i = 0; i < proofs.size(); ++i) {
     for (size_t j = i + 1; j < proofs.size(); ++j) {
-      if (!OneOfArmProofsAreDisjoint(proofs[i], proofs[j])) {
+      if (!OneOfArmProofsAreDisjointBounded(proofs[i], proofs[j], &comparisons)) {
         return false;
       }
     }
