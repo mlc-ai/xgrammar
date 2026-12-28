@@ -19,7 +19,7 @@ model_name = "Qwen/Qwen2.5-0.5B-Instruct"
 model = AutoModelForCausalLM.from_pretrained(
     model_name, torch_dtype=torch.float32, device_map=device
 )
-tokenizer = AutoTokenizer.from_pretrained(model_name)
+tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side="left")
 config = AutoConfig.from_pretrained(model_name)
 # This can be larger than tokenizer.vocab_size due to paddings
 full_vocab_size = config.vocab_size
@@ -48,9 +48,10 @@ texts = [
 ]
 
 # The chat template already handles special tokens.
-# For batched requests, either use a model that has a padding token, or specify your own
-# model_inputs = tokenizer(texts, add_special_tokens=False, return_tensors="pt", padding=True).to(model.device)
-model_inputs = tokenizer(texts, add_special_tokens=False, return_tensors="pt").to(model.device)
+# Batches need a pad token; a single prompt does not.
+model_inputs = tokenizer(
+    texts, add_special_tokens=False, return_tensors="pt", padding=len(texts) > 1
+).to(model.device)
 
 # 3. Instantiate logits_processor per each generate, and call generate()
 xgr_logits_processor = xgr.contrib.hf.LogitsProcessor(compiled_grammar)
