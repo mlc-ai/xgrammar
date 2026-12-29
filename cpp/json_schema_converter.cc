@@ -4404,6 +4404,8 @@ int32_t XMLToolCallingConverter::FormatProperty(
     // language but creates one Earley state for every possible split with the string body.
     if (json_format_ == JSONFormat::kGlmXML) {
       elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (json_format_ == JSONFormat::kMuseXML) {
+      elements.push_back(FormatMuseValue(schema, value_rule_id, rule_name));
     } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {
@@ -4453,6 +4455,8 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
       ));
     } else if (json_format_ == JSONFormat::kGlmXML) {
       elements.push_back(FormatGLMValue(schema, value_rule_id, rule_name));
+    } else if (json_format_ == JSONFormat::kMuseXML) {
+      elements.push_back(FormatMuseValue(schema, value_rule_id, rule_name));
     } else if (value_rule_id == builder_.GetRuleId(kXMLString)) {
       elements.push_back(RuleRef(value_rule_id));
     } else {

@@ -131,6 +131,58 @@ def test_muse_unconstrained_root_is_a_parameter_list(schema):
         assert not _is_grammar_accept_string(grammar, output)
 
 
+@pytest.mark.parametrize(
+    "unit_schema,accepted,rejected",
+    [
+        ({"enum": ["celsius", "kelvin"]}, ["celsius"], [" celsius ", "\ncelsius\n", "CELSIUS99"]),
+        ({"const": "celsius"}, ["celsius"], [" celsius ", "\tcelsius\t"]),
+        ({"type": "string", "pattern": "^[a-z]+$"}, ["celsius"], [" celsius ", "\ncelsius\n"]),
+        ({"type": "string", "maxLength": 7}, ["celsius"], [" celsius ", "\ncelsius\n"]),
+        (
+            {"type": "string", "format": "date"},
+            ["2026-12-29"],
+            [" 2026-12-29 ", "\n2026-12-29\n"],
+        ),
+        (
+            {"anyOf": [{"enum": ["celsius"]}, {"type": "integer"}]},
+            ["celsius", "42", " 42 "],
+            [" celsius ", "\ncelsius\n"],
+        ),
+        (
+            {"enum": ["celsius", 42]},
+            ["celsius", "42", " 42 "],
+            [" celsius ", "\ncelsius\n"],
+        ),
+        (
+            {"$defs": {"Unit": {"enum": ["celsius"]}}, "$ref": "#/$defs/Unit"},
+            ["celsius"],
+            [" celsius "],
+        ),
+        (
+            {"type": "object", "properties": {}, "additionalProperties": {"enum": ["celsius"]}},
+            ['<atem:parameter name="x">celsius</atem:parameter>'],
+            ['<atem:parameter name="x"> celsius </atem:parameter>'],
+        ),
+    ],
+)
+def test_muse_constrained_strings_reject_surrounding_whitespace(unit_schema, accepted, rejected):
+    if unit_schema.get("type") == "object" and "additionalProperties" in unit_schema:
+        schema = unit_schema
+        wrap = lambda v: v
+    else:
+        schema = {
+            "type": "object",
+            "properties": {"unit": unit_schema},
+            "required": ["unit"],
+        }
+        wrap = lambda v: f'<atem:parameter name="unit">{v}</atem:parameter>'
+    grammar = Grammar.from_ebnf(_json_schema_to_ebnf(json.dumps(schema), json_format="muse_xml"))
+    for value in accepted:
+        assert _is_grammar_accept_string(grammar, wrap(value)), (unit_schema, value)
+    for value in rejected:
+        assert not _is_grammar_accept_string(grammar, wrap(value)), (unit_schema, value)
+
+
 @pytest.mark.parametrize("schema", [{}, True, {"$defs": {"Any": {}}, "$ref": "#/$defs/Any"}])
 def test_qwen_unconstrained_root_is_a_parameter_list(schema):
     grammar = Grammar.from_ebnf(_json_schema_to_ebnf(json.dumps(schema), json_format="qwen_xml"))
