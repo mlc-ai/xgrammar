@@ -192,6 +192,12 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   );
   std::unordered_map<int32_t, int32_t> glm_formatted_value_rules_;
 
+  // Muse-specific value formatting, implemented in converter_ext/muse.cc.
+  int32_t FormatMuseValue(
+      const SchemaSpecPtr& schema, int32_t value_rule_id, const std::string& rule_name
+  );
+  std::unordered_map<int32_t, int32_t> muse_formatted_value_rules_;
+
   JSONFormat json_format_;
   // Root parameter lists, raw parameter values, and nested JSON have distinct grammars.
   int EncodingContext() const { return std::min(nested_object_level_, 2); }
