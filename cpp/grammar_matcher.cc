@@ -761,6 +761,7 @@ class GrammarMatcher::Impl : public EarleyParser {
   DynamicBitset tmp_accepted_bitset_;
   std::vector<int32_t> tmp_rejected_indices_;
   std::vector<int32_t> tmp_rejected_indices_delta_;
+  std::vector<int32_t> tmp_repeat_candidates_;
 };
 
 class BatchGrammarMatcher::Impl {
@@ -1983,7 +1984,12 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
 
   // Lazy insertion can rehash the cache. Pointers to immutable entries remain valid;
   // unordered_map iterators do not. Entries are never erased during this grammar's lifetime.
-  std::vector<std::pair<ParserState, const AdaptiveTokenMask*>> latest_states_with_masks;
+  struct StateWithMask {
+    ParserState state;
+    const AdaptiveTokenMask* mask;
+    int32_t overlap_remaining;
+  };
+  std::vector<StateWithMask> latest_states_with_masks;
 
   for (const auto& state : latest_states) {
     const AdaptiveTokenMask* adaptive_token_mask_pointer =
@@ -1996,7 +2002,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
         continue;
       }
     }
-    latest_states_with_masks.emplace_back(state, adaptive_token_mask_pointer);
+    int32_t overlap_remaining = -1;
     if (adaptive_token_mask.store_type == StoreType::kAcceptedBitset) {
       tmp_accepted_bitset_ |= adaptive_token_mask.accepted_bitset;
     } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
@@ -2053,11 +2059,17 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
         const size_t index = static_cast<size_t>(it - char_counts.begin()) - 1;
         tmp_accepted_bitset_ |= adaptive_token_mask.repeat_interior_bitsets[index];
       }
+      if (remaining >= 0 && !adaptive_token_mask.repeat_overlap_exit_candidates.empty() &&
+          remaining < adaptive_token_mask.repeat_overlap_max_reps) {
+        overlap_remaining = remaining;
+      }
     }
+    latest_states_with_masks.push_back({state, adaptive_token_mask_pointer, overlap_remaining});
   }
 
   const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
-  for (const auto& [state, adaptive_token_mask_pointer] : latest_states_with_masks) {
+  for (const auto& [state, adaptive_token_mask_pointer, overlap_remaining] :
+       latest_states_with_masks) {
     const auto& adaptive_token_mask = *adaptive_token_mask_pointer;
 
     // For each ParserState, we will check every uncertain token and put them into the accepted or
@@ -2090,7 +2102,30 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
                          << adaptive_token_mask.Print(tokenizer_info_);
     }
     int last_rejected_uncertain_range = 0;
-    const auto& uncertain_indices = adaptive_token_mask.uncertain_indices;
+    const std::vector<int32_t>* candidate_ptr = &adaptive_token_mask.uncertain_indices;
+    if (overlap_remaining >= 0) {
+      tmp_repeat_candidates_.clear();
+      const auto& unc = adaptive_token_mask.uncertain_indices;
+      const auto& ov = adaptive_token_mask.repeat_overlap_exit_candidates;
+      size_t iu = 0;
+      size_t io = 0;
+      while (iu < unc.size() || io < ov.size()) {
+        while (io < ov.size() && ov[io].second <= overlap_remaining) {
+          ++io;
+        }
+        if (iu < unc.size() && (io >= ov.size() || unc[iu] < ov[io].first)) {
+          tmp_repeat_candidates_.push_back(unc[iu++]);
+        } else if (io < ov.size()) {
+          int32_t idx = ov[io++].first;
+          if (iu < unc.size() && unc[iu] == idx) {
+            ++iu;
+          }
+          tmp_repeat_candidates_.push_back(idx);
+        }
+      }
+      candidate_ptr = &tmp_repeat_candidates_;
+    }
+    const auto& uncertain_indices = *candidate_ptr;
     for (auto token_it = uncertain_indices.begin(); token_it != uncertain_indices.end();) {
       const auto cur_token_idx = *token_it++;
       // Check if the current token is already accepted. If it is, we can skip it.

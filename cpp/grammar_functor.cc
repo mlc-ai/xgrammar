@@ -2173,11 +2173,38 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
   using GrammarMutator::GrammarMutator;
 
  private:
+  int32_t VisitLookaheadAssertion(int32_t lookahead_assertion_id) final {
+    const bool prev = in_lookahead_;
+    in_lookahead_ = true;
+    int32_t res = GrammarMutator::VisitLookaheadAssertion(lookahead_assertion_id);
+    in_lookahead_ = prev;
+    return res;
+  }
+
+  int32_t VisitChoices(const GrammarExpr& grammar_expr) final {
+    const bool prev = allow_unwrapped_repeat_;
+    allow_unwrapped_repeat_ = prev && grammar_expr.size() == 1;
+    int32_t res = GrammarMutator::VisitChoices(grammar_expr);
+    allow_unwrapped_repeat_ = prev;
+    return res;
+  }
+
   int32_t VisitRepeat(const GrammarExpr& grammar_expr) final {
     int32_t ref_rule_id = grammar_expr[0];
     int64_t lower = grammar_expr[1];
     int64_t upper = grammar_expr[2];
-    return HandleRepetitionRange(cur_rule_name_, ref_rule_id, lower, upper);
+    int32_t res = HandleRepetitionRange(cur_rule_name_, ref_rule_id, lower, upper);
+    // Isolate counted repeat edges that are not standalone rule bodies and not bundled with a
+    // trailing literal in VisitSequence, so the repeat's source state never shares outgoing edges
+    // or accepting status with siblings, choices, or enclosing LegacyHandleRepetitionRange rules.
+    if (counted_repetition_ && !follow_byte_.has_value() && !allow_unwrapped_repeat_) {
+      counted_repetition_ = false;
+      const int32_t counted_rule_id = builder_->AddRuleWithHint(
+          cur_rule_name_ + "_counted", builder_->AddChoices({builder_->AddSequence({res})})
+      );
+      return builder_->AddRuleRef(counted_rule_id);
+    }
+    return res;
   }
 
   /*!
@@ -2185,6 +2212,7 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
    * repetition kept as a counted repeat edge into a rule of its own.
    */
   int32_t VisitSequence(const GrammarExpr& grammar_expr) final {
+    const bool prev_unwrapped = allow_unwrapped_repeat_;
     std::vector<int32_t> sequence_ids;
     for (int i = 0; i < grammar_expr.size(); ++i) {
       follow_byte_ = std::nullopt;
@@ -2198,27 +2226,32 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
           follow_byte_ = static_cast<uint8_t>(next_expr[0]);
         }
       }
+      allow_unwrapped_repeat_ = prev_unwrapped && grammar_expr.size() == 1;
       const int32_t element_id = VisitExpr(grammar_expr[i]);
       if (!is_repeat || !counted_repetition_) {
         sequence_ids.push_back(element_id);
         continue;
       }
       // The parser returns to the source state of a repeat edge after every repetition, so that
-      // state may have no other outgoing edge (see EarleyParser::Complete). Here the FSM could
-      // merge it with the other alternatives or the preceding elements of this sequence, e.g. the
-      // `"` of `"\"aaa\"" | "\"" [^"]{0,2} "\""`. In a rule of its own the edge leaves the rule's
-      // start state alone. The byte string after the repetition goes into that rule too, so the
-      // edge's target still has the character edges PopulateRepeatInteriorBitsets looks for.
+      // state may have no other outgoing edge (see EarleyParser::Complete). When a literal follows
+      // in the same sequence, bundle it with the repeat in a dedicated rule so the edge's target
+      // keeps direct character edges for PopulateRepeatInteriorBitsets.
       counted_repetition_ = false;
-      const int32_t follow_id = VisitExpr(grammar_expr[i + 1]);
-      const int32_t counted_rule_id = builder_->AddRuleWithHint(
-          cur_rule_name_ + "_counted",
-          builder_->AddChoices({builder_->AddSequence({element_id, follow_id})})
-      );
-      sequence_ids.push_back(builder_->AddRuleRef(counted_rule_id));
-      ++i;
+      if (i + 1 < grammar_expr.size() && follow_byte_.has_value()) {
+        allow_unwrapped_repeat_ = false;
+        const int32_t follow_id = VisitExpr(grammar_expr[i + 1]);
+        const int32_t counted_rule_id = builder_->AddRuleWithHint(
+            cur_rule_name_ + "_counted",
+            builder_->AddChoices({builder_->AddSequence({element_id, follow_id})})
+        );
+        sequence_ids.push_back(builder_->AddRuleRef(counted_rule_id));
+        ++i;
+      } else {
+        sequence_ids.push_back(element_id);
+      }
     }
     follow_byte_ = std::nullopt;
+    allow_unwrapped_repeat_ = prev_unwrapped;
     return builder_->AddSequence(sequence_ids);
   }
 
@@ -2292,6 +2325,12 @@ class RepetitionRangeExpanderImpl : public GrammarMutator {
 
   /*! \brief Set by HandleRepetitionRange when it keeps the repetition as a counted repeat edge. */
   bool counted_repetition_ = false;
+
+  /*! \brief Set while visiting a rule's lookahead assertion (never emit counted edges there). */
+  bool in_lookahead_ = false;
+
+  /*! \brief Whether a kRepeat at the current AST position is a standalone rule body. */
+  bool allow_unwrapped_repeat_ = true;
 
   /*! \brief Cache of HasCharBudgetRules. */
   std::optional<bool> has_char_budget_rules_;
@@ -2408,33 +2447,45 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
     if (ref_choice.size() == 1) {
       // Visit the element instead of copying it verbatim: a nested repetition such as
       // b ::= a{2,} must be expanded too, or an unbounded kRepeat reaches the parser. The byte
-      // after this repetition does not follow a nested one.
+      // after this repetition does not follow a nested one, and any inner counted kRepeat must be
+      // isolated in its own rule before the outer expansion wraps it in choices/sequences.
       const auto follow_byte = follow_byte_;
+      const bool prev_unwrapped = allow_unwrapped_repeat_;
       follow_byte_ = std::nullopt;
+      allow_unwrapped_repeat_ = false;
       grammar_expr_id = VisitExpr(ref_choice[0]);
       follow_byte_ = follow_byte;
+      allow_unwrapped_repeat_ = prev_unwrapped;
     }
   }
 
-  // A length-bounded JSON string body - a repetition of a negative character class - is kept as
-  // one counted repeat edge when the byte after it is one the class excludes: the matcher then
-  // decides most tokens in the body from the repetition bounds alone
-  // (PopulateRepeatInteriorBitsets). Anywhere else the counted edge would be slower than the
-  // expansion below, which keeps a separate mask per position; that includes grammars with
-  // character budgets, where the matcher never takes the fast path. In grammars with lazy rules
-  // a repetition with a lower bound or without an upper bound keeps the expansion too: the lazy
-  // body flattener flattens that expansion but not a counted edge.
+  // Keep single-character-class repetitions as a single counted repeat edge so
+  // PopulateRepeatInteriorBitsets decides tokens in O(1) bitset ops instead of unrolling up to
+  // 128 states:
+  // 1. Any negative character class followed by an excluded ASCII byte (e.g. JSON strings), even
+  //    for small bounds.
+  // 2. Any character class whose repetition bound exceeds kCountedRepeatThreshold (keeps small
+  //    bounds like dates/UUIDs unrolled).
+  static constexpr int64_t kCountedRepeatThreshold = 16;
   const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
+  const bool bounds_fit_int32 = lower <= INT32_MAX && (upper == -1 || upper <= INT32_MAX);
+  const bool is_large_repeat =
+      (upper == -1) ? (lower > kCountedRepeatThreshold) : (upper > kCountedRepeatThreshold);
   bool counted = false;
-  if (repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
-      repeated_expr[0] != 0 && follow_byte_.has_value() && *follow_byte_ < 0x80 &&
-      !HasCharBudgetRules() && ((lower == 0 && upper != -1) || !HasLazyRules())) {
-    bool excluded = false;
-    for (int i = 1; i + 1 < repeated_expr.size(); i += 2) {
-      excluded =
-          excluded || (repeated_expr[i] <= *follow_byte_ && *follow_byte_ <= repeated_expr[i + 1]);
+  if (!in_lookahead_ && repeated_expr.type == GrammarBuilder::GrammarExprType::kCharacterClass &&
+      bounds_fit_int32 && !HasCharBudgetRules()) {
+    if (((lower == 0 && upper != -1) || !HasLazyRules()) && repeated_expr[0] != 0 &&
+        follow_byte_.has_value() && *follow_byte_ < 0x80) {
+      bool excluded = false;
+      for (int i = 1; i + 1 < repeated_expr.size(); i += 2) {
+        excluded = excluded ||
+                   (repeated_expr[i] <= *follow_byte_ && *follow_byte_ <= repeated_expr[i + 1]);
+      }
+      counted = excluded;
     }
-    counted = excluded;
+    if (!counted && is_large_repeat && !HasLazyRules()) {
+      counted = true;
+    }
   }
   counted_repetition_ = counted;
 
@@ -2447,7 +2498,11 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
   cache_key.insert(cache_key.end(), repeated_expr.begin(), repeated_expr.end());
   cache_key.push_back(lower);
   cache_key.push_back(upper);
-  cache_key.push_back(counted ? *follow_byte_ : -1);
+  cache_key.push_back(
+      !counted                   ? -2
+      : follow_byte_.has_value() ? static_cast<int64_t>(*follow_byte_)
+                                 : -1
+  );
   auto it = repetition_cache_.find(cache_key);
   if (it != repetition_cache_.end()) {
     return it->second;
@@ -2478,7 +2533,7 @@ int32_t RepetitionRangeExpanderImpl::ExpandRepetitionRange(
   if (counted) {
     const auto repeated_expr = builder_->GetGrammarExpr(grammar_expr_id);
     std::vector<int32_t> body_key(repeated_expr.begin(), repeated_expr.end());
-    body_key.push_back(*follow_byte_);
+    body_key.push_back(follow_byte_.has_value() ? static_cast<int32_t>(*follow_byte_) : -1);
     auto [it, inserted] = counted_body_rule_ids_.try_emplace(std::move(body_key), -1);
     if (inserted) {
       it->second = builder_->AddRuleWithHint(
