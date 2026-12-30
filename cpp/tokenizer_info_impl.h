@@ -3,6 +3,7 @@
 
 #include <picojson.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "support/dynamic_bitset.h"
 #include "support/reflection.h"
 #include "xgrammar/tokenizer_info.h"
 
@@ -42,6 +44,10 @@ class TokenizerInfo::Impl {
   }
   const std::vector<int32_t>& GetTokenCharCounts() const;
   int32_t GetMaxTokenChars() const;
+  /*! \brief The tokens of the sorted vocabulary with at most num_chars codepoints, by token id. */
+  const DynamicBitset& GetTokensWithinChars(int32_t num_chars) const {
+    return tokens_within_chars_[char_count_to_bitset_[std::min(num_chars, max_token_chars_)]];
+  }
   void BuildTokenIdToSortedVocabIndex();
   void BuildTokenCharData();
 
@@ -94,6 +100,9 @@ class TokenizerInfo::Impl {
   /*! \brief Unicode codepoint counts for the sorted decoded vocabulary. */
   int32_t max_token_chars_ = 0;
   std::vector<int32_t> token_char_counts_;
+  /*! \brief One bitset per codepoint count that occurs in the vocabulary. */
+  std::vector<int32_t> char_count_to_bitset_;
+  std::vector<DynamicBitset> tokens_within_chars_;
 
   /*!
    * \brief The tokens used to detect stop tokens from the vocabulary.

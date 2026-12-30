@@ -117,6 +117,7 @@ void EarleyParser::PopLastStates(int32_t cnt) {
   }
   if (has_char_budget_rules_) {
     char_count_history_.erase(char_count_history_.end() - cnt, char_count_history_.end());
+    utf8_state_history_.erase(utf8_state_history_.end() - cnt, utf8_state_history_.end());
     char_budget_entry_history_.erase(
         char_budget_entry_history_.end() - cnt, char_budget_entry_history_.end()
     );
@@ -124,6 +125,9 @@ void EarleyParser::PopLastStates(int32_t cnt) {
 }
 
 void EarleyParser::Complete(const ParserState& state, bool debug_print, bool marker_present) {
+  if (has_char_budget_rules_ && !HasMinChars(state)) {
+    return;
+  }
   // Record capture and hidden-span events. This is only enabled during definitive advances;
   // speculative completions (mask computation, lookahead) never record events.
   if (capture_recording_ && RuleNeedsCaptureEvent(state.rule_id)) {
@@ -151,6 +155,16 @@ void EarleyParser::Complete(const ParserState& state, bool debug_print, bool mar
   const auto& parent_states_map = rule_id_to_completable_states_[state.rule_start_pos];
   for (const auto& [ref_id, parent_state] : parent_states_map) {
     if (ref_id != state.rule_id) {
+      continue;
+    }
+    // Parents with different character budgets can refer to the rule at the same position. An
+    // occurrence only completes the parents whose budget it was parsed under.
+    if (has_char_budget_rules_ && state.rule_id != -1 &&
+        state.char_budget_deadline != CharDeadlineForRule(
+                                          state.rule_id,
+                                          parent_state.char_budget_deadline,
+                                          GetCharIndexOfRow(state.rule_start_pos)
+                                      )) {
       continue;
     }
     XGRAMMAR_DCHECK(
@@ -395,7 +409,10 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
   tmp_completed_lazy_occurrences_.clear();
   if (has_char_budget_rules_) {
     tmp_char_budget_entered_ = char_budget_entry_history_.back();
-    char_count_history_.push_back(GetCurrentCharIndex() + StartsUTF8Codepoint(ch));
+    UTF8CharCounter::State utf8_state = GetUTF8State();
+    const bool starts_character = UTF8CharCounter::Step(&utf8_state, ch);
+    char_count_history_.push_back(GetCurrentCharIndex() + starts_character);
+    utf8_state_history_.push_back(utf8_state);
   }
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   // Scan all the scanable states.
@@ -410,6 +427,7 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
   if (tmp_process_state_queue_.empty() && tmp_states_to_be_added_.empty()) {
     if (has_char_budget_rules_) {
       char_count_history_.pop_back();
+      utf8_state_history_.pop_back();
     }
     return false;
   }
@@ -460,6 +478,7 @@ void EarleyParser::RemoveCommittedLazyStates() {
 
 EarleyParser::EarleyParser(const Grammar& grammar, std::optional<ParserState> initial_state)
     : grammar_(grammar),
+      starts_at_root_(!initial_state.has_value()),
       fsm_state_flags_cache_(grammar->NumRules()),
       rule_is_nullable_(grammar->NumRules(), 0) {
   if (!grammar->optimized) {
@@ -468,7 +487,7 @@ EarleyParser::EarleyParser(const Grammar& grammar, std::optional<ParserState> in
   }
   for (int32_t i = 0; i < grammar_->NumRules(); ++i) {
     has_budget_rules_ = has_budget_rules_ || grammar_->GetRule(i).max_tokens >= 0;
-    has_char_budget_rules_ = has_char_budget_rules_ || grammar_->GetRule(i).max_chars >= 0;
+    has_char_budget_rules_ = has_char_budget_rules_ || RuleHasCharBudget(i);
     if (has_budget_rules_ && has_char_budget_rules_) {
       break;
     }
@@ -546,6 +565,7 @@ ParserState EarleyParser::RootInitialState() const {
 
 void EarleyParser::PushStateAndExpand(const ParserState& state) {
   tmp_states_visited_in_queue_.Clear();
+  tmp_char_budget_entered_ = HasEnteredCharBudget();
   tmp_accept_stop_token_ = false;
   tmp_states_to_be_added_.clear();
   tmp_completed_lazy_occurrences_.clear();
@@ -572,6 +592,7 @@ void EarleyParser::PushStateAndExpand(const ParserState& state) {
   scanable_state_history_.PushBack(tmp_states_to_be_added_);
   if (has_char_budget_rules_) {
     char_count_history_.push_back(GetCurrentCharIndex());
+    utf8_state_history_.push_back(GetUTF8State());
     char_budget_entry_history_.push_back(tmp_char_budget_entered_);
   }
 }
@@ -585,6 +606,7 @@ void EarleyParser::Reset() {
     capture_event_history_.PopBack(capture_event_history_.size());
   }
   char_count_history_.clear();
+  utf8_state_history_.clear();
   char_budget_entry_history_.clear();
   tmp_char_budget_entered_ = false;
   capture_recording_ = false;
@@ -616,11 +638,12 @@ void EarleyParser::ExpandNextRuleRefElement(
   bool right_recursion_to_root = false;
   // The right-recursion optimization elides the completion of the parent rule (and, in the
   // to-root case, corrupts the start position of the child rule), so it must be disabled when
-  // either rule produces capture-history events.
+  // either rule produces capture-history events, or when their characters are counted.
   if (state.element_id != grammar_expr.size() - 1 ||
       sub_grammar_expr->type == GrammarExprType::kRepeat ||
       (state.rule_start_pos == rule_id_to_completable_states_.size() - 1) ||
-      RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id)) {
+      RuleNeedsCaptureEvent(state.rule_id) || RuleNeedsCaptureEvent(ref_rule_id) ||
+      RuleHasCharBudget(state.rule_id) || RuleHasMinChars(ref_rule_id)) {
     // It's not the right recursion, or it's the root rule.
     rule_id_to_completable_states_.PushBackInLatestRow(std::make_pair(ref_rule_id, state));
   } else {
@@ -670,7 +693,7 @@ void EarleyParser::ExpandNextRuleRefElement(
 
   // If the reference rule is not visited, we need to add it to the queue.
   const auto& ref_rule = grammar_->GetRule(ref_rule_id);
-  if (ref_rule.max_chars >= 0) {
+  if (RuleHasCharBudget(ref_rule_id)) {
     tmp_char_budget_entered_ = true;
   }
   const auto& ref_grammar_expr_id = ref_rule.body_expr_id;
@@ -757,10 +780,12 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
     const uint8_t target_flags = GetFsmStateFlags(state.rule_id, target);
     if (!is_repeat && !(target_flags & kFsmStateHasEdges) && (target_flags & kFsmStateEnd) &&
         state.rule_start_pos != static_cast<int32_t>(rule_id_to_completable_states_.size() - 1) &&
-        !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id)) {
+        !RuleNeedsCaptureEvent(state.rule_id) && !RuleNeedsCaptureEvent(ref_rule_id) &&
+        !RuleHasCharBudget(state.rule_id) && !RuleHasMinChars(ref_rule_id)) {
       // It's a right recursion. We can optimize it. The optimization elides the completion of
-      // the parent rule, so it is disabled when either rule produces capture-history events.
-      // If it's the right recursion, we need to add the ancestors of the parent state.
+      // the parent rule, so it is disabled when either rule produces capture-history events, or
+      // when their characters are counted. If it's the right recursion, we need to add the
+      // ancestors of the parent state.
       if (state.rule_start_pos == ParserState::kNoPrevInputPos) {
         // In this case, we can mark the new state as the root state to speed up.
         right_recursion_to_root = true;
@@ -843,7 +868,7 @@ void EarleyParser::ExpandNextRuleRefElementOnFSM(const ParserState& state, bool 
 
     // If the reference rule is not visited, we need to add it to the queue.
     const auto& ref_rule = grammar_->GetRule(ref_rule_id);
-    if (ref_rule.max_chars >= 0) {
+    if (RuleHasCharBudget(ref_rule_id)) {
       tmp_char_budget_entered_ = true;
     }
     const auto& ref_grammar_expr_id = ref_rule.body_expr_id;
@@ -1192,7 +1217,7 @@ void EarleyParser::ScanAtomicToken(const ParserState& state, int32_t token_id) {
 }
 
 bool EarleyParser::AdvanceAtomicToken(
-    int32_t token_id, bool debug_print, int32_t token_char_count
+    int32_t token_id, bool debug_print, const std::string* token_bytes
 ) {
   XGRAMMAR_DCHECK(tmp_process_state_queue_.empty())
       << "The tmp_process_state_queue_ should be empty before AdvanceAtomicToken.";
@@ -1202,7 +1227,11 @@ bool EarleyParser::AdvanceAtomicToken(
   tmp_completed_lazy_occurrences_.clear();
   if (has_char_budget_rules_) {
     tmp_char_budget_entered_ = char_budget_entry_history_.back();
-    char_count_history_.push_back(GetCurrentCharIndex() + token_char_count);
+    UTF8CharCounter::State utf8_state = GetUTF8State();
+    const int32_t num_chars =
+        token_bytes == nullptr ? 0 : UTF8CharCounter::Count(*token_bytes, &utf8_state);
+    char_count_history_.push_back(GetCurrentCharIndex() + num_chars);
+    utf8_state_history_.push_back(utf8_state);
   }
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   for (const auto& state : latest_states) {
@@ -1214,6 +1243,7 @@ bool EarleyParser::AdvanceAtomicToken(
   if (tmp_process_state_queue_.empty() && tmp_states_to_be_added_.empty()) {
     if (has_char_budget_rules_) {
       char_count_history_.pop_back();
+      utf8_state_history_.pop_back();
     }
     return false;
   }

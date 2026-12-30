@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "char_budget_boundary.h"
 #include "earley_parser.h"
 #include "support/dynamic_bitset.h"
 #include "support/reflection.h"
@@ -157,6 +158,9 @@ class CompiledGrammar::Impl {
   /*! \brief Mapping from the parser state to the adaptive token mask. */
   std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>
       adaptive_token_mask_cache;
+
+  /*! \brief Derived from the grammar and the tokenizer. Not serialized. */
+  CharBudgetBoundaryInfo char_budget_boundary_info;
 
   /*! \brief Protects on-demand token mask cache insertion and cache serialization. */
   mutable std::mutex adaptive_token_mask_cache_mutex;
