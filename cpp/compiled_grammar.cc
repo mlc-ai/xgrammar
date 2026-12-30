@@ -103,106 +103,365 @@ bool IsPlainCharacterClassRule(const Grammar& grammar, int32_t rule_id, ByteSet*
 }
 
 /*!
- * \brief The bytes that can follow a counted repetition, under all and under any reference, and
- * the largest upper bound of those references.
+ * \brief The bytes that can follow a counted repetition across all its references.
  */
 struct RepetitionFollowBytes {
   ByteSet under_all;
-  ByteSet under_any;
+  ByteSet non_star_any;
+  ByteSet star_any;
   int32_t max_upper = 0;
+  bool has_overlap = false;
 };
+
+/*!
+ * \brief Collect conservative FIRST/FOLLOW bytes reachable from `start_state` in `rule_id`'s FSM.
+ * When `separate_start_star` is true, ASCII self-loops directly at `start_state` go to `star`.
+ */
+void CollectStateBytes(
+    const Grammar& grammar,
+    int32_t rule_id,
+    int start_state,
+    const std::vector<ByteSet>& rule_first,
+    const std::vector<bool>& rule_nullable,
+    bool separate_start_star,
+    ByteSet* non_star,
+    ByteSet* star,
+    bool* reaches_end,
+    bool* direct_char_only
+) {
+  const auto& fsm = grammar->per_rule_fsms[rule_id]->GetFsm();
+  *reaches_end = false;
+  if (direct_char_only != nullptr) {
+    *direct_char_only = true;
+  }
+  auto clear_direct = [&]() {
+    if (direct_char_only != nullptr) {
+      *direct_char_only = false;
+    }
+  };
+  std::unordered_set<int> visited;
+  std::vector<int> stack = {start_state};
+  visited.insert(start_state);
+  while (!stack.empty()) {
+    int s = stack.back();
+    stack.pop_back();
+    if (fsm.IsEndState(s)) {
+      *reaches_end = true;
+      clear_direct();
+    }
+    for (const auto& e : fsm.GetFsm().GetEdges(s)) {
+      if (e.IsCharRange() && e.max <= 0xFF) {
+        if (separate_start_star && s == start_state && e.target == s && e.max < 0x80) {
+          clear_direct();
+          for (int b = e.min; b <= e.max; ++b) {
+            star->set(b);
+          }
+        } else {
+          for (int b = e.min; b <= e.max; ++b) {
+            non_star->set(b);
+          }
+        }
+      } else if (e.IsEpsilon()) {
+        clear_direct();
+        if (visited.insert(e.target).second) {
+          stack.push_back(e.target);
+        }
+      } else if (e.IsRuleRef()) {
+        clear_direct();
+        int32_t t = e.GetRefRuleId();
+        *non_star |= rule_first[t];
+        if (rule_nullable[t] && visited.insert(e.target).second) {
+          stack.push_back(e.target);
+        }
+      } else if (e.IsRepeatRef()) {
+        clear_direct();
+        auto info = grammar->complete_fsm.GetRepeatEdgeInfo(e.GetAuxIndex());
+        int32_t t = info.RuleId();
+        *non_star |= rule_first[t];
+        if ((info.Lower() == 0 || rule_nullable[t]) && visited.insert(e.target).second) {
+          stack.push_back(e.target);
+        }
+      } else {
+        clear_direct();
+        non_star->set();
+      }
+    }
+  }
+  if (star != nullptr) {
+    *star &= ~(*non_star);
+  }
+}
+
+/*!
+ * \brief Compute conservative FIRST byte sets and nullability for every rule in the grammar.
+ */
+void ComputeRuleFirstSets(
+    const Grammar& grammar, std::vector<ByteSet>* rule_first, std::vector<bool>* rule_nullable
+) {
+  const int32_t num_rules = grammar->NumRules();
+  rule_first->assign(num_rules, ByteSet{});
+  rule_nullable->assign(num_rules, false);
+  std::vector<bool> skip_rule(num_rules, false);
+  for (int32_t r = 0; r < num_rules; ++r) {
+    const auto body = grammar->GetGrammarExpr(grammar->GetRule(r).body_expr_id);
+    if (body.type == Grammar::Impl::GrammarExprType::kTagDispatch ||
+        body.type == Grammar::Impl::GrammarExprType::kTokenTagDispatch ||
+        !grammar->per_rule_fsms[r].has_value()) {
+      (*rule_first)[r].set();
+      (*rule_nullable)[r] = true;
+      skip_rule[r] = true;
+    }
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (int32_t r = 0; r < num_rules; ++r) {
+      if (skip_rule[r]) {
+        continue;
+      }
+      const ByteSet old_first = (*rule_first)[r];
+      const bool old_null = (*rule_nullable)[r];
+      bool reaches_end = false;
+      CollectStateBytes(
+          grammar,
+          r,
+          grammar->per_rule_fsms[r]->GetFsm().GetStart(),
+          *rule_first,
+          *rule_nullable,
+          /*separate_start_star=*/false,
+          &(*rule_first)[r],
+          nullptr,
+          &reaches_end,
+          nullptr
+      );
+      if (reaches_end) {
+        (*rule_nullable)[r] = true;
+      }
+      if ((*rule_first)[r] != old_first || (*rule_nullable)[r] != old_null) {
+        changed = true;
+      }
+    }
+  }
+}
 
 /*!
  * \brief The rules whose start state gets the counted-repetition fast path.
  *
  * A rule qualifies when it matches one codepoint of a character class (IsPlainCharacterClassRule)
- * and every reference to it is a repeat edge that is followed, in the referring rule, only by
- * character edges whose bytes no codepoint of the class starts with. Then a token that starts
- * inside the class stays in the repetition up to its first byte outside the class and cannot leave
- * it earlier, so its legality depends only on the repetition bounds and the repetitions done in
- * the parent: see PopulateRepeatInteriorBitsets.
- *
- * \return For each rule, the bytes that can follow its repetitions, or nullopt when the rule does
- * not qualify.
+ * and every reference to it is a repeat edge. Follow bytes are resolved conservatively across rule
+ * boundaries and optional ASCII self-loops (e.g. `[ \n\r\t]* "</parameter>"` or closing quotes in
+ * parent JSON rules). When follow bytes overlap the body's first bytes, tokens staying inside the
+ * class still take the O(1) bitset path and only overlapping exit candidates are replayed near the
+ * upper bound.
  */
 std::vector<std::optional<RepetitionFollowBytes>> FindCountedRepetitionBodies(const Grammar& grammar
 ) {
   const int32_t num_rules = grammar->NumRules();
+  std::vector<std::optional<RepetitionFollowBytes>> result(num_rules);
   std::vector<std::optional<ByteSet>> first_bytes(num_rules);
+  bool has_plain_body = false;
   for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
     // The matcher bypasses the fast path when character budgets are enforced.
     if (grammar->GetRule(rule_id).max_chars >= 0) {
-      return std::vector<std::optional<RepetitionFollowBytes>>(num_rules);
+      return result;
     }
     ByteSet bytes;
     if (IsPlainCharacterClassRule(grammar, rule_id, &bytes)) {
       first_bytes[rule_id] = bytes;
+      has_plain_body = true;
     }
+  }
+  if (!has_plain_body) {
+    return result;
   }
 
   std::vector<bool> disqualified(num_rules, false);
   std::vector<bool> referenced(num_rules, false);
-  std::vector<RepetitionFollowBytes> follow_bytes(num_rules, {ByteSet().set(), ByteSet()});
-  for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
-    if (const auto* suffix_stop_info = grammar->GetSuffixStopInfo(rule_id)) {
+  struct RawCallEdge {
+    int32_t caller;
+    int target_state;  // -1 for TagDispatch / TokenTagDispatch
+    int32_t callee;
+    int32_t repeat_upper;  // >= 0 iff repeat edge to a plain body rule, else -1
+    bool is_dispatch_loop;
+  };
+  std::vector<RawCallEdge> raw_call_edges;
+
+  for (int32_t r = 0; r < num_rules; ++r) {
+    if (const auto* suffix_stop_info = grammar->GetSuffixStopInfo(r)) {
       for (int32_t ref : {suffix_stop_info->body_rule_id, suffix_stop_info->marker_rule_id}) {
         if (ref >= 0) {
           disqualified[ref] = true;
         }
       }
     }
-    const auto& rule_fsm = grammar->per_rule_fsms[rule_id];
-    if (!rule_fsm.has_value()) {
+    const auto body = grammar->GetGrammarExpr(grammar->GetRule(r).body_expr_id);
+    if (body.type == Grammar::Impl::GrammarExprType::kTagDispatch) {
+      auto td = grammar->GetTagDispatch(body);
+      for (const auto& [tag, target_rule] : td.tag_rule_pairs) {
+        disqualified[target_rule] = true;
+        raw_call_edges.push_back({r, -1, target_rule, -1, td.loop_after_dispatch});
+      }
       continue;
     }
-    std::unordered_set<int> reachable_states;
-    rule_fsm->GetFsm().GetReachableStates(&reachable_states);
-    for (int state : reachable_states) {
-      for (const auto& edge : rule_fsm->GetFsm().GetFsm().GetEdges(state)) {
-        if (edge.IsRuleRef()) {
-          disqualified[edge.GetRefRuleId()] = true;
-          continue;
-        }
-        if (!edge.IsRepeatRef()) {
-          continue;
-        }
-        const auto info = grammar->complete_fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
-        const int32_t body_rule_id = info.RuleId();
-        if (!first_bytes[body_rule_id].has_value()) {
-          continue;
-        }
-        referenced[body_rule_id] = true;
-        if (rule_fsm->GetFsm().IsEndState(edge.target)) {
-          disqualified[body_rule_id] = true;
-          continue;
-        }
-        ByteSet bytes;
-        for (const auto& follow_edge : rule_fsm->GetFsm().GetFsm().GetEdges(edge.target)) {
-          if (!follow_edge.IsCharRange() || follow_edge.max > 0xFF) {
-            disqualified[body_rule_id] = true;
-            break;
+    if (body.type == Grammar::Impl::GrammarExprType::kTokenTagDispatch) {
+      auto ttd = grammar->GetTokenTagDispatch(body);
+      for (const auto& [tok, target_rule] : ttd.trigger_rule_pairs) {
+        disqualified[target_rule] = true;
+        raw_call_edges.push_back({r, -1, target_rule, -1, ttd.loop_after_dispatch});
+      }
+      continue;
+    }
+    if (!grammar->per_rule_fsms[r].has_value()) {
+      continue;
+    }
+    const auto& fsm = grammar->per_rule_fsms[r]->GetFsm();
+    std::unordered_set<int> reachable;
+    fsm.GetReachableStates(&reachable);
+    for (int s : reachable) {
+      for (const auto& e : fsm.GetFsm().GetEdges(s)) {
+        if (e.IsRuleRef()) {
+          int32_t callee = e.GetRefRuleId();
+          disqualified[callee] = true;
+          raw_call_edges.push_back({r, e.target, callee, -1, false});
+        } else if (e.IsRepeatRef()) {
+          auto info = grammar->complete_fsm.GetRepeatEdgeInfo(e.GetAuxIndex());
+          int32_t callee = info.RuleId();
+          int32_t upper = -1;
+          if (first_bytes[callee].has_value()) {
+            referenced[callee] = true;
+            // The expander writes INT32_MAX for an unbounded counted repetition.
+            XGRAMMAR_DCHECK(info.Upper() >= 0);
+            upper = info.Upper();
           }
-          for (int byte = follow_edge.min; byte <= follow_edge.max; ++byte) {
-            bytes.set(byte);
-          }
+          raw_call_edges.push_back({r, e.target, callee, upper, false});
         }
-        if ((bytes & *first_bytes[body_rule_id]).any()) {
-          disqualified[body_rule_id] = true;
-        }
-        follow_bytes[body_rule_id].under_all &= bytes;
-        follow_bytes[body_rule_id].under_any |= bytes;
-        // The expander writes INT32_MAX for an unbounded counted repetition.
-        XGRAMMAR_DCHECK(info.Upper() >= 0);
-        follow_bytes[body_rule_id].max_upper =
-            std::max(follow_bytes[body_rule_id].max_upper, info.Upper());
       }
     }
   }
 
-  std::vector<std::optional<RepetitionFollowBytes>> result(num_rules);
+  bool has_eligible_body = false;
+  for (int32_t r = 0; r < num_rules; ++r) {
+    if (first_bytes[r].has_value() && referenced[r] && !disqualified[r]) {
+      has_eligible_body = true;
+      break;
+    }
+  }
+  if (!has_eligible_body) {
+    return result;
+  }
+
+  std::vector<ByteSet> rule_first;
+  std::vector<bool> rule_nullable;
+  ComputeRuleFirstSets(grammar, &rule_first, &rule_nullable);
+
+  // Fixed-point FOLLOW sets and root-end reachability per rule.
+  std::vector<ByteSet> rule_follow_non_star(num_rules);
+  std::vector<ByteSet> rule_follow_star(num_rules);
+  std::vector<bool> rule_reaches_root_end(num_rules, false);
+  rule_reaches_root_end[grammar->GetRootRuleId()] = true;
+
+  struct CallEdge {
+    int32_t caller;
+    int32_t callee;
+    ByteSet non_star;
+    ByteSet star;
+    bool reaches_end;
+    bool direct_char_only;
+    int32_t repeat_upper;
+  };
+  std::vector<CallEdge> call_edges;
+  call_edges.reserve(raw_call_edges.size());
+  for (const auto& rc : raw_call_edges) {
+    if (rc.target_state < 0) {
+      if (rc.is_dispatch_loop) {
+        rule_follow_non_star[rc.callee].set();
+      } else {
+        call_edges.push_back({rc.caller, rc.callee, ByteSet{}, ByteSet{}, true, false, -1});
+      }
+      continue;
+    }
+    ByteSet ns;
+    ByteSet st;
+    bool ends = false;
+    bool direct = false;
+    CollectStateBytes(
+        grammar,
+        rc.caller,
+        rc.target_state,
+        rule_first,
+        rule_nullable,
+        /*separate_start_star=*/true,
+        &ns,
+        &st,
+        &ends,
+        &direct
+    );
+    call_edges.push_back({rc.caller, rc.callee, ns, st, ends, direct, rc.repeat_upper});
+  }
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (const auto& ce : call_edges) {
+      ByteSet ns = rule_follow_non_star[ce.callee] | ce.non_star;
+      ByteSet st = rule_follow_star[ce.callee] | ce.star;
+      bool reaches_root = rule_reaches_root_end[ce.callee];
+      if (ce.reaches_end) {
+        ns |= rule_follow_non_star[ce.caller];
+        st |= rule_follow_star[ce.caller];
+        reaches_root = reaches_root || rule_reaches_root_end[ce.caller];
+      }
+      st &= ~ns;
+      if (ns != rule_follow_non_star[ce.callee] || st != rule_follow_star[ce.callee] ||
+          reaches_root != rule_reaches_root_end[ce.callee]) {
+        rule_follow_non_star[ce.callee] = ns;
+        rule_follow_star[ce.callee] = st;
+        rule_reaches_root_end[ce.callee] = reaches_root;
+        changed = true;
+      }
+    }
+  }
+
+  std::vector<RepetitionFollowBytes> follow_bytes(
+      num_rules, {ByteSet().set(), ByteSet{}, ByteSet{}}
+  );
+  for (const auto& ce : call_edges) {
+    if (ce.repeat_upper < 0 || disqualified[ce.callee]) {
+      continue;
+    }
+    ByteSet ns = ce.non_star;
+    ByteSet st = ce.star;
+    if (ce.reaches_end) {
+      ns |= rule_follow_non_star[ce.caller];
+      st |= rule_follow_star[ce.caller];
+    }
+    st &= ~ns;
+    const bool can_finish = ce.reaches_end && rule_reaches_root_end[ce.caller];
+    if (ns.none() && st.none() && !can_finish) {
+      // Unsatisfiable suffix immediately after the repeat: completing Upper() rejects the token.
+      disqualified[ce.callee] = true;
+      continue;
+    }
+    auto& fb = follow_bytes[ce.callee];
+    if (ce.direct_char_only) {
+      fb.under_all &= ns;
+    } else {
+      fb.under_all.reset();
+    }
+    fb.non_star_any |= ns;
+    fb.star_any |= st;
+    fb.star_any &= ~fb.non_star_any;
+    fb.max_upper = std::max(fb.max_upper, ce.repeat_upper);
+  }
+
   for (int32_t rule_id = 0; rule_id < num_rules; ++rule_id) {
     if (first_bytes[rule_id].has_value() && referenced[rule_id] && !disqualified[rule_id]) {
-      result[rule_id] = follow_bytes[rule_id];
+      auto& fb = follow_bytes[rule_id];
+      fb.has_overlap = ((fb.non_star_any | fb.star_any) & *first_bytes[rule_id]).any();
+      if (fb.has_overlap) {
+        fb.under_all.reset();
+      }
+      result[rule_id] = fb;
     }
   }
   return result;
@@ -213,6 +472,8 @@ struct RepetitionTokenClass {
   enum Kind {
     // Legal exactly when the budget left covers `num_repetitions`.
     kBudget,
+    // Legal whenever budget covers `num_repetitions`, and may also exit early when budget is lower.
+    kBudgetAndOverlapExit,
     // Leaves the repetition on its last byte: legal exactly when the budget left covers
     // `num_repetitions` and they complete the lower bound.
     kExit,
@@ -227,29 +488,39 @@ struct RepetitionTokenClass {
 
 /*!
  * \brief Classify `token` in the start state of a counted-repetition body rule whose FSM is `fsm`.
- *
- * A token stays inside the class until its first byte outside it. It cannot leave earlier because
- * no follow byte starts a codepoint of the class (FindCountedRepetitionBodies), and it cannot
- * leave inside a codepoint. So it is decided by the repetition bounds alone when it ends inside the
- * class, or when it leaves on its last byte and every reference accepts that byte. It is rejected
- * when the byte it stops at can neither continue the codepoint nor follow the repetition, or when
- * it needs more repetitions than any reference allows.
  */
 RepetitionTokenClass ClassifyRepetitionToken(
     const CompactFSMWithStartEnd& fsm,
     const RepetitionFollowBytes& follow_bytes,
     const std::string& token
 ) {
+  if (token.empty()) {
+    return {RepetitionTokenClass::kUndecided};
+  }
+  const ByteSet follow_any = follow_bytes.non_star_any | follow_bytes.star_any;
   int32_t num_repetitions = 0;
   int state = fsm.GetStart();
+  bool saw_non_star_exit = false;
+  bool in_star_loop = false;
   for (size_t i = 0; i < token.size(); ++i) {
     const auto byte = static_cast<uint8_t>(token[i]);
+    if ((state == fsm.GetStart() && num_repetitions > 0) || in_star_loop) {
+      if (follow_bytes.non_star_any[byte]) {
+        saw_non_star_exit = true;
+        in_star_loop = false;
+      } else {
+        in_star_loop = follow_bytes.star_any[byte];
+      }
+    }
     const int next_state = NextStateOnByte(fsm.GetFsm(), state, byte);
     if (next_state == -1) {
-      if (state != fsm.GetStart() || num_repetitions == 0 || !follow_bytes.under_any[byte]) {
+      if (saw_non_star_exit || in_star_loop) {
+        return {RepetitionTokenClass::kUndecided};
+      }
+      if (state != fsm.GetStart() || num_repetitions == 0 || !follow_any[byte]) {
         return {RepetitionTokenClass::kRejected};
       }
-      if (i + 1 == token.size() && follow_bytes.under_all[byte]) {
+      if (!follow_bytes.has_overlap && i + 1 == token.size() && follow_bytes.under_all[byte]) {
         // The parent consumes this last byte right after `num_repetitions` codepoints.
         return {RepetitionTokenClass::kExit, num_repetitions};
       }
@@ -260,7 +531,9 @@ RepetitionTokenClass ClassifyRepetitionToken(
       ++num_repetitions;
       state = fsm.GetStart();
       if (num_repetitions > follow_bytes.max_upper) {
-        return {RepetitionTokenClass::kRejected};
+        return (saw_non_star_exit || in_star_loop)
+                   ? RepetitionTokenClass{RepetitionTokenClass::kUndecided}
+                   : RepetitionTokenClass{RepetitionTokenClass::kRejected};
       }
     }
   }
@@ -269,7 +542,12 @@ RepetitionTokenClass ClassifyRepetitionToken(
     ++num_repetitions;
   }
   if (num_repetitions > follow_bytes.max_upper) {
-    return {RepetitionTokenClass::kRejected};
+    return (saw_non_star_exit || in_star_loop)
+               ? RepetitionTokenClass{RepetitionTokenClass::kUndecided}
+               : RepetitionTokenClass{RepetitionTokenClass::kRejected};
+  }
+  if (follow_bytes.has_overlap && (saw_non_star_exit || in_star_loop)) {
+    return {RepetitionTokenClass::kBudgetAndOverlapExit, num_repetitions};
   }
   return {RepetitionTokenClass::kBudget, num_repetitions};
 }
@@ -282,12 +560,30 @@ void PopulateRepeatInteriorBitsets(
     std::unordered_map<ParserState, AdaptiveTokenMask, StateHashForCache, StateEqualForCache>* cache
 ) {
   using StoreType = AdaptiveTokenMask::StoreType;
-  const auto& sorted_vocab = tokenizer_info.GetSortedDecodedVocab();
-  const auto counted_repetition_bodies = FindCountedRepetitionBodies(grammar);
+  bool has_candidate_state = false;
   for (auto& [state, mask] : *cache) {
     mask.repeat_interior_char_counts.clear();
     mask.repeat_interior_bitsets.clear();
     mask.repeat_exit_tokens.clear();
+    mask.repeat_overlap_exit_candidates.clear();
+    mask.repeat_overlap_max_reps = 0;
+    if (!has_candidate_state && state.rule_id >= 0 &&
+        grammar->per_rule_fsms[state.rule_id].has_value() &&
+        state.element_id == grammar->per_rule_fsms[state.rule_id]->GetFsm().GetStart()) {
+      const auto body = UnwrapSingleElement(
+          grammar, grammar->GetGrammarExpr(grammar->GetRule(state.rule_id).body_expr_id)
+      );
+      if (body.type == Grammar::Impl::GrammarExprType::kCharacterClass) {
+        has_candidate_state = true;
+      }
+    }
+  }
+  if (!has_candidate_state) {
+    return;
+  }
+  const auto& sorted_vocab = tokenizer_info.GetSortedDecodedVocab();
+  const auto counted_repetition_bodies = FindCountedRepetitionBodies(grammar);
+  for (auto& [state, mask] : *cache) {
     if (state.rule_id < 0 || !counted_repetition_bodies[state.rule_id].has_value()) {
       continue;
     }
@@ -303,8 +599,14 @@ void PopulateRepeatInteriorBitsets(
       const auto token_class = ClassifyRepetitionToken(
           fsm, *counted_repetition_bodies[state.rule_id], sorted_vocab[index].second
       );
-      if (token_class.kind == RepetitionTokenClass::kBudget) {
+      if (token_class.kind == RepetitionTokenClass::kBudget ||
+          token_class.kind == RepetitionTokenClass::kBudgetAndOverlapExit) {
         tokens_by_repetitions[token_class.num_repetitions].push_back(index);
+        if (token_class.kind == RepetitionTokenClass::kBudgetAndOverlapExit) {
+          mask.repeat_overlap_exit_candidates.emplace_back(index, token_class.num_repetitions);
+          mask.repeat_overlap_max_reps =
+              std::max(mask.repeat_overlap_max_reps, token_class.num_repetitions);
+        }
       } else if (token_class.kind == RepetitionTokenClass::kExit) {
         mask.repeat_exit_tokens.emplace_back(
             token_class.num_repetitions, sorted_vocab[index].first

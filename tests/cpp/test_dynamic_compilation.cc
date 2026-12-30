@@ -317,5 +317,99 @@ TEST(DynamicCompilation, MemorySizeIsSafeDuringMaskGeneration) {
   EXPECT_EQ(mask[0] & 0xf, 0xf);
 }
 
+// Counted character-class repetitions whose follow bytes are resolved across rule boundaries or
+// overlap the character class (including optional ASCII self-loops such as `[ \n\r\t]*`) must
+// populate repeat interior bitsets and match token-by-token replay in eager, dynamic, and
+// deserialized modes.
+TEST(CountedRepeatFastPath, CrossRuleAndOverlappingFollowMatchReplay) {
+  const std::vector<std::string> vocab{"a",   "b",   "ab", "abc", " ",    "  ",   "a ",
+                                       "ab ", "a b", "!",  "a!",  "ab!",  " !",   "a !",
+                                       "<",   "</",  "a<", "a</", "a</p", "</p>", "x"};
+  TokenizerInfo info(vocab);
+  const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
+      {
+          "root ::= body [ ]* \"!\"\nbody ::= [a-z ]{2, 20}\n",
+          {"", "a", "ab", "a ", std::string(18, 'a'), std::string(19, 'a'), std::string(20, 'a')},
+      },
+      {
+          "root ::= body [ \\n\\r\\t]* \"</p>\"\nbody ::= [\\x00-\\U0010ffff]{2, 20}\n",
+          {"", "a", "a<", std::string(18, 'a'), std::string(19, 'a'), std::string(20, 'a')},
+      },
+  };
+
+  for (const auto& [ebnf, prefixes] : cases) {
+    SCOPED_TRACE(ebnf);
+    auto grammar = Grammar::FromEBNF(ebnf);
+    for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(dynamic);
+      GrammarCompiler compiler(info, 1, false, -1, dynamic);
+      auto compiled = compiler.CompileGrammar(grammar);
+      if (!dynamic) {
+        bool has_interior = false;
+        bool has_overlap = false;
+        for (const auto& entry : compiled->adaptive_token_mask_cache) {
+          has_interior |= !entry.second.repeat_interior_bitsets.empty();
+          has_overlap |= !entry.second.repeat_overlap_exit_candidates.empty();
+        }
+        EXPECT_TRUE(has_interior);
+        EXPECT_TRUE(has_overlap);
+      }
+      auto restored = CompiledGrammar::DeserializeJSON(compiled.SerializeJSON(), info);
+      ASSERT_TRUE(std::holds_alternative<CompiledGrammar>(restored));
+      for (const auto& prefix : prefixes) {
+        SCOPED_TRACE(prefix);
+        GrammarMatcher matcher(compiled);
+        GrammarMatcher recovered(std::get<CompiledGrammar>(restored));
+        if (!prefix.empty()) {
+          ASSERT_TRUE(matcher.AcceptString(prefix));
+          ASSERT_TRUE(recovered.AcceptString(prefix));
+        }
+        const auto mask = Mask(&matcher, info.GetVocabSize());
+        EXPECT_EQ(Mask(&recovered, info.GetVocabSize()), mask);
+        for (int i = 0; i < info.GetVocabSize(); ++i) {
+          GrammarMatcher replay(compiled);
+          if (!prefix.empty()) {
+            ASSERT_TRUE(replay.AcceptString(prefix));
+          }
+          EXPECT_EQ((mask[i / 32] >> (i % 32)) & 1, replay.AcceptToken(i)) << vocab[i];
+        }
+      }
+    }
+  }
+}
+
+TEST(CountedRepeatFastPath, NestedRepeatAndLookaheadCacheIsolation) {
+  const std::vector<std::string> vocab{"a", "aa", "b", "bb", "x", "xa", "ab"};
+  TokenizerInfo info(vocab);
+  GrammarCompiler compiler(info, 1, false, -1, false);
+
+  // Nested repetition b{1, 5} where b ::= [a-z]{2, 20} must keep lower bound 2.
+  auto nested = compiler.CompileGrammar("root ::= b{1, 5}\nb ::= [a-z]{2, 20}\n");
+  GrammarMatcher m_short(nested, std::nullopt, true);
+  ASSERT_TRUE(m_short.AcceptString("a"));
+  EXPECT_FALSE(m_short.IsTerminated());
+  GrammarMatcher m_ok(nested, std::nullopt, true);
+  ASSERT_TRUE(m_ok.AcceptString("aa"));
+  EXPECT_TRUE(m_ok.IsTerminated());
+
+  // Identical repeat in lookahead and body must not collide in repetition_cache_.
+  auto la = compiler.CompileGrammar("root ::= \"x\" r [b-z]{1, 20}\nr ::= \"a\" (=[b-z]{1, 20})\n");
+  for (const std::string& prefix :
+       std::vector<std::string>{"", "x", "xa", "xab", "xa" + std::string(19, 'b')}) {
+    GrammarMatcher matcher(la);
+    if (!prefix.empty()) {
+      ASSERT_TRUE(matcher.AcceptString(prefix));
+    }
+    const auto mask = Mask(&matcher, info.GetVocabSize());
+    for (int i = 0; i < info.GetVocabSize(); ++i) {
+      GrammarMatcher replay(la);
+      if (!prefix.empty()) {
+        ASSERT_TRUE(replay.AcceptString(prefix));
+      }
+      EXPECT_EQ((mask[i / 32] >> (i % 32)) & 1, replay.AcceptToken(i)) << vocab[i];
+    }
+  }
+}
+
 }  // namespace
 }  // namespace xgrammar

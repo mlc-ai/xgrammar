@@ -95,6 +95,14 @@ struct AdaptiveTokenMask {
   std::vector<int32_t> repeat_interior_char_counts;
   std::vector<DynamicBitset> repeat_interior_bitsets;
   std::vector<std::pair<int32_t, int32_t>> repeat_exit_tokens;
+  /*!
+   * \brief Sorted (sorted_vocab_idx, num_repetitions) for tokens inside the class that can also
+   * exit early when follow bytes overlap the character class. Only replayed when remaining budget
+   * is below `num_repetitions`. Derived in memory by PopulateRepeatInteriorBitsets (not
+   * serialized).
+   */
+  std::vector<std::pair<int32_t, int32_t>> repeat_overlap_exit_candidates;
+  int32_t repeat_overlap_max_reps = 0;
 
   /*! \brief Default constructor. Only for deserialization. */
   AdaptiveTokenMask() = default;
@@ -120,7 +128,7 @@ struct AdaptiveTokenMask {
     return MemorySize(mask.uncertain_indices) + MemorySize(mask.accepted_indices) +
            MemorySize(mask.rejected_indices) + MemorySize(mask.accepted_bitset) +
            MemorySize(mask.repeat_interior_char_counts) + MemorySize(mask.repeat_interior_bitsets) +
-           MemorySize(mask.repeat_exit_tokens);
+           MemorySize(mask.repeat_exit_tokens) + MemorySize(mask.repeat_overlap_exit_candidates);
   }
 };
 
