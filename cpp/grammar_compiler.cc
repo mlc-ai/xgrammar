@@ -897,15 +897,12 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
     );
   }
 
-  // Token edges are rechecked at runtime when a character budget is present because accepting
-  // one can enter a budgeted rule within the same token.
+  // A token edge takes the whole token, so nothing after it can reject the token. This also holds
+  // with character budgets: a budgeted rule entered after the edge has consumed no character yet,
+  // and the matcher checks the budget of the rule that contains the edge near its deadline.
   if (!token_edge_accepted.empty()) {
-    if (has_char_budget_rules_) {
-      IntsetUnion(&tmp_uncertain_indices_, token_edge_accepted);
-    } else {
-      IntsetUnion(&tmp_accepted_indices_, token_edge_accepted);
-      IntsetDifference(&tmp_uncertain_indices_, token_edge_accepted);
-    }
+    IntsetUnion(&tmp_accepted_indices_, token_edge_accepted);
+    IntsetDifference(&tmp_uncertain_indices_, token_edge_accepted);
     IntsetDifference(&tmp_rejected_indices_, token_edge_accepted);
   }
   if (rejected_filled) {

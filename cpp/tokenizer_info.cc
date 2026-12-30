@@ -362,10 +362,9 @@ void TokenizerInfo::Impl::BuildTokenCharData() {
   token_char_counts_.assign(sorted_decoded_vocab_.size(), 0);
   int32_t max_chars = 0;
   for (int32_t index = 0; index < static_cast<int32_t>(sorted_decoded_vocab_.size()); ++index) {
-    int32_t count = 0;
-    for (uint8_t byte : sorted_decoded_vocab_[index].second) {
-      count += (byte & 0xC0) != 0x80;
-    }
+    // At a character boundary. Inside a character, the leading continuation bytes may be free.
+    UTF8CharCounter::State state = 0;
+    const int32_t count = UTF8CharCounter::Count(sorted_decoded_vocab_[index].second, &state);
     token_char_counts_[index] = count;
     max_chars = std::max(max_chars, count);
   }

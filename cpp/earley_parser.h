@@ -12,12 +12,14 @@
 #include <optional>
 #include <ostream>
 #include <queue>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "grammar_impl.h"
 #include "support/compact_2d_array.h"
+#include "support/encoding.h"
 #include "support/utils.h"
 #include "xgrammar/grammar.h"
 
@@ -413,6 +415,9 @@ class EarleyParser {
   /*! \brief The number of Unicode codepoints accepted at every parser history row. */
   std::vector<int32_t> char_count_history_;
 
+  /*! \brief The position inside a UTF-8 character after each row, aligned with the counts. */
+  std::vector<UTF8CharCounter::State> utf8_state_history_;
+
   /*! \brief Whether any rule of the grammar has a character budget or a minimum number of
    * characters. Both need the character counts. */
   bool has_char_budget_rules_ = false;
@@ -495,7 +500,19 @@ class EarleyParser {
     return GetCurrentCharIndex() - start_char_index >= grammar_->GetRule(state.rule_id).min_chars;
   }
 
-  static bool StartsUTF8Codepoint(uint8_t byte) { return (byte & 0xC0) != 0x80; }
+  /*! \brief Whether the byte would start a new character after the latest row. */
+  bool StartsCharacter(uint8_t byte) const {
+    UTF8CharCounter::State state = GetUTF8State();
+    return UTF8CharCounter::Step(&state, byte);
+  }
+
+  UTF8CharCounter::State GetUTF8State() const {
+    return utf8_state_history_.empty() ? 0 : utf8_state_history_.back();
+  }
+
+  /*! \brief Whether the latest row is inside a multi-byte character, so that the next byte may
+   * continue it without consuming a character. */
+  bool IsInsideCharacter() const { return GetUTF8State() != 0; }
 
   /*! \brief Whether any rule of the grammar has a capture or stop_capture name. Fixed at
    * construction. When false, the capture machinery is fully disabled and has no overhead. */
@@ -683,7 +700,9 @@ class EarleyParser {
    * \param debug_print Whether to print debug info.
    * \return True if any state advanced, false otherwise.
    */
-  bool AdvanceAtomicToken(int32_t token_id, bool debug_print = false, int32_t token_char_count = 0);
+  bool AdvanceAtomicToken(
+      int32_t token_id, bool debug_print = false, const std::string* token_bytes = nullptr
+  );
 
   /*!
    * \brief Find the latest of the last num_rows rows (row i holds the states after the first i
@@ -794,16 +813,20 @@ class EarleyParser {
     }
     if (has_char_budget_rules_) {
       char_count_history_.push_back(GetCurrentCharIndex());
+      utf8_state_history_.push_back(GetUTF8State());
       char_budget_entry_history_.push_back(char_budget_entry_history_.back());
     }
   }
 
   /*! \brief Push a character-count row for a parser row created by the matcher. */
-  void PushCharCountRow(int32_t char_count, bool char_budget_entered) {
+  void PushCharCountRow(
+      int32_t char_count, UTF8CharCounter::State utf8_state, bool char_budget_entered
+  ) {
     if (!has_char_budget_rules_) {
       return;
     }
     char_count_history_.push_back(char_count);
+    utf8_state_history_.push_back(utf8_state);
     char_budget_entry_history_.push_back(char_budget_entered);
   }
 

@@ -117,6 +117,7 @@ void EarleyParser::PopLastStates(int32_t cnt) {
   }
   if (has_char_budget_rules_) {
     char_count_history_.erase(char_count_history_.end() - cnt, char_count_history_.end());
+    utf8_state_history_.erase(utf8_state_history_.end() - cnt, utf8_state_history_.end());
     char_budget_entry_history_.erase(
         char_budget_entry_history_.end() - cnt, char_budget_entry_history_.end()
     );
@@ -408,7 +409,10 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
   tmp_completed_lazy_occurrences_.clear();
   if (has_char_budget_rules_) {
     tmp_char_budget_entered_ = char_budget_entry_history_.back();
-    char_count_history_.push_back(GetCurrentCharIndex() + StartsUTF8Codepoint(ch));
+    UTF8CharCounter::State utf8_state = GetUTF8State();
+    const bool starts_character = UTF8CharCounter::Step(&utf8_state, ch);
+    char_count_history_.push_back(GetCurrentCharIndex() + starts_character);
+    utf8_state_history_.push_back(utf8_state);
   }
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   // Scan all the scanable states.
@@ -423,6 +427,7 @@ bool EarleyParser::Advance(const uint8_t ch, bool debug_print) {
   if (tmp_process_state_queue_.empty() && tmp_states_to_be_added_.empty()) {
     if (has_char_budget_rules_) {
       char_count_history_.pop_back();
+      utf8_state_history_.pop_back();
     }
     return false;
   }
@@ -587,6 +592,7 @@ void EarleyParser::PushStateAndExpand(const ParserState& state) {
   scanable_state_history_.PushBack(tmp_states_to_be_added_);
   if (has_char_budget_rules_) {
     char_count_history_.push_back(GetCurrentCharIndex());
+    utf8_state_history_.push_back(GetUTF8State());
     char_budget_entry_history_.push_back(tmp_char_budget_entered_);
   }
 }
@@ -600,6 +606,7 @@ void EarleyParser::Reset() {
     capture_event_history_.PopBack(capture_event_history_.size());
   }
   char_count_history_.clear();
+  utf8_state_history_.clear();
   char_budget_entry_history_.clear();
   tmp_char_budget_entered_ = false;
   capture_recording_ = false;
@@ -1210,7 +1217,7 @@ void EarleyParser::ScanAtomicToken(const ParserState& state, int32_t token_id) {
 }
 
 bool EarleyParser::AdvanceAtomicToken(
-    int32_t token_id, bool debug_print, int32_t token_char_count
+    int32_t token_id, bool debug_print, const std::string* token_bytes
 ) {
   XGRAMMAR_DCHECK(tmp_process_state_queue_.empty())
       << "The tmp_process_state_queue_ should be empty before AdvanceAtomicToken.";
@@ -1220,7 +1227,11 @@ bool EarleyParser::AdvanceAtomicToken(
   tmp_completed_lazy_occurrences_.clear();
   if (has_char_budget_rules_) {
     tmp_char_budget_entered_ = char_budget_entry_history_.back();
-    char_count_history_.push_back(GetCurrentCharIndex() + token_char_count);
+    UTF8CharCounter::State utf8_state = GetUTF8State();
+    const int32_t num_chars =
+        token_bytes == nullptr ? 0 : UTF8CharCounter::Count(*token_bytes, &utf8_state);
+    char_count_history_.push_back(GetCurrentCharIndex() + num_chars);
+    utf8_state_history_.push_back(utf8_state);
   }
   const auto& latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
   for (const auto& state : latest_states) {
@@ -1232,6 +1243,7 @@ bool EarleyParser::AdvanceAtomicToken(
   if (tmp_process_state_queue_.empty() && tmp_states_to_be_added_.empty()) {
     if (has_char_budget_rules_) {
       char_count_history_.pop_back();
+      utf8_state_history_.pop_back();
     }
     return false;
   }
