@@ -877,7 +877,8 @@ def get_llama_structural_tag(
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Llama does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -1001,7 +1002,8 @@ def get_kimi_structural_tag(
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Kimi does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -1221,7 +1223,8 @@ def get_kimi_k3_structural_tag(
         )
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Kimi K3 does not support builtin tools.")
     tools_part: Optional[Any] = None
     if tool_choice == "auto":
         tags = [_make_call_tag(tool.function) for tool in tools]
@@ -1331,7 +1334,8 @@ def get_deepseek_r1_structural_tag(
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("DeepSeek R1 does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -1451,7 +1455,8 @@ def get_deepseek_v3_1_structural_tag(
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("DeepSeek V3.1 does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -1586,7 +1591,8 @@ def get_qwen_3_5_structural_tag(
     THINK_SUFFIX = "\n\n"
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Qwen 3.5 does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -1826,7 +1832,8 @@ def get_qwen_3_structural_tag(
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Qwen 3 does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -2113,7 +2120,8 @@ def get_deepseek_v3_2_structural_tag(
     XML_STYLE = "deepseek_xml"
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("DeepSeek V3.2 does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -2261,7 +2269,8 @@ def get_minimax_structural_tag(
     XML_STYLE = "minimax_xml"
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("MiniMax does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -2772,7 +2781,8 @@ def get_gemma_4_structural_tag(
     GEMMA4_ARGUMENT_EXCLUDE_TOKENS = GEMMA4_EXCLUDE_TOKENS + [TOOL_CALL_TRIGGER, TOOL_CALL_END]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Gemma 4 does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:
@@ -2884,6 +2894,8 @@ def get_deepseek_v4_structural_tag(
 
     - DeepSeek-V4
     """
+    if builtin_tools:
+        raise ValueError("DeepSeek V4 does not support builtin tools.")
     return _get_deepseek_v4_structural_tag(
         tools,
         tool_choice,
@@ -2923,6 +2935,8 @@ def get_deepseek_v4_1_structural_tag(
     tokenizer's stop token. Reasoning effort and image inputs are encoded
     in the prompt and do not change the output grammar.
     """
+    if builtin_tools:
+        raise ValueError("DeepSeek V4.1 does not support builtin tools.")
     return _get_deepseek_v4_structural_tag(
         tools,
         tool_choice,
@@ -3130,7 +3144,8 @@ def get_cohere_structural_tag(
         )
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("Cohere does not support builtin tools.")
     if tool_choice == "auto":
         tags = [make_tool_call_tag(tool.function) for tool in tools]
 
@@ -3226,7 +3241,8 @@ def get_exaone_structural_tag(
     THINK_EXCLUDE_TOKENS = ["<think>", "</think>"]
 
     tools = tools or []
-    builtin_tools = builtin_tools or []
+    if builtin_tools:
+        raise ValueError("EXAONE does not support builtin tools.")
     if tool_choice == "auto":
         tags = []
         for tool in tools:

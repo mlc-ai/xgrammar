@@ -644,6 +644,14 @@ def test_none_parameters_unconstrained():
     assert None not in json_schema_values
 
 
+@pytest.mark.parametrize(
+    "model", sorted(set(_structural_tag_registry) - {"harmony", "glm_4_7", "hydra_1_flash"})
+)
+def test_unsupported_builtin_tools_are_rejected(model: str):
+    with pytest.raises(ValueError, match="does not support builtin tools"):
+        get_model_structural_tag(model, tools=[{"type": "web_search"}])
+
+
 def test_harmony_builtin_tool_instance():
     """Harmony builtin tools follow the browser sample shape from harmony examples."""
 
@@ -1450,7 +1458,7 @@ def test_qwen_reasoning_suffix_stays_inside_the_optional_prefix(model: str):
 @pytest.mark.parametrize(
     "case",
     [
-        # Normal case: one function tool and one builtin tool are both available.
+        # Normal case: one function tool is available.
         {
             "tools": [
                 FunctionToolParam(
@@ -1463,13 +1471,7 @@ def test_qwen_reasoning_suffix_stays_inside_the_optional_prefix(model: str):
                     }
                 )
             ],
-            "builtin_tools": [
-                BuiltinToolParam(
-                    type="web_search_preview",
-                    name="browser.search",
-                    parameters={"type": "object", "properties": {"query": {"type": "string"}}},
-                )
-            ],
+            "builtin_tools": [],
             "tool_choice": "auto",
         },
         # Empty auto case: public "none" is normalized to no tools plus "auto".
