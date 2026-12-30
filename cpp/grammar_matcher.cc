@@ -490,6 +490,12 @@ class GrammarMatcher::Impl : public EarleyParser {
             << "The override stop token id " << id << " is out of the vocabulary range [0, "
             << tokenizer_info_.GetVocabSize() << ")";
       }
+      for (int id : tokenizer_info_.GetStopTokenIds()) {
+        if (std::find(stop_token_ids_.begin(), stop_token_ids_.end(), id) ==
+            stop_token_ids_.end()) {
+          removed_stop_token_ids_.push_back(id);
+        }
+      }
     }
     if (has_budget_rules_ || has_char_budget_rules_) {
       for (int32_t rule_id = 0; rule_id < grammar_->NumRules(); ++rule_id) {
@@ -588,6 +594,10 @@ class GrammarMatcher::Impl : public EarleyParser {
    * grammar. The parser state is left unchanged.
    */
   bool CanAcceptStopTokenAsTerminal(int32_t token_id);
+
+  bool CanAcceptAsOrdinaryToken(int32_t token_id);
+
+  int32_t AdvanceTokenBytes(const std::string& token, bool debug_print = false);
 
   bool IsStopTokenAccepted() const;
 
@@ -718,6 +728,7 @@ class GrammarMatcher::Impl : public EarleyParser {
   CompiledGrammar compiled_grammar_;
   TokenizerInfo tokenizer_info_;
   std::vector<int> stop_token_ids_;
+  std::vector<int> removed_stop_token_ids_;
   bool terminate_without_stop_token_;
   std::optional<float> default_temperature_;
   mutable bool has_warned_temperature_conflict_ = false;
@@ -869,6 +880,66 @@ bool GrammarMatcher::Impl::IsTerminated() const {
 }
 
 bool GrammarMatcher::Impl::IsStopTokenAccepted() const { return stop_token_is_accepted_; }
+
+int32_t GrammarMatcher::Impl::AdvanceTokenBytes(const std::string& token, bool debug_print) {
+  int32_t matched = 0;
+  for (uint8_t byte : token) {
+    bool accepted = has_char_budget_rules_ ? AdvanceWithCharacterBudget(byte, debug_print)
+                                           : Advance(byte, debug_print);
+    if (!accepted) {
+      break;
+    }
+    if (temporary_input_start_row_ >= 0) {
+      temporary_input_bytes_.push_back(static_cast<char>(byte));
+    }
+    ++matched;
+  }
+  return matched;
+}
+
+bool GrammarMatcher::Impl::CanAcceptAsOrdinaryToken(int32_t token_id) {
+  const auto& token = tokenizer_info_.GetDecodedVocab()[token_id];
+  auto probe = [&]() {
+    if (grammar_->has_token_edges) {
+      bool accepted = false;
+      if (has_char_budget_rules_) {
+        int32_t token_char_count = 0;
+        for (uint8_t byte : token) {
+          token_char_count += StartsUTF8Codepoint(byte);
+        }
+        accepted = AdvanceAtomicTokenWithCharacterBudget(token_id, token_char_count);
+      } else {
+        accepted = AdvanceAtomicToken(token_id);
+      }
+      if (accepted) {
+        PopLastStates(1);
+        return true;
+      }
+    }
+    int32_t matched = AdvanceTokenBytes(token);
+    bool accepted = matched == static_cast<int32_t>(token.size()) ||
+                    (!has_char_budget_rules_ && FindMidTokenExcludeEdgeRow(matched, token_id) > 0);
+    PopLastStates(matched);
+    return accepted;
+  };
+  if (!has_char_budget_rules_) {
+    return probe();
+  }
+
+  // Character-budget enforcement can rewrite the row where a token starts. Keep that row
+  // and the suffix/stop body progress for tentative bytes local to the probe.
+  PushStatesToCheck(GetLatestScanableStates(), IsCompleted());
+  auto saved_start_row =
+      std::exchange(temporary_input_start_row_, scanable_state_history_.size() - 1);
+  auto saved_bytes = std::exchange(temporary_input_bytes_, {});
+  auto saved_cache = std::exchange(budget_body_match_cache_, {});
+  bool accepted = probe();
+  budget_body_match_cache_ = std::move(saved_cache);
+  temporary_input_bytes_ = std::move(saved_bytes);
+  temporary_input_start_row_ = saved_start_row;
+  PopLastStates(1);
+  return accepted;
+}
 
 bool GrammarMatcher::Impl::CanForceCompleteWithoutMarker(
     const ParserState& state, bool use_char_budget
@@ -1421,21 +1492,8 @@ bool GrammarMatcher::Impl::AcceptToken(int32_t token_id, bool debug_print) {
     temporary_input_start_row_ = scanable_state_history_.size() - 1;
     temporary_input_bytes_.clear();
   }
-  int pos = 0;
-  bool byte_path_success = true;
-  for (auto char_value : token) {
-    bool accepted = has_char_budget_rules_
-                        ? AdvanceWithCharacterBudget(static_cast<uint8_t>(char_value), debug_print)
-                        : Advance(static_cast<uint8_t>(char_value), debug_print);
-    if (!accepted) {
-      byte_path_success = false;
-      break;
-    }
-    if (track_temporary_input) {
-      temporary_input_bytes_.push_back(char_value);
-    }
-    ++pos;
-  }
+  int32_t pos = AdvanceTokenBytes(token, debug_print);
+  bool byte_path_success = pos == static_cast<int32_t>(token.size());
   if (track_temporary_input) {
     temporary_input_start_row_ = -1;
     temporary_input_bytes_.clear();
@@ -2736,6 +2794,10 @@ void GrammarMatcher::Impl::SetTokenBitmask(
   for (int id : stop_token_ids_) {
     bool allowed_as_signal = !terminate_without_stop_token_ && can_reach_end;
     next_token_bitset.Set(id, allowed_as_signal || CanAcceptStopTokenAsTerminal(id));
+  }
+  // Tokenizer stop IDs are absent from the compiled vocabulary masks.
+  for (int id : removed_stop_token_ids_) {
+    next_token_bitset.Set(id, CanAcceptAsOrdinaryToken(id));
   }
 }
 
