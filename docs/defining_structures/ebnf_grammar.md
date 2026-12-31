@@ -246,6 +246,20 @@ reset, forking, and speculative decoding preserve the character count. Use an in
 2,147,483,647. A zero budget closes the rule immediately when its body can end at the entry
 position.
 
+### Minimum Characters
+
+The `min_chars` option keeps each rule occurrence from ending before it has that many Unicode
+codepoints, counted as for `max_chars`:
+
+```text
+root ::= "<answer>" answer "</answer>"
+answer[min_chars=20, max_chars=200] ::= [^<]*
+```
+
+The count is kept at runtime, so a large minimum does not make the grammar larger. The body must be
+able to continue until it has `min_chars` codepoints, as `[^<]*` can. Otherwise the matcher can reach
+a position where no token is allowed. `min_chars` must not exceed `max_chars`.
+
 ### Capture Groups
 
 The `capture` option records the input span matched by a rule:
