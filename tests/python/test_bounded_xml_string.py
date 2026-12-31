@@ -260,3 +260,84 @@ def test_bounded_json_string_next_to_a_bounded_raw_string(compiler, style):
         matcher = xgr.GrammarMatcher(compiled)
         assert matcher.accept_string(prefix + "a" * length)
         _check_mask(matcher)
+
+
+def _tiny_tokenizer(*tokens: bytes) -> xgr.TokenizerInfo:
+    return xgr.TokenizerInfo([b"</s>", b"</think>", *tokens], stop_token_ids=[0])
+
+
+def _tiny_allowed(matcher: xgr.GrammarMatcher, tokenizer_info: xgr.TokenizerInfo) -> set:
+    """The tokens in the mask, after checking that accept_token agrees on each of them and that
+    a rollback restores the mask."""
+    vocab = tokenizer_info.decoded_vocab
+
+    def fill() -> set:
+        bitmask = xgr.allocate_token_bitmask(1, len(vocab))
+        matcher.fill_next_token_bitmask(bitmask)
+        rejected = _get_masked_tokens_from_bitmask(bitmask, len(vocab))
+        return {token for i, token in enumerate(vocab) if i not in rejected and i != 0}
+
+    mask, accepted = fill(), set()
+    for i in range(1, len(vocab)):
+        if matcher.accept_token(i):
+            accepted.add(vocab[i])
+            matcher.rollback(1)
+    assert mask == accepted
+    assert mask == fill()
+    return mask
+
+
+def _tiny_matcher(compiler, tokenizer_info, text, *tokens) -> xgr.GrammarMatcher:
+    matcher = xgr.GrammarMatcher(compiler, max_rollback_tokens=10)
+    assert matcher.accept_string(text)
+    for token in tokens:
+        assert matcher.accept_token(tokenizer_info.decoded_vocab.index(token))
+    return matcher
+
+
+@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("tokens", [[b"\xc3", b"\xa9"], [b"\xf0\x9f", b"\x98\x80"], [b"\xa9"]])
+def test_an_invalid_byte_counts_as_a_character(style, tokens):
+    # A stray continuation byte is decoded as one replacement character.
+    start, close = STYLES[style]
+    info = _tiny_tokenizer(b"A", b"\xa9", b"\xc3", b"\xf0\x9f", b"\x98\x80", close.encode())
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(
+        _structural_tag(style, _value(1, 1))
+    )
+    matcher = _tiny_matcher(compiled, info, start)
+    for token in tokens:
+        assert token in _tiny_allowed(matcher, info)
+        assert matcher.accept_token(info.decoded_vocab.index(token))
+    assert _tiny_allowed(matcher, info) == {close.encode()}
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_a_rejected_candidate_does_not_change_the_next_one(style):
+    # Both candidates start with B8. Only the second one completes the character.
+    start, close = STYLES[style][0], STYLES[style][1].encode()
+    info = _tiny_tokenizer(b"\xe4", b"\xb8" + close, b"\xb8\xad" + close)
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(
+        _structural_tag(style, _value(0, 1))
+    )
+    matcher = _tiny_matcher(compiled, info, start, b"\xe4")
+    assert b"\xb8\xad" + close in _tiny_allowed(matcher, info)
+
+
+@pytest.mark.parametrize("style", STYLES)
+def test_free_tokens_before_a_bounded_string_on_a_reused_compiler(style):
+    # The token edges of the free part must stay in the mask, also when its cached masks are
+    # reused for another grammar.
+    info = _tiny_tokenizer(b"a", b"<", "é".encode(), b"\xa9", STYLES[style][1].encode())
+    compiler = xgr.GrammarCompiler(info)
+    for name in ("c", "d"):
+        tool = json.loads(
+            _structural_tag(style, {}, properties={name: _value(0, 500)}, required=[])
+        )
+        free = {"type": "any_tokens", "exclude_tokens": ["</think>"]}
+        end = {"type": "token", "token": "</think>"}
+        tag = {"type": "sequence", "elements": [free, end, tool["format"]]}
+        compiled = compiler.compile_structural_tag(
+            json.dumps({"type": "structural_tag", "format": tag})
+        )
+        matcher = xgr.GrammarMatcher(compiled, max_rollback_tokens=10)
+        assert _tiny_allowed(matcher, info) == set(info.decoded_vocab) - {b"</s>"}

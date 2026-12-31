@@ -17,6 +17,7 @@
 #include "fsm.h"
 #include "grammar_functor.h"
 #include "grammar_impl.h"
+#include "support/encoding.h"
 #include "support/memory_size.h"
 
 namespace xgrammar {
@@ -241,6 +242,16 @@ class CharBudgetBoundaryAnalyzer {
   std::vector<bool> is_repeated_;
 };
 
+/*! \brief Whether a continuation byte of the token continues no valid character. */
+bool HasInvalidSequenceOfClass(const std::string& token) {
+  UTF8CharCounter::State state = 0;
+  for (char c : token) {
+    const uint8_t byte = static_cast<uint8_t>(c);
+    if (UTF8CharCounter::Step(&state, byte) && IsContinuationByte(byte)) return true;
+  }
+  return false;
+}
+
 /*! \brief Find the tokens in which the rule can end, with something of its follow after it. */
 CharBudgetBoundaryInfo::ExitTokens FindExitTokens(
     const std::vector<std::pair<int32_t, std::string>>& sorted_decoded_vocab,
@@ -250,6 +261,17 @@ CharBudgetBoundaryInfo::ExitTokens FindExitTokens(
   for (int32_t index = 0; index < static_cast<int32_t>(sorted_decoded_vocab.size()); ++index) {
     const std::string& token = sorted_decoded_vocab[index].second;
     const int length = static_cast<int>(token.size());
+    // Two kinds of tokens are always replayed. The leading continuation bytes of a token may belong
+    // to the previous character, so the number of characters depends on the context. And character
+    // classes accept some invalid sequences (e.g. surrogates) as one character, inside which the
+    // rule cannot end although several characters are counted.
+    if (length > 0 &&
+        (IsContinuationByte(static_cast<uint8_t>(token[0])) || HasInvalidSequenceOfClass(token))) {
+      result.indices.push_back(index);
+      result.num_chars_before_exit.push_back(0);
+      continue;
+    }
+    UTF8CharCounter::State utf8_state = 0;
     int32_t num_chars = 0;
     for (int position = 0; position < length; ++position) {
       int matched = 0;
@@ -263,7 +285,7 @@ CharBudgetBoundaryInfo::ExitTokens FindExitTokens(
         result.num_chars_before_exit.push_back(num_chars);
         break;
       }
-      num_chars += !IsContinuationByte(static_cast<uint8_t>(token[position]));
+      num_chars += UTF8CharCounter::Step(&utf8_state, static_cast<uint8_t>(token[position]));
     }
   }
   return result;

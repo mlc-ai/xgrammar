@@ -502,6 +502,51 @@ inline std::pair<TCodepoint, int32_t> ParseNextUTF8OrEscaped(
   return ParseNextEscaped(utf8, additional_escape_map);
 }
 
+/*!
+ * \brief Counts the characters of a byte stream the way it is decoded: one per valid UTF-8
+ * character and one per invalid subsequence, which decodes to one U+FFFD. In particular, a
+ * continuation byte that continues no character is a character of its own.
+ */
+class UTF8CharCounter {
+ public:
+  /*! \brief The position inside a character. 0 is a character boundary. */
+  using State = uint8_t;
+
+  /*! \brief Consume a byte. \return Whether the byte starts a new character. */
+  static bool Step(State* state, uint8_t byte) {
+    if (*state != kBoundary) {
+      const uint8_t min = *state == kAfterE0 ? 0xA0 : *state == kAfterF0 ? 0x90 : 0x80;
+      const uint8_t max = *state == kAfterED ? 0x9F : *state == kAfterF4 ? 0x8F : 0xBF;
+      if (byte >= min && byte <= max) {
+        *state = *state == kNeed3 || *state == kAfterF0 || *state == kAfterF4   ? kNeed2
+                 : *state == kNeed2 || *state == kAfterE0 || *state == kAfterED ? kNeed1
+                                                                                : kBoundary;
+        return false;
+      }
+    }
+    if (byte < 0xC2 || byte > 0xF4) {
+      *state = kBoundary;
+    } else if (byte < 0xE0) {
+      *state = kNeed1;
+    } else if (byte < 0xF0) {
+      *state = byte == 0xE0 ? kAfterE0 : byte == 0xED ? kAfterED : kNeed2;
+    } else {
+      *state = byte == 0xF0 ? kAfterF0 : byte == 0xF4 ? kAfterF4 : kNeed3;
+    }
+    return true;
+  }
+
+  /*! \brief Count the characters that the bytes start. */
+  static int32_t Count(const std::string& bytes, State* state) {
+    int32_t count = 0;
+    for (char byte : bytes) count += Step(state, static_cast<uint8_t>(byte));
+    return count;
+  }
+
+ private:
+  enum : State { kBoundary, kNeed1, kNeed2, kNeed3, kAfterE0, kAfterED, kAfterF0, kAfterF4 };
+};
+
 }  // namespace xgrammar
 
 #endif  // XGRAMMAR_SUPPORT_ENCODING_H_

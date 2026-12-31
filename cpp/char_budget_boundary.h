@@ -27,9 +27,10 @@ namespace xgrammar {
  */
 struct CharBudgetBoundaryInfo {
   struct ExitTokens {
-    /*! \brief Sorted vocabulary indices of the tokens that have bytes that can follow the rule. */
+    /*! \brief Sorted vocabulary indices of the tokens that have bytes that can follow the rule, and
+     * of the tokens whose characters cannot be counted without the context. */
     std::vector<int32_t> indices;
-    /*! \brief For each of them, the number of codepoints before the first such bytes. */
+    /*! \brief For each of them, the number of codepoints before the first such bytes, or 0. */
     std::vector<int32_t> num_chars_before_exit;
   };
 
