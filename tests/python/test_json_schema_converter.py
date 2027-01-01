@@ -4271,5 +4271,77 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+# --- regex lookahead assertions (issue #1259) ----------------------------------------------------
+# Lookahead is not implemented. In strict mode it must raise rather than being stripped, because
+# dropping a negative lookahead inverts blocklist patterns such as ^(?!admin$)[a-z]+$. In
+# non-strict mode the assertion is ignored with a warning, which over-approximates the pattern.
+
+
+def _raw_byte_compiler() -> xgr.GrammarCompiler:
+    vocab = [bytes([b]) for b in range(128)] + [b"<eos>"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, stop_token_ids=[128])
+    return xgr.GrammarCompiler(tokenizer_info)
+
+
+@pytest.mark.parametrize("pattern", [r"^(?!admin$)[a-z]+$", r"^(?=user$)[a-z]+$"])
+def test_json_schema_lookahead_raises_in_strict_mode(pattern: str):
+    schema = {"type": "string", "pattern": pattern}
+    with pytest.raises(RuntimeError, match="Lookahead"):
+        xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=True)
+    with pytest.raises(RuntimeError, match="Lookahead"):
+        _raw_byte_compiler().compile_json_schema(json.dumps(schema), strict_mode=True)
+
+
+def test_json_schema_lookahead_in_pattern_properties_raises_in_strict_mode():
+    schema = {"type": "object", "patternProperties": {r"^(?!admin$)[a-z]+$": {"type": "string"}}}
+    with pytest.raises(RuntimeError, match="Lookahead"):
+        xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=True)
+
+
+def test_json_schema_non_ascii_lookahead_raises_in_strict_mode():
+    schema = {"type": "string", "pattern": r"^(?!admin$)[a-zä]+$"}
+    with pytest.raises(RuntimeError, match="Lookahead"):
+        xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=True)
+
+
+@pytest.mark.parametrize("pattern", [r"^[a-z(?!)]+$", r"^\(?=foo\)$", r"^[(?!)]+$"])
+def test_json_schema_literal_lookahead_syntax_compiles_in_strict_mode(pattern: str):
+    schema = {"type": "string", "pattern": pattern}
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=True)
+    assert grammar is not None
+
+
+@pytest.mark.parametrize(
+    "pattern, accepted, rejected",
+    [
+        (r"^(?!admin$)[a-z]+$", ['"admin"', '"user"'], ['"ADMIN"']),
+        (r"^(?=user$)[a-z]+$", ['"user"', '"admin"'], ['"USER"']),
+        (r"^(?!admin$)[a-zä]+$", ['"admin"', '"user"', '"ä"'], ['"ADMIN"']),
+    ],
+)
+def test_json_schema_lookahead_ignored_in_non_strict_mode(
+    capfd, pattern: str, accepted: List[str], rejected: List[str]
+):
+    schema = {"type": "string", "pattern": pattern}
+    grammar = xgr.Grammar.from_json_schema(json.dumps(schema), strict_mode=False)
+    captured = capfd.readouterr()
+    output = captured.err + captured.out
+    assert "Lookahead assertion is not supported and is ignored" in output, output
+    for instance in accepted:
+        assert _is_grammar_accept_string(grammar, instance), instance
+    for instance in rejected:
+        assert not _is_grammar_accept_string(grammar, instance), instance
+
+
+def test_json_schema_compile_lookahead_ignored_in_non_strict_mode(capfd):
+    schema = {"type": "string", "pattern": r"^(?!admin$)[a-z]+$"}
+    compiled = _raw_byte_compiler().compile_json_schema(json.dumps(schema), strict_mode=False)
+    captured = capfd.readouterr()
+    output = captured.err + captured.out
+    assert "Lookahead assertion is not supported and is ignored" in output, output
+    matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+    assert matcher.accept_string('"admin"') and matcher.is_terminated()
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)

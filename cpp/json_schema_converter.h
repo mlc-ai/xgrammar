@@ -294,7 +294,8 @@ class JSONSchemaConverter {
       std::optional<int> max_whitespace_cnt,
       RefResolver ref_resolver = nullptr,
       bool any_order = false,
-      std::vector<std::string> excludes = {}
+      std::vector<std::string> excludes = {},
+      bool strict_mode = true
   );
 
   virtual ~JSONSchemaConverter() = default;
@@ -445,6 +446,11 @@ class JSONSchemaConverter {
   int32_t NextSeparatorExpression(bool is_end = false);
   int32_t KeyPatternExpression();
 
+  /*!
+   * \brief Emit the grammar expression matching a regex. In strict mode, unsupported lookahead
+   * assertions raise an error. In non-strict mode they are ignored, which over-approximates the
+   * pattern.
+   */
   int32_t RegexExpression(
       const std::string& regex, bool json_string = false, bool force_cfg_expansion = false
   );
@@ -549,6 +555,8 @@ class JSONSchemaConverter {
   // behavior.
   bool any_order_ = false;
   std::vector<std::string> excludes_;
+  // When true, unsupported regex lookahead assertions raise instead of being ignored.
+  bool strict_mode_ = true;
 
  public:
   // Basic rule names
@@ -650,6 +658,8 @@ Grammar JSONSchemaToGrammar(
  * \param strict_mode Whether to use strict mode. In strict
  * mode, the generated grammar will not allow properties and items that is not specified in the
  * schema. This is equivalent to setting unevaluatedProperties and unevaluatedItems to false.
+ * Strict mode also rejects unsupported regex lookahead assertions. When strict_mode is false,
+ * those assertions are ignored with a warning, which over-approximates the pattern.
  * This helps LLM to generate accurate output in the grammar-guided generation with JSON
  * schema. Default: true.
  * \param max_whitespace_cnt The maximum number of whitespace characters for the whitespace
@@ -688,6 +698,8 @@ std::string JSONSchemaToEBNF(
  * \param strict_mode Whether to use strict mode. In strict
  * mode, the generated grammar will not allow properties and items that is not specified in the
  * schema. This is equivalent to setting unevaluatedProperties and unevaluatedItems to false.
+ * Strict mode also rejects unsupported regex lookahead assertions. When strict_mode is false,
+ * those assertions are ignored with a warning, which over-approximates the pattern.
  * This helps LLM to generate accurate output in the grammar-guided generation with JSON
  * schema. Default: true.
  * \param max_whitespace_cnt The maximum number of whitespace characters for the whitespace

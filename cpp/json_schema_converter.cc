@@ -2015,7 +2015,8 @@ JSONSchemaConverter::JSONSchemaConverter(
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
     bool any_order,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    bool strict_mode
 )
     : indent_manager_(
           indent,
@@ -2031,6 +2032,7 @@ JSONSchemaConverter::JSONSchemaConverter(
       ),
       any_order_(any_order),
       excludes_(std::move(excludes)),
+      strict_mode_(strict_mode),
       ref_resolver_(std::move(ref_resolver)) {
   std::string colon_sep =
       separators.has_value() ? separators->second : (any_whitespace ? ":" : ": ");
@@ -2517,6 +2519,12 @@ int32_t JSONSchemaConverter::GenerateFromSpec(
  * unescaped quote. Fall back to the CFG expansion when the FSM regex engine does not support
  * the pattern, or when the exclusion makes the pattern unmatchable (e.g. a pattern requiring
  * a literal '"').
+ *
+ * Lookahead assertions follow strict_mode_: rejected in strict mode, ignored with a warning
+ * otherwise. Both the FSM path and the RegexToEBNF fallback honor that policy, so ASCII,
+ * non-ASCII, and force_cfg_expansion patterns behave the same. If the FSM path rejects a
+ * pattern, this falls through to RegexToEBNF, which raises the same class of error in strict
+ * mode.
  */
 int32_t JSONSchemaConverter::RegexExpression(
     const std::string& regex, bool json_string, bool force_cfg_expansion
@@ -2529,7 +2537,8 @@ int32_t JSONSchemaConverter::RegexExpression(
         });
   }
   if (can_use_fsm) {
-    auto fsm_result = GrammarFSMBuilder::Regex(regex, json_string);
+    auto fsm_result =
+        GrammarFSMBuilder::Regex(regex, json_string, /*reject_lookahead=*/strict_mode_);
     if (fsm_result.IsOk()) {
       auto fsm = std::move(fsm_result).Unwrap();
       std::unordered_set<int> reachable_states;
@@ -2546,7 +2555,9 @@ int32_t JSONSchemaConverter::RegexExpression(
 
   // Keep regex conversion independent. Only the uncommon fallback path converts its existing
   // EBNF result to a subgrammar; the JSON Schema rule graph itself is still built directly.
-  return AddSubGrammar(Grammar::FromEBNF(RegexToEBNF(regex)));
+  return AddSubGrammar(
+      Grammar::FromEBNF(RegexToEBNF(regex, true, /*ignore_lookahead=*/!strict_mode_))
+  );
 }
 
 // ==================== Generate Methods ====================
@@ -4049,7 +4060,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
     RefResolver ref_resolver,
     JSONFormat json_format,
     bool any_order,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    bool strict_mode
 )
     : JSONSchemaConverter(
           indent,
@@ -4058,7 +4070,8 @@ XMLToolCallingConverter::XMLToolCallingConverter(
           max_whitespace_cnt,
           ref_resolver,
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          strict_mode
       ),
       json_format_(json_format),
       nested_object_level_(0),
@@ -5377,7 +5390,8 @@ Grammar JSONSchemaToGrammar(
           max_whitespace_cnt,
           std::move(ref_resolver),
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          strict_mode
       );
       return converter.Convert(spec);
     }
@@ -5396,7 +5410,8 @@ Grammar JSONSchemaToGrammar(
           std::move(ref_resolver),
           json_format,
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          strict_mode
       );
       return converter.Convert(spec);
     }
@@ -5409,7 +5424,8 @@ Grammar JSONSchemaToGrammar(
           any_whitespace,
           max_whitespace_cnt,
           std::move(ref_resolver),
-          any_order
+          any_order,
+          strict_mode
       );
       return converter.Convert(spec);
     }
@@ -5422,7 +5438,8 @@ Grammar JSONSchemaToGrammar(
           any_whitespace,
           max_whitespace_cnt,
           std::move(ref_resolver),
-          any_order
+          any_order,
+          strict_mode
       );
       return converter.Convert(spec);
     }
@@ -5434,7 +5451,8 @@ Grammar JSONSchemaToGrammar(
           max_whitespace_cnt,
           std::move(ref_resolver),
           any_order,
-          std::move(excludes)
+          std::move(excludes),
+          strict_mode
       );
       return converter.Convert(spec);
     }
@@ -5500,7 +5518,14 @@ std::string JSONSchemaToEBNF(
   switch (json_format) {
     case JSONFormat::kJSON: {
       JSONSchemaConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          {},
+          strict_mode
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
@@ -5518,25 +5543,46 @@ std::string JSONSchemaToEBNF(
           max_whitespace_cnt,
           ref_resolver,
           json_format,
-          any_order
+          any_order,
+          {},
+          strict_mode
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kMiniMaxM3XML: {
       MiniMaxM3XMLToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          strict_mode
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kCohereXML: {
       CohereXMLToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          strict_mode
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kGemma: {
       GemmaToolCallingConverter converter(
-          indent, separators, any_whitespace, max_whitespace_cnt, ref_resolver, any_order
+          indent,
+          separators,
+          any_whitespace,
+          max_whitespace_cnt,
+          ref_resolver,
+          any_order,
+          {},
+          strict_mode
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }

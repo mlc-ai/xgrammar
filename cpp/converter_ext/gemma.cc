@@ -47,7 +47,8 @@ GemmaToolCallingConverter::GemmaToolCallingConverter(
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
     bool any_order,
-    std::vector<std::string> excludes
+    std::vector<std::string> excludes,
+    bool strict_mode
 )
     : JSONSchemaConverter(
           indent,
@@ -56,7 +57,8 @@ GemmaToolCallingConverter::GemmaToolCallingConverter(
           max_whitespace_cnt,
           std::move(ref_resolver),
           any_order,
-          WithStringDelimiter(std::move(excludes))
+          WithStringDelimiter(std::move(excludes)),
+          strict_mode
       ),
       has_user_excludes_(excludes_.size() > 1) {}
 

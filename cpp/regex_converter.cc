@@ -33,7 +33,8 @@ constexpr const char* kNonWhitespaceClassBody =
  */
 class RegexConverter {
  public:
-  explicit RegexConverter(const std::string& regex) : regex_(regex) {
+  explicit RegexConverter(const std::string& regex, bool ignore_lookahead = false)
+      : regex_(regex), ignore_lookahead_(ignore_lookahead) {
     if (!regex.empty()) {
       // ParseUTF8 takes a C string and stops at the first NUL, so a regex
       // containing one would either yield an empty codepoint vector (leading
@@ -64,6 +65,8 @@ class RegexConverter {
   void RaiseWarning(const std::string& message);
 
   std::string HandleCharacterClass();
+  void SkipCharacterClass();
+  void SkipLookaheadGroup();
   std::string HandleRepetitionRange();
   std::string HandleCharEscape();
   std::string HandleEscape();
@@ -81,6 +84,7 @@ class RegexConverter {
   TCodepoint* end_;
   std::string result_ebnf_;
   int parenthesis_level_ = 0;
+  bool ignore_lookahead_ = false;
 };
 
 void RegexConverter::AddEBNFSegment(const std::string& element) {
@@ -121,6 +125,56 @@ std::string RegexConverter::HandleCharacterClass() {
   char_class += ']';
   ++current_;
   return char_class;
+}
+
+void RegexConverter::SkipCharacterClass() {
+  // current_ is at '['. Advance past the matching ']'.
+  ++current_;
+  if (current_ != end_ && *current_ == ']') {
+    RaiseError("Empty character class is not allowed in regex.");
+  }
+  while (current_ != end_ && *current_ != ']') {
+    if (*current_ == '\\') {
+      if (current_ + 1 == end_) {
+        RaiseError("Escape sequence is not finished.");
+      }
+      current_ += 2;
+    } else {
+      ++current_;
+    }
+  }
+  if (current_ == end_) {
+    RaiseError("Unclosed '['");
+  }
+  ++current_;
+}
+
+void RegexConverter::SkipLookaheadGroup() {
+  // current_ is at '(' of a (?=...) or (?!...) group. Advance past the matching ')'.
+  current_ += 3;
+  int depth = 1;
+  while (current_ != end_ && depth > 0) {
+    if (*current_ == '\\') {
+      if (current_ + 1 == end_) {
+        RaiseError("Escape sequence is not finished.");
+      }
+      current_ += 2;
+      continue;
+    }
+    if (*current_ == '[') {
+      SkipCharacterClass();
+      continue;
+    }
+    if (*current_ == '(') {
+      ++depth;
+    } else if (*current_ == ')') {
+      --depth;
+    }
+    ++current_;
+  }
+  if (depth != 0) {
+    RaiseError("The parenthesis is not closed.");
+  }
 }
 
 // {x}: Match exactly x occurrences of the preceding regular expression.
@@ -286,7 +340,7 @@ void RegexConverter::HandleGroupModifier() {
     // Non-capturing group.
     ++current_;
   } else if (*current_ == '=' || *current_ == '!') {
-    // Positive or negative lookahead.
+    // Positive or negative lookahead. Convert() handles these before emitting a group.
     RaiseError("Lookahead is not supported yet.");
   } else if (*current_ == '<' && current_ + 1 != end_ &&
              (current_[1] == '=' || current_[1] == '!')) {
@@ -332,6 +386,17 @@ std::string RegexConverter::Convert() {
       is_empty = false;
       AddEBNFSegment(HandleCharacterClass());
     } else if (*current_ == '(') {
+      if (current_ + 2 < end_ && current_[1] == '?' && (current_[2] == '=' || current_[2] == '!')) {
+        if (!ignore_lookahead_) {
+          RaiseError("Lookahead is not supported yet.");
+        }
+        RaiseWarning(
+            "Lookahead assertion is not supported and is ignored in regex: " + regex_ +
+            ". Dropping it over-approximates the pattern."
+        );
+        SkipLookaheadGroup();
+        continue;
+      }
       is_empty = false;
       ++current_;
       ++parenthesis_level_;
@@ -412,8 +477,8 @@ std::string RegexConverter::Convert() {
   return result_ebnf_;
 }
 
-std::string RegexToEBNF(const std::string& regex, bool with_rule_name) {
-  RegexConverter converter(regex);
+std::string RegexToEBNF(const std::string& regex, bool with_rule_name, bool ignore_lookahead) {
+  RegexConverter converter(regex, ignore_lookahead);
   if (with_rule_name) {
     return "root ::= " + converter.Convert() + "\n";
   } else {

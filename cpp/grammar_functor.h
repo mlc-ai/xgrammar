@@ -404,8 +404,12 @@ class GrammarFSMBuilder {
    * \param regex The regex pattern string.
    * \param json_string Whether the regex matches the body of a JSON string literal. If true,
    * the characters in JSONStringForbiddenChars() are excluded from every character match.
+   * \param reject_lookahead If true, lookahead assertions raise an error instead of being
+   * ignored.
    */
-  static Result<FSMWithStartEnd> Regex(const std::string& regex, bool json_string = false);
+  static Result<FSMWithStartEnd> Regex(
+      const std::string& regex, bool json_string = false, bool reject_lookahead = false
+  );
   /*!
    * \brief Flatten a regular EBNF grammar without reinterpreting its terminal expressions.
    * Supports finite rule calls, direct tail self-recursion, and repetition. Each call gets
