@@ -4483,6 +4483,7 @@ def test_parallel_tool_calls_limits_the_response_to_one_call(
 _HARMONY_SEPARATOR = "<|start|>assistant"
 _HARMONY_ANALYSIS = "<|channel|>analysis<|message|>plan<|end|>"
 _HARMONY_FINAL = "<|channel|>final<|message|>answer<|return|>"
+_HARMONY_PREAMBLE = "<|channel|>commentary<|message|>**Action plan**:\n1. Call t1<|end|>"
 
 
 def _harmony_call(name: str) -> str:
@@ -4611,6 +4612,71 @@ def test_harmony_auto_still_allows_answers_without_a_call(
     check_stag_with_instance(stag, "", True)
     check_stag_with_instance(stag, _HARMONY_FINAL, True)
     check_stag_with_instance(stag, _HARMONY_ANALYSIS, reasoning != "disabled")
+
+
+@pytest.mark.parametrize("parallel_tool_calls", [True, False])
+@pytest.mark.parametrize("reasoning", ["enabled", "disabled", "auto"])
+@pytest.mark.parametrize(
+    "tool_choice", ["auto", "required", _HARMONY_FORCE_T1], ids=["auto", "required", "forced"]
+)
+def test_harmony_preamble_before_a_tool_call(
+    tool_choice: Any, reasoning: str, parallel_tool_calls: bool
+):
+    """A commentary message without a recipient may tell the user the plan before the call.
+
+    See "Preambles" in https://developers.openai.com/cookbook/articles/openai-harmony.
+    """
+    stag = get_model_structural_tag(
+        "harmony",
+        tools=_PARALLEL_TOOLS,
+        tool_choice=tool_choice,
+        reasoning=reasoning,
+        parallel_tool_calls=parallel_tool_calls,
+    )
+    analysis_on = reasoning != "disabled"
+    preamble_and_call = _HARMONY_PREAMBLE + _HARMONY_SEPARATOR + _harmony_call("t1")
+    check_stag_with_instance(stag, preamble_and_call, True)
+    check_stag_with_instance(
+        stag, _HARMONY_ANALYSIS + _HARMONY_SEPARATOR + preamble_and_call, analysis_on
+    )
+    # The preamble does not replace the call, and does not lift the limit on calls.
+    check_stag_with_instance(stag, _HARMONY_PREAMBLE, tool_choice == "auto")
+    check_stag_with_instance(
+        stag,
+        preamble_and_call + _HARMONY_SEPARATOR + _harmony_call("t1"),
+        parallel_tool_calls and tool_choice != _HARMONY_FORCE_T1,
+    )
+    # It is a message of its own, and the call after it is still checked.
+    check_stag_with_instance(stag, _HARMONY_PREAMBLE + _harmony_call("t1"), False)
+    check_stag_with_instance(
+        stag, _HARMONY_PREAMBLE + _HARMONY_SEPARATOR + _harmony_call("unknown"), False
+    )
+    check_stag_with_instance(stag, preamble_and_call.replace('"v"', "1"), False)
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_harmony_preamble_before_a_builtin_tool_call(tool_choice: str):
+    """Builtin tools can be announced in a preamble as well."""
+    stag = get_model_structural_tag(
+        "harmony",
+        tools=[
+            {"type": "web_search_preview", "name": "browser.search", "parameters": SIMPLE_SCHEMA}
+        ],
+        tool_choice=tool_choice,
+    )
+    call = '<|channel|>commentary to=browser.search code<|message|>{"q": "v"}<|call|>'
+    check_stag_with_instance(stag, _HARMONY_PREAMBLE + _HARMONY_SEPARATOR + call, True)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"tools": []}, {"tools": _PARALLEL_TOOLS, "tool_choice": "none"}]
+)
+def test_harmony_no_preamble_without_tools(kwargs: Dict[str, Any]):
+    """Without a tool to announce, only analysis and final messages are allowed."""
+    stag = get_model_structural_tag("harmony", **kwargs)
+    check_stag_with_instance(stag, _HARMONY_FINAL, True)
+    check_stag_with_instance(stag, _HARMONY_PREAMBLE, False)
+    check_stag_with_instance(stag, _HARMONY_PREAMBLE + _HARMONY_SEPARATOR + _HARMONY_FINAL, False)
 
 
 def test_parallel_tool_calls_rejects_non_bool():
