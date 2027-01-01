@@ -42,6 +42,7 @@ class JSONSchemaFormat(BaseModel):
         "kimi_k3_xml",
         "deepseek_v4_1_xml",
         "gemma",
+        "muse_xml",
     ] = "json"
     """How to parse the content. Valid values: \"json\" (standard JSON), \"qwen_xml\" (Qwen XML:
     <parameter=key>value</parameter>), \"minimax_xml\" (MiniMax XML:
@@ -53,16 +54,21 @@ class JSONSchemaFormat(BaseModel):
     \"cohere_xml\" (Cohere XML: <cofl:value name=\"key\" type=\"raw|json|dict|list\">value</cofl:value>),
     \"kimi_k3_xml\" (Kimi-K3: <|open|>argument key=\"key\" type=\"type\"<|sep|>value<|close|>argument<|sep|>),
     \"gemma\" (Gemma 4: {key:<|\"|>string value<|\"|>,key2:123}; unquoted keys and <|\"|>-delimited
-    strings at every nesting level)."""
+    strings at every nesting level, declared keys sorted case-insensitively as the chat template's
+    dictsort renders them),
+    \"muse_xml\" (Muse ATEM: <atem:parameter name=\"key\">value</atem:parameter>)."""
     any_order: bool = False
     """Whether object properties may appear in any order.
 
     - False (default): properties follow the schema's declared order, fully validated (required
       keys present, no duplicates).
-    - True: properties may appear in any order; only key validity and each key's value schema are
-      enforced. Key presence and uniqueness are not checked, so required keys may be missing and
-      keys may repeat. The entry count is bounded to ``[max(minProperties, n_required),
-      maxProperties]`` (unbounded when maxProperties is unset).
+    - True: properties may appear in any order. Every entry must be a permitted key with a value
+      matching that key's schema. When the object has at most 8 required keys and no
+      ``maxProperties``, each required key must appear exactly once, while optional and additional
+      keys may repeat. In the other cases (more than 8 required keys, ``maxProperties``, a
+      ``minProperties`` above the number of required keys, or a required key that is missing from
+      ``properties``) only the number of entries is bounded, to ``[max(minProperties, n_required),
+      maxProperties]``: a required key may then be missing and any key may repeat.
 
     Applies to every object, nested included."""
     max_whitespace_cnt: Optional[int] = None
