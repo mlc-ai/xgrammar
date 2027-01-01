@@ -1360,9 +1360,7 @@ class GrammarFSMBuilderImpl {
   static std::optional<FSMWithStartEnd> Sequence(const GrammarExpr& expr, const Grammar& grammar);
   static std::optional<FSMWithStartEnd> Choices(const GrammarExpr& expr, const Grammar& grammar);
   static std::optional<FSMWithStartEnd> TagDispatch(const Grammar::Impl::TagDispatch& tag_dispatch);
-  static Result<FSMWithStartEnd> Regex(
-      const std::string& regex, bool json_string = false, bool reject_lookahead = false
-  );
+  static Result<FSMWithStartEnd> Regex(const std::string& regex, bool json_string = false);
   /* Building tool functions.*/
   static std::optional<FSMWithStartEnd> BuildTagDispatchFSM(
       const std::vector<std::pair<std::string, int>>& string_trigger_rules,
@@ -1979,15 +1977,11 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilderImpl::TagDispatch(
   );
 }
 
-Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(
-    const std::string& regex, bool json_string, bool reject_lookahead
-) {
-  auto build_result =
-      json_string
-          ? RegexFSMBuilder::BuildWithForbiddenChars(
-                regex, GrammarFSMBuilder::JSONStringForbiddenChars(), nullptr, "", reject_lookahead
-            )
-          : RegexFSMBuilder::Build(regex, nullptr, "", false, reject_lookahead);
+Result<FSMWithStartEnd> GrammarFSMBuilderImpl::Regex(const std::string& regex, bool json_string) {
+  auto build_result = json_string ? RegexFSMBuilder::BuildWithForbiddenChars(
+                                        regex, GrammarFSMBuilder::JSONStringForbiddenChars()
+                                    )
+                                  : RegexFSMBuilder::Build(regex);
   if (build_result.IsErr()) {
     return build_result;
   }
@@ -4098,10 +4092,8 @@ std::optional<FSMWithStartEnd> GrammarFSMBuilder::Choices(
   return GrammarFSMBuilderImpl::Choices(expr, grammar);
 }
 
-Result<FSMWithStartEnd> GrammarFSMBuilder::Regex(
-    const std::string& regex, bool json_string, bool reject_lookahead
-) {
-  return GrammarFSMBuilderImpl::Regex(regex, json_string, reject_lookahead);
+Result<FSMWithStartEnd> GrammarFSMBuilder::Regex(const std::string& regex, bool json_string) {
+  return GrammarFSMBuilderImpl::Regex(regex, json_string);
 }
 
 Result<FSMWithStartEnd> GrammarFSMBuilder::FromRegularGrammar(

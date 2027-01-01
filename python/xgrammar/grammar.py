@@ -252,10 +252,9 @@ class Grammar(XGRObject):
         strict_mode : bool, default: True
             Whether to use strict mode. In strict mode, the generated grammar will not allow
             properties and items that is not specified in the schema. This is equivalent to
-            setting unevaluatedProperties and unevaluatedItems to false. Strict mode also rejects
-            unsupported regex lookahead assertions (``(?=...)`` / ``(?!...)``) in ``pattern``,
-            ``patternProperties``, and ``propertyNames``. When ``strict_mode`` is False, those
-            assertions are ignored with a warning, which over-approximates the pattern.
+            setting unevaluatedProperties and unevaluatedItems to false. Regex lookaheads are
+            unsupported: strict mode raises an error, while non-strict mode may ignore them with a
+            warning and accept strings that the lookahead forbids.
 
             This helps LLM to generate accurate output in the grammar-guided generation with JSON
             schema.

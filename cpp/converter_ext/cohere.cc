@@ -112,8 +112,7 @@ CohereXMLToolCallingConverter::CohereXMLToolCallingConverter(
     bool any_whitespace,
     std::optional<int> max_whitespace_cnt,
     RefResolver ref_resolver,
-    bool any_order,
-    bool strict_mode
+    bool any_order
 )
     : XMLToolCallingConverter(
           indent,
@@ -122,9 +121,7 @@ CohereXMLToolCallingConverter::CohereXMLToolCallingConverter(
           max_whitespace_cnt,
           ref_resolver,
           JSONFormat::kCohereXML,
-          any_order,
-          {},
-          strict_mode
+          any_order
       ) {}
 
 void CohereXMLToolCallingConverter::AddBasicRules() {

@@ -112,10 +112,7 @@ class Grammar {
    * with {", ", ": "}. This follows the convention in python json.dumps(). Default: std::nullopt.
    * \param strict_mode Whether to use strict mode. In strict mode, the generated grammar will not
    * allow properties and items that is not specified in the schema. This is equivalent to
-   * setting unevaluatedProperties and unevaluatedItems to false. Strict mode also rejects
-   * unsupported regex lookahead assertions (`(?=...)` / `(?!...)`) in `pattern`,
-   * `patternProperties`, and `propertyNames`. When strict_mode is false, those assertions are
-   * ignored with a warning, which over-approximates the pattern.
+   * setting unevaluatedProperties and unevaluatedItems to false.
    *
    * This helps LLM to generate accurate output in the grammar-guided generation with JSON
    * schema. Default: true.

@@ -1228,8 +1228,7 @@ Result<RegexIR> ParseRegexToIR(
     const std::string& regex_with_flags,
     GrammarBuilder* builder,
     const std::string& rule_hint,
-    bool json_string = false,
-    bool reject_lookahead = false
+    bool json_string = false
 ) {
   RegexIR ir;
   std::string regex = regex_with_flags;
@@ -1327,12 +1326,7 @@ Result<RegexIR> ParseRegexToIR(
           continue;
         }
         if (modifier == '=' || modifier == '!') {
-          if (reject_lookahead) {
-            return ResultErr(error_at(i, "Lookahead assertion is not supported in regex"));
-          }
-          // Skip the whole lookahead group and treat it as the empty string. Dropping a
-          // lookahead over-approximates the pattern: strings the assertion would have
-          // rejected can be accepted.
+          // Skip the whole lookahead group and treat it as the empty string.
           XGRAMMAR_LOG(WARNING) << "Lookahead assertion is not supported and is ignored in regex: "
                                 << regex;
           int depth = 1;
@@ -1573,10 +1567,9 @@ Result<FSMWithStartEnd> RegexFSMBuilder::Build(
     const std::string& regex,
     GrammarBuilder* builder,
     const std::string& rule_hint,
-    bool json_string,
-    bool reject_lookahead
+    bool json_string
 ) {
-  auto ir_result = ParseRegexToIR(regex, builder, rule_hint, json_string, reject_lookahead);
+  auto ir_result = ParseRegexToIR(regex, builder, rule_hint, json_string);
   if (ir_result.IsErr()) {
     return ResultErr(std::move(ir_result).UnwrapErr());
   }
@@ -1596,10 +1589,9 @@ Result<FSMWithStartEnd> RegexFSMBuilder::BuildWithForbiddenChars(
     const std::string& regex,
     const std::bitset<256>& forbidden_chars,
     GrammarBuilder* builder,
-    const std::string& rule_hint,
-    bool reject_lookahead
+    const std::string& rule_hint
 ) {
-  auto build_result = Build(regex, builder, rule_hint, true, reject_lookahead);
+  auto build_result = Build(regex, builder, rule_hint, true);
   if (build_result.IsErr() || forbidden_chars.none()) {
     return build_result;
   }

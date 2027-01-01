@@ -62,13 +62,6 @@ person_schema = {
 compiled_grammar = compiler.compile_json_schema(json.dumps(person_schema))
 ```
 
-`compile_json_schema` and `Grammar.from_json_schema` default to `strict_mode=True`. In that
-mode, unsupported regex lookahead assertions (`(?=...)` and `(?!...)`) in `pattern`,
-`patternProperties`, or `propertyNames` raise an error. With `strict_mode=False`, those
-assertions are ignored and a warning is printed. Dropping a lookahead over-approximates the
-pattern, so a negative lookahead used as a blocklist will no longer reject the forbidden
-strings.
-
 With the compiled grammar, we can instantiate a [`xgr.GrammarMatcher`](xgrammar.GrammarMatcher)
 and generate the token masks in the generation loop.
 

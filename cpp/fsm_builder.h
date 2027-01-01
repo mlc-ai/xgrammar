@@ -58,16 +58,13 @@ class RegexFSMBuilder {
    * physically unrolled.
    * \param rule_hint Name hint for rules created through `builder`.
    * \param json_string Whether generated repeat children inherit JSON string filtering.
-   * \param reject_lookahead If true, `(?=...)` / `(?!...)` raise an error. If false, they are
-   * ignored with a warning (an over-approximation of the pattern).
    * \return The FSM with start and end states.
    */
   static Result<FSMWithStartEnd> Build(
       const std::string& regex,
       GrammarBuilder* builder = nullptr,
       const std::string& rule_hint = "",
-      bool json_string = false,
-      bool reject_lookahead = false
+      bool json_string = false
   );
 
   /*!
@@ -84,8 +81,7 @@ class RegexFSMBuilder {
       const std::string& regex,
       const std::bitset<256>& forbidden_chars,
       GrammarBuilder* builder = nullptr,
-      const std::string& rule_hint = "",
-      bool reject_lookahead = false
+      const std::string& rule_hint = ""
   );
 
   /*!
