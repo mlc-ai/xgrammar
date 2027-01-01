@@ -1936,6 +1936,10 @@ def get_harmony_structural_tag(
       provide ``type``, optional ``name``, and ``parameters`` fields.
     - ``reasoning``: controls whether the analysis channel is available.
 
+    When tools are available, a preamble may come before the tool calls: a message on
+    the commentary channel without a recipient, which tells the user what the model is
+    about to do.
+
     Supported models:
 
     - gpt-oss
@@ -1951,6 +1955,8 @@ def get_harmony_structural_tag(
     FINAL_BEGIN = "<|channel|>final<|message|>"
     FINAL_END = ["<|end|>", "<|return|>"]
     ANALYSIS_BEGIN = "<|channel|>analysis<|message|>"
+    PREAMBLE_BEGIN = "<|channel|>commentary<|message|>"
+    PREAMBLE_END = "<|end|>"
     TAG_SEPARATOR = "<|start|>assistant"
 
     def _function_tool_tags(name, parameters):
@@ -2042,6 +2048,11 @@ def get_harmony_structural_tag(
         analysis_tag = TagFormat(begin=ANALYSIS_BEGIN, content=AnyTextFormat(), end=FINAL_END)
         tags.append(analysis_tag)
 
+    if tools or builtin_tools:
+        # A commentary message without a recipient is text for the user before the calls.
+        preamble_tag = TagFormat(begin=PREAMBLE_BEGIN, content=AnyTextFormat(), end=PREAMBLE_END)
+        tags.append(preamble_tag)
+
     call_tags = [tag for tag in tags if tag.end == CALL_END]
     message_tags = [tag for tag in tags if tag.end != CALL_END]
     if tool_choice == "auto" and (parallel_tool_calls or not call_tags):
@@ -2059,8 +2070,6 @@ def get_harmony_structural_tag(
         at_least_one=True,
         stop_after_first=not parallel_tool_calls or tool_choice == "forced",
     )
-    if not message_tags:
-        return StructuralTag(format=calls)
     messages_then_calls = SequenceFormat(
         elements=[
             TagsWithSeparatorFormat(tags=message_tags, separator=TAG_SEPARATOR, at_least_one=True),
