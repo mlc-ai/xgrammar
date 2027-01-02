@@ -125,6 +125,24 @@ def test_apply_token_bitmask_inplace_shape_stride_mismatch(device: str):
     torch.testing.assert_close(logits, expected)
 
 
+@pytest.mark.parametrize("indices", [None, [2, 0]])
+def test_torch_native_bitmask_word_boundary(indices: Optional[List[int]]):
+    # Token 31 uses the sign bit of the first word. Only three bits of the second are valid.
+    bitmask = torch.tensor([[-(1 << 31), 1], [0, 0], [1, 4]], dtype=torch.int32)
+    logits = torch.arange(3 * 40, dtype=torch.float32).reshape(3, 40)
+    expected = logits.clone()
+    expected[0, :31] = float("-inf")
+    expected[0, 33:35] = float("-inf")
+    if indices is None:
+        expected[1, :35] = float("-inf")
+    expected[2, 1:34] = float("-inf")
+
+    xgr.apply_token_bitmask_inplace(
+        logits, bitmask, vocab_size=35, indices=indices, backend="torch_native"
+    )
+    torch.testing.assert_close(logits, expected)
+
+
 def get_apply_token_bitmask_kernel(impl: str) -> Callable:
     if impl == "cpu":
         from xgrammar.kernels.apply_token_bitmask_inplace_cpu import apply_token_bitmask_inplace_cpu
