@@ -4271,5 +4271,34 @@ def test_deeply_nested_json_rejected():
             xgr.Grammar.from_json_schema(schema(60))
 
 
+@pytest.mark.parametrize("style", ["json", "qwen_xml", "glm_xml", "cohere_xml", "gemma"])
+@pytest.mark.parametrize("pattern", ["^(?!admin$)[a-z]+$", "^(?=user$)[a-z]+$"])
+@pytest.mark.parametrize("keyword", ["pattern", "patternProperties", "propertyNames"])
+def test_lookahead_rejected_in_strict_mode(style: str, pattern: str, keyword: str):
+    string = {"type": "string", "pattern": pattern}
+    schema = {
+        "pattern": {"type": "object", "properties": {"name": string}},
+        "patternProperties": {"type": "object", "patternProperties": {pattern: {}}},
+        "propertyNames": {"type": "object", "propertyNames": string},
+    }[keyword]
+    json_format = {"type": "json_schema", "style": style, "json_schema": schema}
+    with pytest.raises(Exception, match="Lookahead is not supported in strict mode"):
+        xgr.Grammar.from_structural_tag({"type": "structural_tag", "format": json_format})
+
+
+def test_lookahead_ignored_in_non_strict_mode():
+    schema = {"type": "string", "pattern": "^(?!admin$)[a-z]+$"}
+    grammar = xgr.Grammar.from_json_schema(schema, strict_mode=False)
+    assert _is_grammar_accept_string(grammar, '"admin"')
+
+
+@pytest.mark.parametrize(
+    "pattern, accepted", [(r"^[(?!)]+$", '"(?!"'), (r"^\(?=foo\)$", '"(=foo)"')]
+)
+def test_literal_lookahead_syntax_allowed_in_strict_mode(pattern: str, accepted: str):
+    grammar = xgr.Grammar.from_json_schema({"type": "string", "pattern": pattern})
+    assert _is_grammar_accept_string(grammar, accepted)
+
+
 if __name__ == "__main__":
     pytest.main(sys.argv)

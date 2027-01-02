@@ -156,6 +156,24 @@ enum class SchemaErrorType : int {
 
 using SchemaError = TypedError<SchemaErrorType>;
 
+/*! \brief Whether the regex contains a lookahead assertion, i.e. "(?=" or "(?!" outside escapes
+ * and character classes. */
+static bool HasLookahead(const std::string& regex) {
+  bool in_class = false;
+  for (size_t i = 0; i < regex.size(); ++i) {
+    if (regex[i] == '\\') {
+      ++i;
+    } else if (in_class) {
+      in_class = regex[i] != ']';
+    } else if (regex[i] == '[') {
+      in_class = true;
+    } else if (regex.compare(i, 3, "(?=") == 0 || regex.compare(i, 3, "(?!") == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Unbounded integer multipleOf emits a modulo DFA: states ~= N, transitions ~= 10N.
 // Fail closed above the cap to keep generated grammars bounded.
 constexpr int64_t kIntegerMultipleOfMax = 1024;
@@ -1181,7 +1199,15 @@ Result<NumberSpec, SchemaError> SchemaParser::ParseNumber(const picojson::object
 Result<StringSpec, SchemaError> SchemaParser::ParseString(const picojson::object& schema) {
   StringSpec spec;
   if (schema.count("format")) spec.format = schema.at("format").get<std::string>();
-  if (schema.count("pattern")) spec.pattern = schema.at("pattern").get<std::string>();
+  if (schema.count("pattern")) {
+    spec.pattern = schema.at("pattern").get<std::string>();
+    if (config_.strict_mode && HasLookahead(*spec.pattern)) {
+      return ResultErr<SchemaError>(
+          SchemaErrorType::kUnsupportedSchema,
+          "Lookahead is not supported in strict mode: " + *spec.pattern
+      );
+    }
+  }
   // Lengths become int32 repetition bounds. A minimum beyond int32 can never be satisfied; a
   // maximum beyond it is unbounded in practice. Neither may wrap around when converted.
   constexpr int64_t kMaxBound = std::numeric_limits<int32_t>::max();
@@ -1412,6 +1438,11 @@ Result<ObjectSpec, SchemaError> SchemaParser::ParseObject(const picojson::object
     }
     auto pattern_props = schema.at("patternProperties").get<picojson::object>();
     for (const auto& key : pattern_props.ordered_keys()) {
+      if (config_.strict_mode && HasLookahead(key)) {
+        return ResultErr<SchemaError>(
+            SchemaErrorType::kUnsupportedSchema, "Lookahead is not supported in strict mode: " + key
+        );
+      }
       auto prop_result = Parse(pattern_props.at(key), "pattern_prop");
       if (prop_result.IsErr()) return ResultErr(std::move(prop_result).UnwrapErr());
       spec.pattern_properties.push_back({key, std::move(prop_result).Unwrap()});
