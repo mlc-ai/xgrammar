@@ -3,39 +3,24 @@ from typing import List, Optional
 import torch
 
 
+def _masked_tokens(bitmask: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    # Broadcast 32 selectors over packed words instead of repeating each word 32 times.
+    selectors = 1 << torch.arange(32, device=bitmask.device, dtype=torch.int32)
+    bits = bitmask[..., : (vocab_size + 31) // 32].unsqueeze(-1) & selectors
+    return bits.flatten(-2)[..., :vocab_size] == 0
+
+
 def apply_token_bitmask_inplace_kernel_no_indices_torch(
     logits: torch.Tensor, bitmask: torch.Tensor, vocab_size: int
 ) -> None:
-    # logits: (batch_size, vocab_size)
-    # bitmask: (batch_size, bitmask_size)
-    # mask_expanded: (batch_size, 32 * bitmask_size)
-    mask_expanded = torch.repeat_interleave(bitmask, 32, dim=-1)
-    # bit_indices: (32 * bitmask_size,)
-    bit_indices = torch.arange(32, device=logits.device, dtype=torch.int32).repeat(
-        bitmask.shape[-1]
-    )
-    # bit_masks: (batch_size, 32 * bitmask_size)
-    bit_masks = (mask_expanded >> bit_indices) & 1
-    bit_masks = bit_masks[..., :vocab_size]
-    logits[..., :vocab_size] = logits[..., :vocab_size].masked_fill_(bit_masks == 0, float("-inf"))
+    logits[..., :vocab_size].masked_fill_(_masked_tokens(bitmask, vocab_size), float("-inf"))
 
 
 def apply_token_bitmask_inplace_kernel_indices_torch(
     logits: torch.Tensor, bitmask: torch.Tensor, vocab_size: int, indices: List[int]
 ) -> None:
-    # logits: (batch_size, vocab_size)
-    # bitmask: (batch_size, bitmask_size)
-    # mask_expanded: (batch_size, 32 * bitmask_size)
-    mask_expanded = torch.repeat_interleave(bitmask[indices], 32, dim=-1)
-    # bit_indices: (32 * bitmask_size,)
-    bit_indices = torch.arange(32, device=logits.device, dtype=torch.int32).repeat(
-        bitmask.shape[-1]
-    )
-    bit_masks = (mask_expanded >> bit_indices) & 1
-    bit_masks = bit_masks[..., :vocab_size]
-    logits[indices, :vocab_size] = logits[indices, :vocab_size].masked_fill_(
-        bit_masks == 0, float("-inf")
-    )
+    masked = _masked_tokens(bitmask[indices], vocab_size)
+    logits[indices, :vocab_size] = logits[indices, :vocab_size].masked_fill_(masked, float("-inf"))
 
 
 def apply_token_bitmask_inplace_torch(
