@@ -176,6 +176,35 @@ def test_token_operations():
     assert result == expected
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("body", ["[^!#]+", "[^!#]{2,}"])
+@pytest.mark.parametrize("num_words", [32, 256])
+def test_overlapping_whitespace_and_string_masks(dynamic, body, num_words):
+    # A space-prefixed word is uncertain for the whitespace rule but accepted
+    # by the body. " #" is rejected or uncertain for the body, depending on
+    # its lower bound, and can still match the other branch after whitespace.
+    grammar = f'root ::= [ ]{{0,32}} (body [ ]{{0,32}} "!" | "#")\nbody ::= {body}'
+    vocab = ["<eos>", " #", " #x", " a!", " a!x", "a!", "!", "#", " ", "a", "  "]
+    vocab += [f" word{i}" for i in range(num_words)] + [f"word{i}" for i in range(64)]
+    info = xgr.TokenizerInfo(vocab, stop_token_ids=0)
+    compiler = xgr.GrammarCompiler(info, max_threads=1, enable_dynamic_compilation=dynamic)
+    matcher = xgr.GrammarMatcher(compiler.compile_grammar(grammar))
+    bitmask = xgr.allocate_token_bitmask(1, len(vocab))
+    for spaces in (0, 1, 31, 32):
+        if spaces:
+            assert matcher.accept_string(" " * spaces)
+        matcher.fill_next_token_bitmask(bitmask)
+        rejected = set(_get_masked_tokens_from_bitmask(bitmask, len(vocab)))
+        assert (vocab.index(" #") in rejected) == (spaces == 32)
+        for token_id, token in enumerate(vocab):
+            assert (token_id not in rejected) == matcher.fork().accept_token(token_id), (
+                spaces,
+                token,
+            )
+        if spaces:
+            matcher.rollback(1)
+
+
 def test_rollback():
     vocab = [
         # fmt: off

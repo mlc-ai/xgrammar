@@ -1984,6 +1984,8 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   // Lazy insertion can rehash the cache. Pointers to immutable entries remain valid;
   // unordered_map iterators do not. Entries are never erased during this grammar's lifetime.
   std::vector<std::pair<ParserState, const AdaptiveTokenMask*>> latest_states_with_masks;
+  const AdaptiveTokenMask* cover = nullptr;
+  size_t cover_size = sorted_decoded_vocab.size();
 
   for (const auto& state : latest_states) {
     const AdaptiveTokenMask* adaptive_token_mask_pointer =
@@ -2002,6 +2004,15 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
     } else if (adaptive_token_mask.store_type == StoreType::kAccepted) {
       for (auto idx : adaptive_token_mask.accepted_indices) {
         tmp_accepted_bitset_.Set(sorted_decoded_vocab[idx].first, true);
+      }
+    } else if (!(has_char_budget_rules_ && grammar_->has_token_edges)) {
+      // A rejected-list mask implicitly accepts everything outside these two lists.
+      // Leave the prefix-dependent atomic retry path for character budgets unchanged.
+      const size_t size = adaptive_token_mask.rejected_indices.size() +
+                          adaptive_token_mask.uncertain_indices.size();
+      if (size < cover_size) {
+        cover = adaptive_token_mask_pointer;
+        cover_size = size;
       }
     }
     // In the body state of a counted repetition of a character class, most tokens are legal
@@ -2057,6 +2068,7 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
   }
 
   const auto& token_char_counts = tokenizer_info_.ImplPtr()->GetTokenCharCounts();
+  std::vector<int32_t> filtered_indices;
   for (const auto& [state, adaptive_token_mask_pointer] : latest_states_with_masks) {
     const auto& adaptive_token_mask = *adaptive_token_mask_pointer;
 
@@ -2090,7 +2102,28 @@ void GrammarMatcher::Impl::FillBitmaskForStates(
                          << adaptive_token_mask.Print(tokenizer_info_);
     }
     int last_rejected_uncertain_range = 0;
-    const auto& uncertain_indices = adaptive_token_mask.uncertain_indices;
+    // The final mask is a union. An uncertain token already accepted by another state
+    // needs no replay, even if that state stores only its exceptions. Intersect in sorted
+    // vocabulary order, keeping both rejected and undecided tokens for the usual checks.
+    const auto& candidates = adaptive_token_mask.uncertain_indices;
+    const bool filter = cover && cover_size < candidates.size();
+    if (filter) {
+      filtered_indices = cover->rejected_indices;
+      IntsetUnion(&filtered_indices, cover->uncertain_indices);
+      // Do not scan a large trie subtree just to intersect it with a few exceptions.
+      if (cover_size < candidates.size() / 16) {
+        auto missing = [&](int32_t idx) {
+          return !std::binary_search(candidates.begin(), candidates.end(), idx);
+        };
+        filtered_indices.erase(
+            std::remove_if(filtered_indices.begin(), filtered_indices.end(), missing),
+            filtered_indices.end()
+        );
+      } else {
+        IntsetIntersection(&filtered_indices, candidates);
+      }
+    }
+    const auto& uncertain_indices = filter ? filtered_indices : candidates;
     for (auto token_it = uncertain_indices.begin(); token_it != uncertain_indices.end();) {
       const auto cur_token_idx = *token_it++;
       // Check if the current token is already accepted. If it is, we can skip it.
